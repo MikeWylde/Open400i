@@ -1,4 +1,4 @@
-# Open400
+# Open400i
 
 Open-source independent implementation of an IBM AS/400-inspired
 and IBM i-compatible computing environment.
