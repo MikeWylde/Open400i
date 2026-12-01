@@ -1,0 +1,13 @@
+/dts-v1/;
+
+/* Minimal boot device tree used when QEMU's SLOF path does not pass its tree. */
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "open400i,qemu-pseries";
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x20000000>;
+	};
+};

@@ -32,6 +32,13 @@ OUTPUT_ARCH(powerpc:common64)
  */
 ENTRY(_start)
 
+/* Keep executable pages RX and writable data pages RW. */
+PHDRS
+{
+    text PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    data PT_LOAD FLAGS(6); /* PF_R | PF_W */
+}
+
 
 /*
  * ============================================================================
@@ -74,7 +81,7 @@ SECTIONS
          */
         *(.text)
         *(.text.*)
-    }
+    } :text
 
 
     /*
@@ -87,7 +94,7 @@ SECTIONS
     {
         *(.rodata)
         *(.rodata.*)
-    }
+    } :text
 
 
     /*
@@ -100,7 +107,7 @@ SECTIONS
     {
         *(.data)
         *(.data.*)
-    }
+    } :data
 
 
     /*
@@ -121,8 +128,15 @@ SECTIONS
 
         *(COMMON)
 
+        /* The bootstrap stack must come after every global so its downward
+         * growing frames cannot overwrite the first BSS variables. */
+        KEEP(*(.bss.stack))
+
         __bss_end = .;
-    }
+    } :data
+
+    /* First byte after all kernel-owned static storage. */
+    __kernel_end = .;
 
 
     /*

@@ -60,6 +60,18 @@
 
 _start:
 
+    /* Preserve the initial register handoff while the BSS is cleared. */
+    mr      14, 3
+    mr      15, 4
+    mr      16, 5
+    mr      17, 6
+    mr      18, 7
+    mr      19, 8
+    mr      20, 9
+    mr      21, 10
+    mr      22, 11
+    mr      23, 12
+
     /*
      * ------------------------------------------------------------------------
      * STEP 1: Initialize the stack pointer
@@ -153,6 +165,23 @@ clear_bss:
 
 bss_done:
 
+    /* Snapshot boot registers for diagnosis of the firmware handoff. */
+    lis     24, open400i_initial_gprs@highest
+    ori     24, 24, open400i_initial_gprs@higher
+    sldi    24, 24, 32
+    oris    24, 24, open400i_initial_gprs@h
+    ori     24, 24, open400i_initial_gprs@l
+    std     14, 0(24)
+    std     15, 8(24)
+    std     16, 16(24)
+    std     17, 24(24)
+    std     18, 32(24)
+    std     19, 40(24)
+    std     20, 48(24)
+    std     21, 56(24)
+    std     22, 64(24)
+    std     23, 72(24)
+
 
     /*
      * ------------------------------------------------------------------------
@@ -162,12 +191,13 @@ bss_done:
      * Under the PowerPC 64-bit ELF ABI, the first two integer
      * arguments are passed in registers r3 and r4.
      *
-     * We currently pass zero because our boot information
-     * structure has not yet been implemented.
+     * The firmware supplies the device-tree pointer in r3 and a reserved
+     * value in r4 on the pSeries ELF boot path. Restore both values so C can
+     * validate and parse the device tree rather than guessing the RAM map.
      */
 
-    li      3, 0
-    li      4, 0
+    mr      3, 14
+    mr      4, 15
 
     /*
      * ------------------------------------------------------------------------
@@ -236,7 +266,10 @@ halt:
  * ============================================================================
  */
 
-    .section ".bss", "aw", @nobits
+    /* Keep the stack in its own linker section so it can be placed after all
+     * C globals. The stack grows down from __stack_top; placing globals at
+     * that same address would let ABI linkage slots overwrite the globals. */
+    .section ".bss.stack", "aw", @nobits
 
     .balign 16
 

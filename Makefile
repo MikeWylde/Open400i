@@ -37,6 +37,9 @@ READELF = $(CROSS_COMPILE)readelf
 
 BUILD = build
 
+# Keep the guest RAM size and the early allocator's RAM limit in sync.
+QEMU_RAM_MIB ?= 512
+
 
 # Final kernel executable.
 
@@ -64,6 +67,7 @@ CFLAGS = -std=gnu11 \
          -Werror \
          -O2 \
          -g \
+         -DOPEN400I_RAM_MIB=$(QEMU_RAM_MIB) \
          -Iinclude
 
 
@@ -100,6 +104,16 @@ OBJECTS = $(BUILD)/entry.o \
 .PHONY: all
 
 all: $(TARGET)
+
+# Fail early with a clear diagnostic if the PPC64 cross-toolchain is missing.
+.PHONY: check-toolchain
+
+check-toolchain:
+	@command -v $(CC) >/dev/null || { echo "Missing compiler: $(CC)"; exit 1; }
+	@command -v $(LD) >/dev/null || { echo "Missing linker: $(LD)"; exit 1; }
+	@command -v $(OBJCOPY) >/dev/null || { echo "Missing objcopy: $(OBJCOPY)"; exit 1; }
+	@command -v $(READELF) >/dev/null || { echo "Missing readelf: $(READELF)"; exit 1; }
+	@echo "PowerPC cross-toolchain is available."
 
 
 # ============================================================================
@@ -150,6 +164,33 @@ inspect: $(TARGET)
 	$(READELF) -S $(TARGET)
 
 
+# Run the guest with QEMU's pSeries firmware and expose its virtual serial
+# terminal on the current terminal. Stop QEMU with Ctrl-A, then X.
+.PHONY: run
+
+QEMU ?= qemu-system-ppc64
+# SLOF loads the big-endian vmlinux ELF passed with -kernel, then provides the
+# pSeries hypervisor-call interface used by the kernel's virtual console.
+QEMU_ARGS ?= -M pseries -cpu power8 -m $(QEMU_RAM_MIB)M -nographic
+
+run: $(TARGET)
+	$(QEMU) $(QEMU_ARGS) -kernel $(TARGET)
+
+# SLOF takes a while to initialize the pSeries machine under TCG. Allow enough
+# time for firmware, the kernel banner, and the early allocator proof.
+# A timeout exit is expected because the current kernel has no shutdown path.
+.PHONY: check-boot
+
+check-boot: $(TARGET)
+	@timeout 60s $(QEMU) $(QEMU_ARGS) -kernel $(TARGET) >$(BUILD)/qemu-boot.log 2>&1; status=$$?; \
+	if [ $$status -ne 124 ]; then cat $(BUILD)/qemu-boot.log; exit $$status; fi; \
+	grep -F "Open400i 0.1.0 booted on QEMU pseries" $(BUILD)/qemu-boot.log; \
+	grep -F "FDT found" $(BUILD)/qemu-boot.log; \
+	grep -F "RAM map invalid" $(BUILD)/qemu-boot.log; \
+	grep -F "Page allocator OK" $(BUILD)/qemu-boot.log
+
+
+
 # ============================================================================
 # CLEAN
 # ============================================================================
@@ -157,5 +198,4 @@ inspect: $(TARGET)
 .PHONY: clean
 
 clean:
-
 	rm -rf $(BUILD)
