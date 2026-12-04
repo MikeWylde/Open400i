@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Run QEMU on a pseudo-terminal and answer the Open400i boot menu."""
+
+import argparse
+import os
+import pty
+import select
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--log", required=True, type=Path)
+parser.add_argument("--timeout", type=float, default=80.0)
+parser.add_argument("--choices", default="1",
+                    help="comma-separated responses for profile/password/job prompts")
+parser.add_argument("command", nargs=argparse.REMAINDER)
+args = parser.parse_args()
+command = args.command[1:] if args.command[:1] == ["--"] else args.command
+if not command:
+    parser.error("a QEMU command is required after --")
+choices = args.choices.split(",")
+if not choices or any(not choice or len(choice) > 64 or "\n" in choice
+                      for choice in choices):
+    parser.error("responses must be nonempty comma-separated tokens up to 64 characters")
+if "0" in choices[:-1]:
+    parser.error("0 halts the guest and must be the final choice")
+
+master_fd, slave_fd = pty.openpty()
+tty.setraw(slave_fd, when=termios.TCSANOW)
+process = subprocess.Popen(command, stdin=slave_fd, stdout=slave_fd,
+                           stderr=slave_fd, close_fds=True)
+os.close(slave_fd)
+
+captured = bytearray()
+sent_choice = False
+sent_choices = 0
+program_choices_sent = 0
+profile_response_sent = False
+completed = False
+deadline = time.monotonic() + args.timeout
+try:
+    with args.log.open("wb") as log:
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                break
+            ready, _, _ = select.select([master_fd], [], [], 0.25)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:  # The PTY closes when QEMU exits.
+                break
+            if not chunk:
+                break
+            captured.extend(chunk)
+            log.write(chunk)
+            log.flush()
+            prompt_markers = (b"Open400i> ", b"Profile: ", b"Set password (4-64 chars): ",
+                              b"Confirm password: ", b"Password: ",
+                              b"Current password: ", b"New password (4-64 chars): ",
+                              b"Confirm new password: ")
+            prompts = sum(captured.count(marker) for marker in prompt_markers)
+            if sent_choices < len(choices) and prompts > sent_choices:
+                choice = choices[sent_choices]
+                if profile_response_sent and len(choice) == 1 and choice in "1234":
+                    program_choices_sent += choice != "0"
+                elif profile_response_sent and choice.upper().startswith(("CALL ", "SBMJOB ")):
+                    program_choices_sent += 1
+                profile_response_sent = True
+                for character in choice + "\r":
+                    os.write(master_fd, character.encode("ascii"))
+                    time.sleep(0.01)
+                sent_choices += 1
+                sent_choice = True
+            jobs_selected = program_choices_sent
+            marker = (b"Boot halted by selection"
+                      if choices[-1] == "0" or choices[-1].upper() == "SIGNOFF"
+                      else f"Job complete: {jobs_selected}".encode("ascii"))
+            if marker in captured:
+                completed = True
+                break
+finally:
+    os.close(master_fd)
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+if not sent_choice:
+    print("QEMU boot menu prompt was not reached", file=sys.stderr)
+    raise SystemExit(1)
+if not completed:
+    print("QEMU guest did not reach the selected boot outcome", file=sys.stderr)
+    raise SystemExit(1)

@@ -72,6 +72,19 @@ _start:
     mr      22, 11
     mr      23, 12
 
+    /* SLOF may load the ELF at a different address from its linked VMA.
+     * Compute that relocation delta with a PC-relative branch so every
+     * absolute startup address and the ELFv2 TOC can be adjusted below. */
+    bl      .Lruntime_pc
+.Lruntime_pc:
+    mflr    25
+    lis     27, .Lruntime_pc@highest
+    ori     27, 27, .Lruntime_pc@higher
+    sldi    27, 27, 32
+    oris    27, 27, .Lruntime_pc@h
+    ori     27, 27, .Lruntime_pc@l
+    subf    26, 27, 25
+
     /*
      * ------------------------------------------------------------------------
      * STEP 1: Initialize the stack pointer
@@ -94,6 +107,7 @@ _start:
     sldi    1, 1, 32
     oris    1, 1, __stack_top@h
     ori     1, 1, __stack_top@l
+    add     1, 1, 26
 
     /*
      * Align the stack to a 16-byte boundary.
@@ -124,6 +138,7 @@ _start:
     sldi    3, 3, 32
     oris    3, 3, __bss_start@h
     ori     3, 3, __bss_start@l
+    add     3, 3, 26
 
 
     lis     4, __bss_end@highest
@@ -131,6 +146,7 @@ _start:
     sldi    4, 4, 32
     oris    4, 4, __bss_end@h
     ori     4, 4, __bss_end@l
+    add     4, 4, 26
 
 
 /*
@@ -171,6 +187,7 @@ bss_done:
     sldi    24, 24, 32
     oris    24, 24, open400i_initial_gprs@h
     ori     24, 24, open400i_initial_gprs@l
+    add     24, 24, 26
     std     14, 0(24)
     std     15, 8(24)
     std     16, 16(24)
@@ -191,13 +208,14 @@ bss_done:
      * Under the PowerPC 64-bit ELF ABI, the first two integer
      * arguments are passed in registers r3 and r4.
      *
-     * The firmware supplies the device-tree pointer in r3 and a reserved
-     * value in r4 on the pSeries ELF boot path. Restore both values so C can
-     * validate and parse the device tree rather than guessing the RAM map.
+     * Preserve the incoming values for C. QEMU/SLOF may not pass an FDT in
+     * r3, so kernel_main validates this argument and scans reserved high RAM
+     * for the device tree when the firmware argument is not a valid pointer.
      */
 
     mr      3, 14
     mr      4, 15
+    mr      5, 26                 /* Runtime relocation delta for symbols. */
 
     /*
      * ------------------------------------------------------------------------
@@ -220,6 +238,7 @@ bss_done:
     sldi    2, 2, 32
     oris    2, 2, .TOC.@h
     ori     2, 2, .TOC.@l
+    add     2, 2, 26
     /*
      * ------------------------------------------------------------------------
      * STEP 4: Enter the C kernel
@@ -248,9 +267,38 @@ halt:
 
     b       halt
 
-
     .size _start, .-_start
 
+/*
+ * Minimal Book3S decrementer exception handler. kernel_main installs a
+ * relative branch to this routine at the architectural 0x900 vector. SPRG0
+ * SPRG0 and SPRG1 preserve the two scratch registers; SPRG2 contains the
+ * runtime address of the volatile tick counter. The handler reloads DEC and returns
+ * with rfid, which restores the interrupted PC and machine state.
+ */
+    .section ".text.timer", "ax"
+    .align  4
+    .globl  open400i_timer_vector_handler
+    .type   open400i_timer_vector_handler, @function
+open400i_timer_vector_handler:
+    mtspr   272, 0                 /* SPRG0 = interrupted r0 */
+    mtspr   273, 3                 /* SPRG1 = interrupted r3 */
+
+    mfspr   3, 274                 /* SPRG2 = &open400i_timer_ticks */
+    ld      0, 0(3)
+    addi    0, 0, 1
+    std     0, 0(3)
+    cmpdi   0, 3                   /* Stop rearming after the boot smoke test. */
+    bge     .Ltimer_done
+    lis     0, 0x0098              /* Reload DEC with 10,000,000 ticks. */
+    ori     0, 0, 0x9680
+    mtspr   22, 0                  /* DEC */
+.Ltimer_done:
+
+    mfspr   3, 273
+    mfspr   0, 272
+    rfid
+    .size open400i_timer_vector_handler, .-open400i_timer_vector_handler
 
 /*
  * ============================================================================

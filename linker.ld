@@ -58,9 +58,11 @@ PHDRS
 SECTIONS
 {
     /*
-     * Provisional kernel load address: 16 MiB.
+     * Link at 16 MiB. SLOF may relocate the loaded ELF; boot/entry.S computes
+     * the runtime delta and applies it to BSS, stack, TOC, and kernel bounds.
      */
     . = 0x01000000;
+    __kernel_start = .;
 
 
     /*
