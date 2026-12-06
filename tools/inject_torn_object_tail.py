@@ -49,7 +49,7 @@ with disk_path.open("r+b") as disk:
             fail(f"unsupported object record version at LBA {cursor}")
         sequence = be32(header[16:20]) if version >= 2 else be64(header[16:24])
         expected_hash = be32(header[24:28])
-        if sequence != expected_sequence or data_length > 4096:
+        if sequence != expected_sequence or data_length > 16384:
             fail(f"invalid object sequence/length at LBA {cursor}")
         data_sectors = (data_length + SECTOR - 1) // SECTOR
         hash_header = bytearray(header)

@@ -148,6 +148,14 @@ _start:
     ori     4, 4, __bss_end@l
     add     4, 4, 26
 
+    /*
+     * r0 is the value the loop stores. Firmware leaves it undefined, so set
+     * it explicitly: without this, every BSS doubleword started as whatever
+     * r0 held at entry (observed as 0x3000 under SLOF), so 4-byte globals at
+     * an offset of 4 within a doubleword were not zero at boot.
+     */
+    li      0, 0
+
 
 /*
  * BSS initialization loop.
@@ -285,15 +293,31 @@ open400i_timer_vector_handler:
     mtspr   273, 3                 /* SPRG1 = interrupted r3 */
 
     mfspr   3, 274                 /* SPRG2 = &open400i_timer_ticks */
+    /*
+     * Careful with r0: in addi/addis/ld/std an RA of 0 means the literal 0,
+     * not r0. The original "addi 0, 0, 1" therefore stored 1 on every tick,
+     * which is why the boot check only ever saw "1 of 3 ticks". Increment
+     * with nor/neg instead (x + 1 == -~x), which use r0 as a register and
+     * leave XER[CA] alone.
+     */
     ld      0, 0(3)
-    addi    0, 0, 1
+    nor     0, 0, 0
+    neg     0, 0                   /* r0 = ticks + 1 */
     std     0, 0(3)
-    cmpdi   0, 3                   /* Stop rearming after the boot smoke test. */
-    bge     .Ltimer_done
-    lis     0, 0x0098              /* Reload DEC with 10,000,000 ticks. */
-    ori     0, 0, 0x9680
+    /*
+     * Reload DEC without touching CR or XER: the interrupted code may be
+     * between a compare and its branch, and only r0 and r3 are saved. The
+     * next interval is 10,000,000 ticks while fewer than 3 ticks have been
+     * counted, else 0x7FFF9680 (several seconds) so the smoke test winds down.
+     */
+    li      3, 3
+    subf    3, 3, 0                /* r3 = ticks - 3 */
+    sradi   3, 3, 63               /* r3 = -1 if ticks < 3, else 0 */
+    lis     0, 0x7FFF
+    andc    0, 0, 3                /* 0x7FFF0000 once 3 ticks are counted */
+    oris    0, 0, 0x0098
+    ori     0, 0, 0x9680           /* | 10,000,000 */
     mtspr   22, 0                  /* DEC */
-.Ltimer_done:
 
     mfspr   3, 273
     mfspr   0, 272

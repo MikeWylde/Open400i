@@ -6,13 +6,15 @@
 
 #define TEST_DISK_SECTORS 24576U
 #define TEST_SECTOR_BYTES 512U
-#define OBJECT_CAPACITY (32U * OPEN400I_OBJECT_LIST_ENTRY_BYTES)
+#define OBJECT_CAPACITY OPEN400I_OBJECT_LIST_MAX_BYTES
 #define OBJECT_SELECTOR_FIRST 16380U
 
 static uint8_t test_disk[TEST_DISK_SECTORS][TEST_SECTOR_BYTES];
 static uint32_t write_count;
 static uint32_t fail_write_number;
 static uint32_t tear_write_number;
+static int fail_all_writes; /* a device that refuses every write */
+static uint32_t crash_from; /* power lost: this write and all later ones fail */
 
 int vscsi_store_read(uint32_t lba, void *buffer)
 {
@@ -25,7 +27,8 @@ int vscsi_store_write(uint32_t lba, const void *buffer)
 {
     ++write_count;
     if (lba >= TEST_DISK_SECTORS || buffer == NULL ||
-        write_count == fail_write_number) return -1;
+        write_count == fail_write_number || fail_all_writes ||
+        (crash_from != 0U && write_count >= crash_from)) return -1;
     if (write_count == tear_write_number) {
         /* Commit metadata extends past the first 8-byte magic field. */
         memcpy(test_disk[lba], buffer, 8U);
@@ -35,12 +38,59 @@ int vscsi_store_write(uint32_t lba, const void *buffer)
     return 0;
 }
 
+/* Multi-block commands (2026-12-06). Writes still count per sector, so a
+ * failure or tear can land in the middle of one command: the sectors before
+ * it reach the disk, the rest do not. */
+static uint32_t read_commands, read_sectors, write_commands, write_sectors;
+static uint32_t oversized_commands;
+
+int vscsi_store_read_blocks(uint32_t lba, uint32_t count, void *buffer)
+{
+    if (count == 0 || count > VSCSI_STORE_MAX_BLOCKS) { ++oversized_commands; return -1; }
+    ++read_commands;
+    read_sectors += count;
+    for (uint32_t i = 0; i < count; ++i)
+        if (vscsi_store_read(lba + i, (uint8_t *)buffer + i * TEST_SECTOR_BYTES) != 0)
+            return -1;
+    return 0;
+}
+
+int vscsi_store_write_blocks(uint32_t lba, uint32_t count, const void *buffer)
+{
+    if (count == 0 || count > VSCSI_STORE_MAX_BLOCKS) { ++oversized_commands; return -1; }
+    ++write_commands;
+    write_sectors += count;
+    for (uint32_t i = 0; i < count; ++i)
+        if (vscsi_store_write(lba + i, (const uint8_t *)buffer + i * TEST_SECTOR_BYTES) != 0)
+            return -1;
+    return 0;
+}
+
+static void reset_counts(void)
+{
+    read_commands = read_sectors = write_commands = write_sectors = 0;
+}
+
 static void encode_value(uint32_t value, uint8_t bytes[4])
 {
     bytes[0] = (uint8_t)(value >> 24);
     bytes[1] = (uint8_t)(value >> 16);
     bytes[2] = (uint8_t)(value >> 8);
     bytes[3] = (uint8_t)value;
+}
+
+/* Rewrites a selector as format 1 (as written before 2026-12-06). */
+static void make_selector_format1(uint32_t slot)
+{
+    uint8_t *selector = test_disk[OBJECT_SELECTOR_FIRST + slot];
+    selector[19] = 1U;
+    memset(selector + 20, 0, 4);
+    uint32_t hash = 2166136261U;
+    for (uint32_t i = 0; i < TEST_SECTOR_BYTES; ++i) { hash ^= selector[i]; hash *= 16777619U; }
+    selector[20] = (uint8_t)(hash >> 24);
+    selector[21] = (uint8_t)(hash >> 16);
+    selector[22] = (uint8_t)(hash >> 8);
+    selector[23] = (uint8_t)hash;
 }
 
 static uint64_t selector_generation(uint32_t slot)
@@ -92,6 +142,640 @@ static int verify_interrupted_write(uint32_t offset, const char *description)
         object_store_get("BASE/KEEP", 9, (uint8_t[4]){0}, 4) != 4 ||
         object_store_get("BASE/LOST", 9, (uint8_t[4]){0}, 4) != -2) {
         fprintf(stderr, "%s was not safely ignored during recovery\n", description);
+        return 0;
+    }
+    return 1;
+}
+
+static void put_test_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value >> 24);
+    p[1] = (uint8_t)(value >> 16);
+    p[2] = (uint8_t)(value >> 8);
+    p[3] = (uint8_t)value;
+}
+
+/* Builds a SYSTEM/PRVAUT table by hand; returns its size. */
+static uint32_t build_private_table(uint8_t *out, const char *const *names,
+                                    const uint32_t *users, const uint32_t *levels,
+                                    uint32_t count)
+{
+    memset(out, 0, 12U + count * 40U + 4U);
+    memcpy(out, "O4PA0001", 8);
+    put_test_be32(out + 8, count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *e = out + 12U + i * 40U;
+        memcpy(e, names[i], strlen(names[i]));
+        put_test_be32(e + 32, users[i]);
+        e[36] = (uint8_t)levels[i];
+    }
+    uint32_t body = 12U + count * 40U, hash = 2166136261U;
+    for (uint32_t i = 0; i < body; ++i) { hash ^= out[i]; hash *= 16777619U; }
+    put_test_be32(out + body, hash);
+    return body + 4U;
+}
+
+/* Private authorities (2026-12-06): grants, limits, delete, remount, damage. */
+static int verify_private_authority(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    uint8_t bytes[8] = {0};
+    uint8_t listing[OBJECT_CAPACITY];
+    int damaged = 0;
+    if (object_store_init() != 0) return 0;
+    object_store_set_job_group(0U);
+    if (object_store_put_as(1000U, "A/NOTE", 6, "note", 4) != 0 ||
+        object_store_set_private("A/NOTE", 6, 2000U, 1U) != 0 ||
+        object_store_get_as(2000U, "A/NOTE", 6, bytes, sizeof(bytes)) != 4 ||
+        object_store_get_as(3000U, "A/NOTE", 6, bytes, sizeof(bytes)) != -13 ||
+        object_store_list_as(2000U, listing, sizeof(listing)) != 1 ||
+        object_store_list_as(3000U, listing, sizeof(listing)) != 0 ||
+        object_store_put_as(2000U, "A/NOTE", 6, "edit", 4) != -13 ||
+        object_store_set_private("A/NOTE", 6, 2000U, 2U) != 0 ||
+        object_store_put_as(2000U, "A/NOTE", 6, "edit", 4) != 0 ||
+        object_store_delete_as(2000U, "A/NOTE", 6) != -13 ||
+        object_store_get_owner("A/NOTE", 6, &(uint32_t){0}) != 0 ||
+        object_store_private_count(&damaged) != 1U || damaged) {
+        fputs("private *USE/*CHANGE grants were not enforced\n", stderr);
+        return 0;
+    }
+    uint32_t user = 0, level = 0;
+    if (object_store_set_private("A/MISSING", 9, 2000U, 1U) != -2 ||
+        object_store_set_private("SYSTEM/X", 8, 2000U, 1U) != -13 ||
+        object_store_set_private("A/NOTE", 6, 0U, 1U) != -22 ||
+        object_store_set_private("A/NOTE", 6, 2000U, 3U) != -22 ||
+        object_store_set_private("A/NOTE", 6, 3000U, 0U) != -61 ||
+        object_store_get_private("a/note", 6, 0U, &user, &level) != 0 ||
+        user != 2000U || level != 2U ||
+        object_store_get_private("A/NOTE", 6, 1U, &user, &level) != -2) {
+        fputs("private grant input checks failed\n", stderr);
+        return 0;
+    }
+    /* Survives a remount; the table is the kernel object SYSTEM/PRVAUT. */
+    if (object_store_init() != 0 ||
+        object_store_put_as(2000U, "A/NOTE", 6, "edit", 4) != 0 ||
+        object_store_get("SYSTEM/PRVAUT", 13, NULL, 0) != -28 ||
+        object_store_get_as(2000U, "SYSTEM/PRVAUT", 13, listing, sizeof(listing)) != -13) {
+        fputs("private grant did not survive remount\n", stderr);
+        return 0;
+    }
+    /* Deleting the object drops its grants; a new object of that name has none. */
+    if (object_store_delete_as(1000U, "A/NOTE", 6) != 0 ||
+        object_store_private_count(&damaged) != 0U ||
+        object_store_get("SYSTEM/PRVAUT", 13, listing, sizeof(listing)) != -2 ||
+        object_store_put_as(1000U, "A/NOTE", 6, "new", 3) != 0 ||
+        object_store_get_as(2000U, "A/NOTE", 6, bytes, sizeof(bytes)) != -13) {
+        fputs("a deleted object's grant carried over\n", stderr);
+        return 0;
+    }
+    /* A failed table write leaves the grant unchanged in memory. */
+    if (object_store_set_private("A/NOTE", 6, 2000U, 1U) != 0) return 0;
+    fail_write_number = write_count + 1U;
+    if (object_store_set_private("A/NOTE", 6, 2000U, 2U) == 0 ||
+        object_store_put_as(2000U, "A/NOTE", 6, "edit", 4) != -13) {
+        fputs("failed table write changed the grant\n", stderr);
+        return 0;
+    }
+    fail_write_number = 0;
+    if (object_store_init() < 0 ||
+        object_store_get_as(2000U, "A/NOTE", 6, bytes, sizeof(bytes)) != 3) return 0;
+    /* Table capacity: 64 entries. */
+    for (uint32_t i = 1; i < 64U; ++i)
+        if (object_store_set_private("A/NOTE", 6, 4000U + i, 1U) != 0) {
+            fputs("private table fill failed\n", stderr);
+            return 0;
+        }
+    if (object_store_set_private("A/NOTE", 6, 5000U, 1U) != -28 ||
+        object_store_set_private("A/NOTE", 6, 4001U, 2U) != 0 ||
+        object_store_revoke_user(4001U) != 0 ||
+        object_store_private_count(&damaged) != 63U ||
+        object_store_set_private("A/NOTE", 6, 5000U, 1U) != 0) {
+        fputs("private table limit or revoke_user failed\n", stderr);
+        return 0;
+    }
+    /* Mounting drops entries whose object is gone and rewrites the table. */
+    static uint8_t table[12U + 64U * 40U + 4U];
+    const char *names[2] = {"A/NOTE", "A/GONE"};
+    const uint32_t users[2] = {2000U, 2000U};
+    const uint32_t levels[2] = {1U, 2U};
+    uint32_t size = build_private_table(table, names, users, levels, 2U);
+    if (object_store_put("SYSTEM/PRVAUT", 13, table, size) != 0 ||
+        object_store_init() != 0 ||
+        object_store_private_count(&damaged) != 1U || damaged ||
+        object_store_get("SYSTEM/PRVAUT", 13, listing, sizeof(listing)) != 12 + 40 + 4 ||
+        object_store_get_as(2000U, "A/NOTE", 6, bytes, sizeof(bytes)) != 3 ||
+        object_store_put_as(1000U, "A/GONE", 6, "x", 1) != 0 ||
+        object_store_get_as(2000U, "A/GONE", 6, bytes, sizeof(bytes)) != -13) {
+        fputs("mount did not drop grants for missing objects\n", stderr);
+        return 0;
+    }
+    /* A damaged table grants nothing; the next change replaces it. */
+    table[20] ^= 1U;
+    if (object_store_put("SYSTEM/PRVAUT", 13, table, size) != 0 ||
+        object_store_init() != 0 ||
+        object_store_private_count(&damaged) != 0U || !damaged ||
+        object_store_get_as(2000U, "A/NOTE", 6, bytes, sizeof(bytes)) != -13 ||
+        object_store_set_private("A/NOTE", 6, 2000U, 1U) != 0 ||
+        object_store_private_count(&damaged) != 1U || damaged ||
+        object_store_init() != 0 ||
+        object_store_get_as(2000U, "A/NOTE", 6, bytes, sizeof(bytes)) != 3) {
+        fputs("damaged private table was trusted or not replaced\n", stderr);
+        return 0;
+    }
+    return 1;
+}
+
+/* Authorization lists (2026-12-06). */
+static int verify_authorization_lists(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    uint8_t bytes[8] = {0};
+    uint8_t listing[OBJECT_CAPACITY];
+    int damaged = 0;
+    const char *list_name = 0;
+    uint32_t owner = 0, count = 0, user = 0, level = 0;
+    if (object_store_init() != 0) return 0;
+    object_store_set_job_group(0U);
+    if (object_store_put_as(1000U, "A/DOC", 5, "doc", 3) != 0 ||
+        object_store_put_as(1000U, "A/LOG", 5, "log", 3) != 0 ||
+        object_store_autl_create("staff", 5, 1000U) != 0 ||
+        object_store_autl_create("STAFF", 5, 1000U) != -17 ||
+        object_store_autl_create("1BAD", 4, 1000U) != -22 ||
+        object_store_autl_create("TOOLONGNAME", 11, 1000U) != -22 ||
+        object_store_autl_set("STAFF", 5, 2000U, 1U) != 0 ||
+        object_store_autl_set("STAFF", 5, 3000U, 2U) != 0 ||
+        object_store_autl_set("STAFF", 5, 4000U, 0U) != -61 ||
+        object_store_autl_set("NOLIST", 6, 2000U, 1U) != -2 ||
+        object_store_get_as(2000U, "A/DOC", 5, bytes, sizeof(bytes)) != -13 ||
+        object_store_set_autl("A/DOC", 5, "staff", 5) != 0 ||
+        object_store_set_autl("A/LOG", 5, "STAFF", 5) != 0 ||
+        object_store_set_autl("A/DOC", 5, "NOLIST", 6) != -2 ||
+        object_store_get_as(2000U, "A/DOC", 5, bytes, sizeof(bytes)) != 3 ||
+        object_store_put_as(2000U, "A/DOC", 5, "x", 1) != -13 ||
+        object_store_put_as(3000U, "A/DOC", 5, "by3", 3) != 0 ||
+        object_store_get_as(4000U, "A/DOC", 5, bytes, sizeof(bytes)) != -13 ||
+        object_store_list_as(2000U, listing, sizeof(listing)) != 2 ||
+        object_store_get_autl("A/DOC", 5, &list_name) != 0 ||
+        memcmp(list_name, "STAFF     ", 10) != 0 ||
+        object_store_get_private("A/DOC", 5, 0U, &user, &level) != -2) {
+        fputs("authorization list grants were not enforced\n", stderr);
+        return 0;
+    }
+    /* A list change applies at once to every object it secures. */
+    if (object_store_autl_set("STAFF", 5, 2000U, 2U) != 0 ||
+        object_store_put_as(2000U, "A/LOG", 5, "by2", 3) != 0 ||
+        object_store_autl_set("STAFF", 5, 2000U, 0U) != 0 ||
+        object_store_get_as(2000U, "A/LOG", 5, bytes, sizeof(bytes)) != -13) {
+        fputs("authorization list change did not apply\n", stderr);
+        return 0;
+    }
+    /* A private grant and a list combine; the higher level wins. */
+    if (object_store_set_private("A/DOC", 5, 3000U, 1U) != 0 ||
+        object_store_put_as(3000U, "A/DOC", 5, "again", 5) != 0 ||
+        object_store_set_private("A/DOC", 5, 3000U, 0U) != 0 ||
+        object_store_get_autl("A/DOC", 5, &list_name) != 0) {
+        fputs("private grant and list did not combine\n", stderr);
+        return 0;
+    }
+    /* Survives a remount; a list in use cannot be deleted. */
+    if (object_store_init() != 0 ||
+        object_store_put_as(3000U, "A/DOC", 5, "after", 5) != 0 ||
+        object_store_autl_delete("STAFF", 5) != -16 ||
+        object_store_autl_get(0U, &list_name, &owner, &count) != 0 ||
+        owner != 1000U || count != 1U ||
+        object_store_autl_entry(0U, 0U, &user, &level) != 0 || user != 3000U || level != 2U ||
+        object_store_autl_index("staff", 5) != 0) {
+        fputs("authorization list did not survive remount\n", stderr);
+        return 0;
+    }
+    /* Deleting a secured object drops its link; unlinking frees the list. */
+    if (object_store_delete_as(1000U, "A/LOG", 5) != 0 ||
+        object_store_set_autl("A/DOC", 5, 0, 0U) != 0 ||
+        object_store_set_autl("A/DOC", 5, 0, 0U) != -61 ||
+        object_store_get_as(3000U, "A/DOC", 5, bytes, sizeof(bytes)) != -13 ||
+        object_store_private_count(&damaged) != 0U ||
+        object_store_autl_delete("STAFF", 5) != 0 ||
+        object_store_autl_count(&damaged) != 0U || damaged ||
+        object_store_get("SYSTEM/AUTL", 11, listing, sizeof(listing)) != -2) {
+        fputs("unlinking or deleting the list failed\n", stderr);
+        return 0;
+    }
+    /* revoke_user removes a profile from lists; a damaged table grants nothing. */
+    if (object_store_autl_create("OPS", 3, 1000U) != 0 ||
+        object_store_autl_set("OPS", 3, 2000U, 1U) != 0 ||
+        object_store_autl_set("OPS", 3, 3000U, 1U) != 0 ||
+        object_store_set_autl("A/DOC", 5, "OPS", 3) != 0 ||
+        object_store_revoke_user(2000U) != 0 ||
+        object_store_get_as(2000U, "A/DOC", 5, bytes, sizeof(bytes)) != -13 ||
+        object_store_get_as(3000U, "A/DOC", 5, bytes, sizeof(bytes)) != 5) {
+        fputs("revoke_user did not clear list entries\n", stderr);
+        return 0;
+    }
+    int size = object_store_get("SYSTEM/AUTL", 11, listing, sizeof(listing));
+    if (size <= 0) return 0;
+    listing[20] ^= 1U;
+    if (object_store_put("SYSTEM/AUTL", 11, listing, (uint32_t)size) != 0 ||
+        object_store_init() != 0 ||
+        object_store_autl_count(&damaged) != 0U || !damaged ||
+        object_store_get_as(3000U, "A/DOC", 5, bytes, sizeof(bytes)) != -13 ||
+        object_store_private_count(&damaged) != 1U) {
+        fputs("damaged list table was trusted, or its link was dropped\n", stderr);
+        return 0;
+    }
+    /* Replacing the damaged table drops old links, so a new list ID 1 grants nothing. */
+    if (object_store_autl_create("NEW", 3, 1000U) != 0 ||
+        object_store_autl_set("NEW", 3, 3000U, 2U) != 0 ||
+        object_store_private_count(&damaged) != 0U ||
+        object_store_get_as(3000U, "A/DOC", 5, bytes, sizeof(bytes)) != -13) {
+        fputs("an old list link reached a new list\n", stderr);
+        return 0;
+    }
+    return 1;
+}
+
+/* 16 KiB values (2026-12-06) and a bank that cannot hold them all. */
+static uint8_t big_value[OPEN400I_OBJECT_MAX_BYTES + 1U];
+static uint8_t big_read[OPEN400I_OBJECT_MAX_BYTES];
+
+static int verify_large_values(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    for (uint32_t i = 0; i < sizeof(big_value); ++i) big_value[i] = (uint8_t)(i * 7U + 3U);
+    if (OPEN400I_OBJECT_MAX_BYTES != 16384U || object_store_init() != 0 ||
+        object_store_put("BIG/ONE", 7, big_value, OPEN400I_OBJECT_MAX_BYTES) != 0 ||
+        object_store_put("BIG/TOO", 7, big_value, OPEN400I_OBJECT_MAX_BYTES + 1U) != -7 ||
+        object_store_init() != 0 ||
+        object_store_get("BIG/ONE", 7, big_read, sizeof(big_read)) != (int)OPEN400I_OBJECT_MAX_BYTES ||
+        memcmp(big_read, big_value, OPEN400I_OBJECT_MAX_BYTES) != 0 ||
+        object_store_get("BIG/ONE", 7, big_read, 4096U) != -28) {
+        fputs("16 KiB value did not round-trip\n", stderr);
+        return 0;
+    }
+    /* Fill with 16 KiB values until the store refuses; what was kept stays. */
+    char name[16];
+    uint32_t stored = 0;
+    int result = 0;
+    for (uint32_t n = 0; n < 200U; ++n) {
+        snprintf(name, sizeof(name), "BIG/V%u", n);
+        big_value[0] = (uint8_t)n;
+        result = object_store_put(name, (uint32_t)strlen(name), big_value,
+                                  OPEN400I_OBJECT_MAX_BYTES);
+        if (result != 0) break;
+        ++stored;
+    }
+    if (result == 0 || stored < 100U || object_store_init() != 0) {
+        fputs("a full bank of 16 KiB values was not refused cleanly\n", stderr);
+        return 0;
+    }
+    for (uint32_t n = 0; n < stored; ++n) {
+        snprintf(name, sizeof(name), "BIG/V%u", n);
+        if (object_store_get(name, (uint32_t)strlen(name), big_read, sizeof(big_read)) !=
+                (int)OPEN400I_OBJECT_MAX_BYTES || big_read[0] != (uint8_t)n ||
+            memcmp(big_read + 1, big_value + 1, OPEN400I_OBJECT_MAX_BYTES - 1U) != 0) {
+            fputs("a kept 16 KiB value changed after the store filled\n", stderr);
+            return 0;
+        }
+    }
+    /* Deleting frees room again (after compaction). */
+    for (uint32_t n = 0; n < 20U; ++n) {
+        snprintf(name, sizeof(name), "BIG/V%u", n);
+        if (object_store_delete(name, (uint32_t)strlen(name)) != 0) return 0;
+    }
+    if (object_store_put("BIG/AGAIN", 9, big_value, OPEN400I_OBJECT_MAX_BYTES) != 0) {
+        fputs("space was not reused after deletes\n", stderr);
+        return 0;
+    }
+    printf("16 KiB values: %u fit in one bank (failure code %d)\n", stored, result);
+    return 1;
+}
+
+/*
+ * Storage-error recovery (2026-12-06): after a failed write the next call
+ * mounts the store again by itself; nothing calls object_store_init here.
+ */
+static int verify_block_batches(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    oversized_commands = 0;
+    for (uint32_t i = 0; i < sizeof(big_value); ++i) big_value[i] = (uint8_t)(i * 13U + 1U);
+    if (object_store_init() != 0) return 0;
+    /* 16 KiB = 32 data sectors: 4 data commands, then the header, the end
+     * marker (this put is right after a mount) and the commit as
+     * single-sector writes (35 sectors written in all). */
+    reset_counts();
+    uint32_t writes_before = write_count;
+    if (object_store_put("BAT/BIG", 7, big_value, 16384U) != 0 ||
+        write_commands != 4U || write_sectors != 32U ||
+        write_count - writes_before != 35U) {
+        fprintf(stderr, "16 KiB put used %u commands for %u sectors\n",
+                write_commands, write_sectors);
+        return 0;
+    }
+    reset_counts();
+    memset(big_read, 0, sizeof(big_read));
+    if (object_store_get("BAT/BIG", 7, big_read, sizeof(big_read)) != 16384 ||
+        read_commands != 4U || read_sectors != 32U ||
+        memcmp(big_read, big_value, 16384U) != 0) {
+        fprintf(stderr, "16 KiB get used %u commands for %u sectors\n",
+                read_commands, read_sectors);
+        return 0;
+    }
+    /* Sizes around the batch edges: the partial last sector and the bytes
+     * after the value in the batch must not leak into the result. */
+    static const uint32_t sizes[] = {1U, 511U, 512U, 513U, 4095U, 4096U, 4097U, 8191U, 12289U};
+    char name[16];
+    for (uint32_t n = 0; n < sizeof(sizes) / sizeof(sizes[0]); ++n) {
+        snprintf(name, sizeof(name), "BAT/S%u", n);
+        big_value[0] = (uint8_t)(n + 1U);
+        if (object_store_put(name, (uint32_t)strlen(name), big_value, sizes[n]) != 0) return 0;
+    }
+    if (object_store_init() != 0) return 0;
+    for (uint32_t n = 0; n < sizeof(sizes) / sizeof(sizes[0]); ++n) {
+        snprintf(name, sizeof(name), "BAT/S%u", n);
+        memset(big_read, 0xEE, sizeof(big_read));
+        big_value[0] = (uint8_t)(n + 1U);
+        if (object_store_get(name, (uint32_t)strlen(name), big_read, sizeof(big_read)) !=
+                (int)sizes[n] || memcmp(big_read, big_value, sizes[n]) != 0 ||
+            big_read[sizes[n]] != 0xEE) {
+            fprintf(stderr, "value of %u bytes did not round-trip\n", sizes[n]);
+            return 0;
+        }
+    }
+    /* A write that fails in the middle of the third data command: the old
+     * value stays, and the next put after the remount lands cleanly. */
+    big_value[0] = 0x55;
+    fail_write_number = write_count + 19U;
+    if (object_store_put("BAT/BIG", 7, big_value, 16384U) != -5) {
+        fputs("failed multi-block write was not reported\n", stderr);
+        return 0;
+    }
+    fail_write_number = 0;
+    big_value[0] = (uint8_t)1U;
+    memset(big_read, 0, sizeof(big_read));
+    if (object_store_get("BAT/BIG", 7, big_read, sizeof(big_read)) != 16384 ||
+        big_read[0] != (uint8_t)1U || memcmp(big_read + 1, big_value + 1, 16383U) != 0) {
+        fputs("old value lost after a failed multi-block write\n", stderr);
+        return 0;
+    }
+    big_value[0] = 0x66;
+    if (object_store_put("BAT/BIG", 7, big_value, 16384U) != 0 || object_store_init() != 0 ||
+        object_store_get("BAT/BIG", 7, big_read, sizeof(big_read)) != 16384 ||
+        big_read[0] != 0x66) {
+        fputs("put after a failed multi-block write did not land\n", stderr);
+        return 0;
+    }
+    if (oversized_commands != 0U) {
+        fputs("the store issued a command larger than the limit\n", stderr);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Crash-point enumeration (2026-12-06): a short workload of puts, deletes
+ * and a compaction is cut off by a power loss after every single write in
+ * turn (the write either lands whole or is torn), then the disk is mounted
+ * again. Every object must show the state after the last operation that
+ * reported success, or after the one in flight, and the store must accept
+ * new writes. This checks the write ordering, not just a few chosen points.
+ */
+#define CRASH_OBJECTS 4U
+#define CRASH_OPS 14U
+static const char *const crash_names[CRASH_OBJECTS] = {"CR/BIG", "CR/SMALL", "CR/MID", "CR/NEW"};
+static uint8_t crash_snapshot[TEST_DISK_SECTORS - OBJECT_SELECTOR_FIRST][TEST_SECTOR_BYTES];
+static uint8_t crash_value[OPEN400I_OBJECT_MAX_BYTES];
+static uint8_t crash_read[OPEN400I_OBJECT_MAX_BYTES];
+
+static uint32_t crash_size(uint32_t object, int version)
+{
+    static const uint32_t sizes[CRASH_OBJECTS] = {16384U, 100U, 5000U, 600U};
+    return object == 3U ? sizes[3] + (uint32_t)version * 700U : sizes[object];
+}
+
+static void crash_fill(uint32_t object, int version)
+{
+    uint32_t size = crash_size(object, version);
+    for (uint32_t i = 0; i < size; ++i)
+        crash_value[i] = (uint8_t)(i * 31U + object * 7U + (uint32_t)version * 13U + 1U);
+}
+
+static int crash_put(uint32_t object, int version)
+{
+    crash_fill(object, version);
+    return object_store_put(crash_names[object], (uint32_t)strlen(crash_names[object]),
+                            crash_value, crash_size(object, version));
+}
+
+static int crash_matches(const int state[CRASH_OBJECTS])
+{
+    for (uint32_t o = 0; o < CRASH_OBJECTS; ++o) {
+        int got = object_store_get(crash_names[o], (uint32_t)strlen(crash_names[o]),
+                                   crash_read, sizeof(crash_read));
+        if (state[o] < 0) {
+            if (got != -2) return 0;
+            continue;
+        }
+        crash_fill(o, state[o]);
+        if (got != (int)crash_size(o, state[o]) ||
+            memcmp(crash_read, crash_value, (size_t)got) != 0) return 0;
+    }
+    return 1;
+}
+
+static int verify_crash_points(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    crash_from = 0;
+    /* Before: SMALL v0, MID v0, then BIG rewritten until the bank is nearly
+     * full, so the workload below has to compact. */
+    int big_version = 0;
+    uint32_t objects = 0, capacity = 0, used = 0, log_capacity = 0, bank = 0;
+    if (object_store_init() != 0 || crash_put(1, 0) != 0 || crash_put(2, 0) != 0)
+        return 0;
+    for (;;) {
+        if (object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0)
+            return 0;
+        if (used + 34U * 4U > log_capacity) break;
+        if (crash_put(0, big_version++) != 0) return 0;
+    }
+    uint32_t start_bank = bank;
+    memcpy(crash_snapshot, test_disk[OBJECT_SELECTOR_FIRST], sizeof(crash_snapshot));
+
+    /* The workload and the state after each operation. */
+    uint32_t op_object[CRASH_OPS];
+    int op_version[CRASH_OPS]; /* -1: delete */
+    int states[CRASH_OPS + 1U][CRASH_OBJECTS];
+    int state[CRASH_OBJECTS] = {big_version - 1, 0, 0, -1};
+    int next_version[CRASH_OBJECTS] = {big_version, 1, 1, 0};
+    memcpy(states[0], state, sizeof(state));
+    for (uint32_t i = 0; i < CRASH_OPS; ++i) {
+        uint32_t o = i % CRASH_OBJECTS;
+        op_object[i] = o;
+        if (o == 2U && state[2] >= 0) op_version[i] = -1;
+        else op_version[i] = next_version[o]++;
+        state[o] = op_version[i];
+        memcpy(states[i + 1U], state, sizeof(state));
+    }
+
+    /* Uninterrupted run: how many writes, and that it compacted. */
+    if (object_store_init() != 0) return 0;
+    uint32_t base = write_count;
+    for (uint32_t i = 0; i < CRASH_OPS; ++i) {
+        int r = op_version[i] < 0
+            ? object_store_delete(crash_names[op_object[i]], (uint32_t)strlen(crash_names[op_object[i]]))
+            : crash_put(op_object[i], op_version[i]);
+        if (r != 0) { fprintf(stderr, "crash workload op %u failed: %d\n", i, r); return 0; }
+    }
+    uint32_t total = write_count - base;
+    if (object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        bank == start_bank || !crash_matches(states[CRASH_OPS])) {
+        fputs("crash workload did not compact or did not round-trip\n", stderr);
+        return 0;
+    }
+
+    uint32_t cases = 0;
+    for (uint32_t mode = 0; mode < 2U; ++mode) {
+        for (uint32_t k = 1; k <= total; ++k) {
+            memcpy(test_disk[OBJECT_SELECTOR_FIRST], crash_snapshot, sizeof(crash_snapshot));
+            if (object_store_init() != 0) return 0;
+            base = write_count;
+            if (mode == 0U) {
+                crash_from = base + k + 1U;      /* write k lands, then power off */
+            } else {
+                tear_write_number = base + k;   /* write k is torn */
+                crash_from = base + k + 1U;
+            }
+            uint32_t done = 0;
+            while (done < CRASH_OPS) {
+                int r = op_version[done] < 0
+                    ? object_store_delete(crash_names[op_object[done]],
+                                          (uint32_t)strlen(crash_names[op_object[done]]))
+                    : crash_put(op_object[done], op_version[done]);
+                if (r != 0) break;
+                ++done;
+            }
+            crash_from = 0;
+            tear_write_number = 0;
+            if (object_store_init() < 0) {
+                fprintf(stderr, "remount failed after crash at write %u (mode %u)\n", k, mode);
+                return 0;
+            }
+            int ok = crash_matches(states[done]) ||
+                     (done < CRASH_OPS && crash_matches(states[done + 1U]));
+            /* The store takes a new write and keeps it over a remount, and
+             * that mount finds a clean tail (no leftovers of the crash). */
+            if (ok) {
+                crash_fill(3, 9);
+                ok = object_store_put("CR/AFTER", 8, crash_value, 777U) == 0 &&
+                     object_store_init() == 0 &&
+                     object_store_get("CR/AFTER", 8, crash_read, sizeof(crash_read)) == 777 &&
+                     memcmp(crash_read, crash_value, 777U) == 0;
+            }
+            if (!ok) {
+                fprintf(stderr, "crash at write %u of %u (mode %u, %u ops done) left a wrong state\n",
+                        k, total, mode, done);
+                return 0;
+            }
+            ++cases;
+        }
+    }
+    printf("Crash points: %u writes, %u cases, all recovered\n", total, cases);
+    return 1;
+}
+
+static int verify_storage_recovery(void)
+{
+    uint8_t bytes[OPEN400I_OBJECT_MAX_BYTES];
+    for (uint32_t offset = 1; offset <= 3U; ++offset) {
+        memset(test_disk, 0, sizeof(test_disk));
+        write_count = 0;
+        fail_write_number = 0;
+        tear_write_number = 0;
+        fail_all_writes = 0;
+        if (object_store_init() != 0 || object_store_put("BASE/KEEP", 9, "safe", 4) != 0)
+            return 0;
+        uint32_t before = object_store_recoveries();
+        /* 1: the data sector, 2: the header, 3: the commit is torn. */
+        tear_write_number = write_count + offset;
+        int result = object_store_put("BASE/LOST", 9, "torn", 4);
+        tear_write_number = 0;
+        if (result != -5 ||
+            object_store_get("BASE/KEEP", 9, bytes, sizeof(bytes)) != 4 ||
+            object_store_recoveries() != before + 1U ||
+            object_store_get("BASE/LOST", 9, bytes, sizeof(bytes)) != -2 ||
+            object_store_put("BASE/NEXT", 9, "next", 4) != 0 ||
+            object_store_recoveries() != before + 1U ||
+            object_store_init() != 0 ||
+            object_store_get("BASE/NEXT", 9, bytes, sizeof(bytes)) != 4 ||
+            object_store_get("BASE/KEEP", 9, bytes, sizeof(bytes)) != 4 ||
+            memcmp(bytes, "safe", 4) != 0) {
+            fprintf(stderr, "no recovery after a torn write (sector %u)\n", offset);
+            return 0;
+        }
+    }
+    /* A device that refuses every write: reads still work, writes keep failing. */
+    fail_all_writes = 1;
+    if (object_store_put("BASE/W1", 7, "x", 1) != -5 ||
+        object_store_get("BASE/KEEP", 9, bytes, sizeof(bytes)) != 4 ||
+        object_store_put("BASE/W2", 7, "x", 1) != -5 ||
+        object_store_get("BASE/NEXT", 9, bytes, sizeof(bytes)) != 4) {
+        fputs("reads failed while writes were refused\n", stderr);
+        fail_all_writes = 0;
+        return 0;
+    }
+    fail_all_writes = 0;
+    if (object_store_put("BASE/W3", 7, "ok", 2) != 0 ||
+        object_store_get("BASE/W1", 7, bytes, sizeof(bytes)) != -2) {
+        fputs("writes did not resume after the device recovered\n", stderr);
+        return 0;
+    }
+    /* A failure in the middle of compaction: the old bank stays selected. */
+    uint32_t objects = 0, capacity = 0, used = 0, log_capacity = 0, bank = 0, start_bank = 0;
+    memset(bytes, 'b', sizeof(bytes));
+    if (object_store_usage(&objects, &capacity, &used, &log_capacity, &start_bank) != 0)
+        return 0;
+    int failed = 0;
+    for (uint32_t n = 0; n < 200U && !failed; ++n) {
+        if (object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0)
+            return 0;
+        /* The next 16 KiB put does not fit: it compacts first. */
+        if (log_capacity - used < OPEN400I_OBJECT_MAX_BYTES / 512U + 2U) {
+            fail_write_number = write_count + 5U; /* inside the compaction copy */
+            failed = object_store_put("BASE/BIG", 8, bytes, sizeof(bytes)) == -5;
+            fail_write_number = 0;
+            if (!failed) {
+                fputs("compaction failure was not reported\n", stderr);
+                return 0;
+            }
+        } else if (object_store_put("BASE/BIG", 8, bytes, sizeof(bytes)) != 0) {
+            return 0;
+        }
+    }
+    if (!failed ||
+        object_store_get("BASE/KEEP", 9, bytes, sizeof(bytes)) != 4 ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        bank != start_bank ||
+        object_store_get("BASE/BIG", 8, bytes, sizeof(bytes)) != (int)OPEN400I_OBJECT_MAX_BYTES ||
+        bytes[100] != 'b' ||
+        object_store_put("BASE/BIG", 8, bytes, sizeof(bytes)) != 0 ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        bank == start_bank) {
+        fputs("a failed compaction was not recovered\n", stderr);
         return 0;
     }
     return 1;
@@ -157,6 +841,139 @@ static int verify_object_authority(void)
     object_store_set_job_group(20U);
     if (object_store_get_as(2000U, "STUDENT/NOTE", 12, bytes, sizeof(bytes)) != -13) {
         fputs("revoked group access remained available\n", stderr);
+        return 0;
+    }
+    /* Group change: members replace the value, nothing more; it persists. */
+    uint32_t auth_owner = 0, auth_group = 0, auth_flags = 0;
+    object_store_set_job_group(10U);
+    if (object_store_set_group_change_as(2000U, "STUDENT/NOTE", 12, 1) != -13 ||
+        object_store_set_group_change_as(1000U, "STUDENT/NOTE", 12, 1) != 0 ||
+        object_store_get_authority("STUDENT/NOTE", 12, &auth_owner, &auth_group,
+                                   &auth_flags) != 0 ||
+        auth_owner != 1000U || auth_group != 10U || auth_flags != 6U ||
+        object_store_put_as(2000U, "STUDENT/NOTE", 12, "group", 5) != 0 ||
+        object_store_delete_as(2000U, "STUDENT/NOTE", 12) != -13 ||
+        object_store_set_public_read_as(2000U, "STUDENT/NOTE", 12, 1) != -13 ||
+        object_store_init() < 0 ||
+        object_store_get_authority("STUDENT/NOTE", 12, &auth_owner, &auth_group,
+                                   &auth_flags) != 0 ||
+        auth_owner != 1000U || auth_flags != 6U ||
+        object_store_get_as(1000U, "STUDENT/NOTE", 12, bytes, sizeof(bytes)) != 5 ||
+        memcmp(bytes, "group", 5) != 0) {
+        fputs("group change authority failed\n", stderr);
+        return 0;
+    }
+    object_store_set_job_group(20U);
+    if (object_store_put_as(2000U, "STUDENT/NOTE", 12, "other", 5) != -13) {
+        fputs("another group replaced a group-change object\n", stderr);
+        return 0;
+    }
+    object_store_set_job_group(10U);
+    if (object_store_set_group_change_as(1000U, "STUDENT/NOTE", 12, 0) != 0 ||
+        object_store_put_as(2000U, "STUDENT/NOTE", 12, "other", 5) != -13) {
+        fputs("revoked group change remained available\n", stderr);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Regression for rewrites that land exactly when the bank is full: the
+ * authority change or owner transfer must keep its own value after the
+ * compaction it triggers, and the new owner must survive a remount.
+ */
+static int verify_rewrite_during_compaction(void)
+{
+    uint8_t bytes[16] = {0};
+    uint32_t owner = 0;
+    for (int variant = 0; variant < 2; ++variant) {
+        memset(test_disk, 0, sizeof(test_disk));
+        write_count = 0;
+        fail_write_number = 0;
+        tear_write_number = 0;
+        if (object_store_init() != 0 ||
+            object_store_put_as(1000U, "LIB/ALPHA", 9, "alpha", 5) != 0)
+            return 0;
+        /* 1 + 1023 records fills the 1024-record bank exactly. */
+        for (uint32_t i = 0; i < 1023U; ++i)
+            if (object_store_put_as(1000U, "LIB/BRAVO", 9, "bravo-value", 11) != 0)
+                return 0;
+        int result = variant == 0
+            ? object_store_set_public_read_as(1000U, "LIB/ALPHA", 9, 1)
+            : object_store_reassign("LIB/ALPHA", 9, 3000U, 0, 0);
+        memset(bytes, 0, sizeof(bytes));
+        if (result != 0 ||
+            object_store_get("LIB/ALPHA", 9, bytes, sizeof(bytes)) != 5 ||
+            memcmp(bytes, "alpha", 5) != 0) {
+            fprintf(stderr, "rewrite variant %d corrupted its value: result=%d value=%.11s\n",
+                    variant, result, (const char *)bytes);
+            return 0;
+        }
+    }
+    /* Ownership moved: the new owner controls it, the old one does not. */
+    if (object_store_init() < 0 ||
+        object_store_get_owner("LIB/ALPHA", 9, &owner) != 0 || owner != 3000U ||
+        object_store_delete_as(1000U, "LIB/ALPHA", 9) != -13 ||
+        object_store_count_owned(3000U) != 1 || object_store_count_owned(1000U) != 1 ||
+        object_store_reassign("LIB/BRAVO", 9, 3000U, "new", 3) != 0 ||
+        object_store_get_as(3000U, "LIB/BRAVO", 9, bytes, sizeof(bytes)) != 3 ||
+        memcmp(bytes, "new", 3) != 0 ||
+        object_store_reassign("LIB/NONE", 8, 3000U, 0, 0) != -2 ||
+        object_store_reassign("LIB/ALPHA", 9, 0U, 0, 0) != -22 ||
+        object_store_delete_as(3000U, "LIB/ALPHA", 9) != 0 ||
+        object_store_get_owner("LIB/ALPHA", 9, &owner) != -2) {
+        fputs("ownership transfer checks failed\n", stderr);
+        return 0;
+    }
+    /* SYSTEM/ is kernel-only: programs (non-zero IDs) get -13 and see nothing. */
+    uint8_t listing[OBJECT_CAPACITY];
+    if (object_store_put_as(1000U, "SYSTEM/QUEUE9", 13, "x", 1) != -13 ||
+        object_store_put_owned(1000U, "system/queue1000", 16, "q", 1) != 0 ||
+        object_store_get_owner("SYSTEM/QUEUE1000", 16, &owner) != 0 || owner != 1000U ||
+        object_store_get_as(1000U, "SYSTEM/QUEUE1000", 16, bytes, sizeof(bytes)) != -13 ||
+        object_store_delete_as(1000U, "SYSTEM/QUEUE1000", 16) != -13 ||
+        object_store_set_public_read_as(1000U, "SYSTEM/QUEUE1000", 16, 1) != -13 ||
+        object_store_put_as(1000U, "SYSTEM/QUEUE1000", 16, "y", 1) != -13 ||
+        object_store_list_as(1000U, listing, sizeof(listing)) != 0 ||
+        object_store_list_as(0U, listing, sizeof(listing)) != 2 ||
+        object_store_get_as(0U, "SYSTEM/QUEUE1000", 16, bytes, sizeof(bytes)) != 1 ||
+        object_store_put_owned(0U, "SYSTEM/BAD", 10, "z", 1) != -22 ||
+        object_store_put_as(1000U, "SYSTEMS/OK", 10, "ok", 2) != 0) {
+        fputs("SYSTEM namespace guard failed\n", stderr);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Selector format: stores written before 2026-12-06 (format 1) are upgraded
+ * to format 3 (format 2 since 2026-12-06, 3 for 16 KiB values) at mount
+ * with nothing else changed; a format this kernel does
+ * not know is refused rather than replayed.
+ */
+static int verify_selector_upgrade(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    uint8_t bytes[8] = {0};
+    if (object_store_init() != 0 ||
+        object_store_put("DEMO/KEEP", 9, "kept", 4) != 0 ||
+        test_disk[OBJECT_SELECTOR_FIRST][19] != 3U) {
+        fputs("new selectors are not format 3\n", stderr);
+        return 0;
+    }
+    make_selector_format1(0U);
+    if (object_store_init() != 0 || test_disk[OBJECT_SELECTOR_FIRST][19] != 3U ||
+        object_store_get("DEMO/KEEP", 9, bytes, sizeof(bytes)) != 4 ||
+        memcmp(bytes, "kept", 4) != 0) {
+        fputs("format 1 selector was not upgraded in place\n", stderr);
+        return 0;
+    }
+    test_disk[OBJECT_SELECTOR_FIRST][19] = 4U;
+    if (object_store_init() >= 0) {
+        fputs("unknown selector format was mounted\n", stderr);
         return 0;
     }
     return 1;
@@ -266,8 +1083,9 @@ int main(void)
 
     char extra_name[] = "DEMO/O00";
     uint8_t tiny_value = 0x5A;
-    for (uint32_t i = 0; i < 31; ++i) {
-        extra_name[6] = (char)('0' + i / 10U);
+    for (uint32_t i = 0; i + 1U < OPEN400I_OBJECT_MAX_COUNT; ++i) {
+        extra_name[5] = (char)('A' + i / 100U);
+        extra_name[6] = (char)('0' + i / 10U % 10U);
         extra_name[7] = (char)('0' + i % 10U);
         if (object_store_put(extra_name, 8, &tiny_value, 1) != 0) {
             fputs("object capacity fill failed\n", stderr);
@@ -279,10 +1097,10 @@ int main(void)
         return 14;
     }
     uint8_t list_buffer[OBJECT_CAPACITY];
-    if (object_store_list(list_buffer, sizeof(list_buffer)) != 32 ||
+    if (object_store_list(list_buffer, sizeof(list_buffer)) != (int)OPEN400I_OBJECT_MAX_COUNT ||
         object_store_list(list_buffer, OPEN400I_OBJECT_LIST_ENTRY_BYTES) != -28 ||
         object_store_init() < 0 ||
-        object_store_list(list_buffer, sizeof(list_buffer)) != 32 ||
+        object_store_list(list_buffer, sizeof(list_buffer)) != (int)OPEN400I_OBJECT_MAX_COUNT ||
         !expect_value(2047)) {
         fputs("full object list did not survive remount\n", stderr);
         return 15;
@@ -293,7 +1111,15 @@ int main(void)
         !verify_interrupted_write(3U, "interrupted commit"))
         return 18;
     if (!verify_object_authority()) return 19;
+    if (!verify_rewrite_during_compaction()) return 20;
+    if (!verify_selector_upgrade()) return 21;
+    if (!verify_private_authority()) return 22;
+    if (!verify_authorization_lists()) return 23;
+    if (!verify_large_values()) return 24;
+    if (!verify_storage_recovery()) return 25;
+    if (!verify_block_batches()) return 26;
+    if (!verify_crash_points()) return 27;
 
-    puts("Object-store compaction, recovery, limits, and remount OK");
+    puts("Object-store compaction, recovery, limits, rewrite-during-compaction, ownership transfer, SYSTEM guard, private authorities, authorization lists, storage-error recovery, and remount OK");
     return 0;
 }

@@ -291,12 +291,16 @@ static int wait_srp_response(struct vio_crq *queue, uint32_t *index,
     return 0;
 }
 
-/* Small synchronous block interface: one READ(10) or WRITE(10) at an LBA. */
-static int submit_rw10(uint64_t unit, struct vio_crq *queue, uint32_t *index,
-                       volatile uint8_t *iu, uint64_t iu_iova,
-                       uint64_t data_iova, uint64_t lba, int write,
-                       uint64_t tag)
+/* Synchronous block interface: one READ(10) or WRITE(10) of 1 to 8
+ * consecutive 512-byte blocks at an LBA (2026-12-06: up to one DMA page;
+ * before that always one block). */
+static int submit_rw10_blocks(uint64_t unit, struct vio_crq *queue,
+                              uint32_t *index, volatile uint8_t *iu,
+                              uint64_t iu_iova, uint64_t data_iova,
+                              uint64_t lba, int write, uint64_t tag,
+                              uint32_t blocks)
 {
+    if (blocks == 0 || blocks > PAGE_BYTES / 512U) return 0x600;
     volatile struct srp_command_iu *command =
         (volatile struct srp_command_iu *)iu;
     for (uint32_t i = 0; i < 256; ++i) iu[i] = 0;
@@ -314,12 +318,13 @@ static int submit_rw10(uint64_t unit, struct vio_crq *queue, uint32_t *index,
     command->cdb[3] = (uint8_t)(lba >> 16);
     command->cdb[4] = (uint8_t)(lba >> 8);
     command->cdb[5] = (uint8_t)lba;
-    command->cdb[8] = 1; /* One 512-byte block. */
+    command->cdb[7] = (uint8_t)(blocks >> 8);
+    command->cdb[8] = (uint8_t)blocks; /* 512-byte blocks. */
     volatile struct srp_direct_descriptor *descriptor =
         (volatile struct srp_direct_descriptor *)(iu + sizeof(*command));
     descriptor->address = data_iova;
     descriptor->key = 0;
-    descriptor->length = 512;
+    descriptor->length = blocks * 512U;
     flush_dma_page(iu);
     if (command->cdb[0] != (write ? 0x2A : 0x28)) return 0x301;
 
@@ -339,6 +344,29 @@ static int submit_rw10(uint64_t unit, struct vio_crq *queue, uint32_t *index,
     __asm__ volatile("sync" ::: "memory");
     advance_crq(index);
     return scsi_status == 0 ? 1 : (int)(0x500U | scsi_status);
+}
+
+static int submit_rw10(uint64_t unit, struct vio_crq *queue, uint32_t *index,
+                       volatile uint8_t *iu, uint64_t iu_iova,
+                       uint64_t data_iova, uint64_t lba, int write,
+                       uint64_t tag)
+{
+    return submit_rw10_blocks(unit, queue, index, iu, iu_iova, data_iova, lba,
+                              write, tag, 1U);
+}
+
+/* Disk commands and sectors moved for the object store since boot. */
+static uint32_t store_read_commands;
+static uint32_t store_read_sectors;
+static uint32_t store_write_commands;
+static uint32_t store_write_sectors;
+
+void vscsi_store_counts(uint32_t counts[4])
+{
+    counts[0] = store_read_commands;
+    counts[1] = store_read_sectors;
+    counts[2] = store_write_commands;
+    counts[3] = store_write_sectors;
 }
 
 int vscsi_block_smoke(uintptr_t fdt_address,
@@ -533,15 +561,18 @@ int vscsi_load_program(uint32_t index, void *program_buffer,
         image_size > program_capacity) return 4;
 
     volatile uint8_t *destination = (volatile uint8_t *)program_buffer;
-    for (uint64_t offset = 0; offset < image_size; offset += 512U) {
-        status = submit_rw10(boot_device.unit_address, boot_queue,
-                             &boot_crq_index, boot_iu, boot_iu_iova,
-                             boot_data_iova, start_lba + offset / 512U, 0,
-                             SRP_TAG_BASE | (0x100 + offset / 512U));
+    /* One command per DMA page (8 blocks) since 2026-12-06. */
+    for (uint64_t offset = 0; offset < image_size; offset += PAGE_BYTES) {
+        uint64_t chunk = image_size - offset;
+        if (chunk > PAGE_BYTES) chunk = PAGE_BYTES;
+        uint32_t blocks = (uint32_t)((chunk + 511U) / 512U);
+        status = submit_rw10_blocks(boot_device.unit_address, boot_queue,
+                                    &boot_crq_index, boot_iu, boot_iu_iova,
+                                    boot_data_iova, start_lba + offset / 512U,
+                                    0, SRP_TAG_BASE | (0x100 + offset / 512U),
+                                    blocks);
         if (status != 1) return 0x200 | status;
         __asm__ volatile("sync" ::: "memory");
-        uint64_t chunk = image_size - offset;
-        if (chunk > 512U) chunk = 512U;
         for (uint64_t i = 0; i < chunk; ++i)
             destination[offset + i] = boot_data[i];
     }
@@ -551,33 +582,53 @@ int vscsi_load_program(uint32_t index, void *program_buffer,
 
 /* Small synchronous sector hooks for the kernel object store. The object log
  * occupies the disk tail, after the bounded host-seeded program area. */
-int vscsi_store_read(uint32_t lba, void *buffer)
+int vscsi_store_read_blocks(uint32_t lba, uint32_t count, void *buffer)
 {
-    if (!boot_session_active || buffer == 0 || lba < OBJECT_STORAGE_FIRST_LBA ||
-        lba >= PROGRAM_DISK_SECTORS) return -1;
-    int status = submit_rw10(boot_device.unit_address, boot_queue,
-                             &boot_crq_index, boot_iu, boot_iu_iova,
-                             boot_data_iova, lba, 0,
-                             SRP_TAG_BASE | (0x100000ULL + lba));
+    if (!boot_session_active || buffer == 0 || count == 0 ||
+        count > VSCSI_STORE_MAX_BLOCKS || lba < OBJECT_STORAGE_FIRST_LBA ||
+        lba >= PROGRAM_DISK_SECTORS || count > PROGRAM_DISK_SECTORS - lba)
+        return -1;
+    ++store_read_commands;
+    store_read_sectors += count;
+    int status = submit_rw10_blocks(boot_device.unit_address, boot_queue,
+                                    &boot_crq_index, boot_iu, boot_iu_iova,
+                                    boot_data_iova, lba, 0,
+                                    SRP_TAG_BASE | (0x100000ULL + lba), count);
     if (status != 1) return -2;
     __asm__ volatile("sync" ::: "memory");
     uint8_t *destination = (uint8_t *)buffer;
-    for (uint32_t i = 0; i < 512; ++i) destination[i] = boot_data[i];
+    for (uint32_t i = 0; i < count * 512U; ++i) destination[i] = boot_data[i];
     return 0;
+}
+
+/* The device writes the blocks of one command in an order it chooses; the
+ * object store only relies on a command being complete when it returns. */
+int vscsi_store_write_blocks(uint32_t lba, uint32_t count, const void *buffer)
+{
+    if (!boot_session_active || buffer == 0 || count == 0 ||
+        count > VSCSI_STORE_MAX_BLOCKS || lba < OBJECT_STORAGE_FIRST_LBA ||
+        lba >= PROGRAM_DISK_SECTORS || count > PROGRAM_DISK_SECTORS - lba)
+        return -1;
+    ++store_write_commands;
+    store_write_sectors += count;
+    const uint8_t *source = (const uint8_t *)buffer;
+    for (uint32_t i = 0; i < count * 512U; ++i) boot_data[i] = source[i];
+    flush_dma_page(boot_data);
+    int status = submit_rw10_blocks(boot_device.unit_address, boot_queue,
+                                    &boot_crq_index, boot_iu, boot_iu_iova,
+                                    boot_data_iova, lba, 1,
+                                    SRP_TAG_BASE | (0x200000ULL + lba), count);
+    return status == 1 ? 0 : -2;
+}
+
+int vscsi_store_read(uint32_t lba, void *buffer)
+{
+    return vscsi_store_read_blocks(lba, 1U, buffer);
 }
 
 int vscsi_store_write(uint32_t lba, const void *buffer)
 {
-    if (!boot_session_active || buffer == 0 || lba < OBJECT_STORAGE_FIRST_LBA ||
-        lba >= PROGRAM_DISK_SECTORS) return -1;
-    const uint8_t *source = (const uint8_t *)buffer;
-    for (uint32_t i = 0; i < 512; ++i) boot_data[i] = source[i];
-    flush_dma_page(boot_data);
-    int status = submit_rw10(boot_device.unit_address, boot_queue,
-                             &boot_crq_index, boot_iu, boot_iu_iova,
-                             boot_data_iova, lba, 1,
-                             SRP_TAG_BASE | (0x200000ULL + lba));
-    return status == 1 ? 0 : -2;
+    return vscsi_store_write_blocks(lba, 1U, buffer);
 }
 
 void vscsi_close(void)

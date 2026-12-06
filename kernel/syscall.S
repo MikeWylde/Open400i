@@ -15,6 +15,13 @@ open400i_syscall_vector_handler:
     std     6, 48(12)
     std     7, 56(12)
     std     8, 64(12)
+    /*
+     * CR (2026-12-06): the MI ABI lets a call change only cr0, so the C
+     * dispatcher's use of cr1 and cr5-cr7 must not reach the program.
+     * Saved in the frame's gpr[28] slot, which nothing else uses.
+     */
+    mfcr    0
+    std     0, 224(12)
     mfspr   0, 273
     std     0, 0(12)
     mfspr   0, 26
@@ -44,6 +51,9 @@ open400i_syscall_vector_handler:
     ld      6, 48(12)
     ld      7, 56(12)
     ld      8, 64(12)
+    /* The program's CR; on SYS_EXIT open400i_user_resume restores the kernel's. */
+    ld      0, 224(12)
+    mtcrf   0xFF, 0
     rfid
     .size open400i_syscall_vector_handler, .-open400i_syscall_vector_handler
 
@@ -73,6 +83,8 @@ open400i_program_vector_handler:
     std     0, 280(12)
     mfspr   0, 18
     std     0, 288(12)
+    mflr    0
+    std     0, 216(12)             /* LR, in the gpr[27] slot (for reports). */
     mfspr   1, 274
     clrrdi  1, 1, 4
     mfspr   2, 275
@@ -95,6 +107,63 @@ open400i_program_vector_handler:
     rfid
     .size open400i_program_vector_handler, .-open400i_program_vector_handler
 
+/*
+ * Decrementer vector code, copied by install_timeout_vector() to 0x900 and
+ * 0x400900 with the handler address patched into the lis/ori pair. Unlike
+ * the shared trampoline it saves the user's r12, r11 and CTR first, so the
+ * handler can resume the program: SPRG1 = r12, frame gpr[30] = r11,
+ * frame gpr[31] = CTR, and r12 = the frame on entry to the handler.
+ */
+    .globl  open400i_timeout_trampoline
+    .globl  open400i_timeout_trampoline_end
+open400i_timeout_trampoline:
+    mtspr   273, 12
+    mfspr   12, 272
+    std     11, 240(12)
+    mfctr   11
+    std     11, 248(12)
+    lis     11, 0                  /* Patched: handler bits 31..16. */
+    ori     11, 11, 0              /* Patched: handler bits 15..0. */
+    mtctr   11
+    bctr
+open400i_timeout_trampoline_end:
+
+    .globl  open400i_timeout_vector_handler
+    .type   open400i_timeout_vector_handler, @function
+/*
+ * Decrementer while a user program runs. A time limit longer than one
+ * decrementer period (0x7FFFFFFF ticks, about 4.2 s at 512 MHz) is split
+ * into chunks: while frame->timeout_chunks (offset 296) is nonzero, count
+ * one off, reload DEC with a full period, restore r11, r12, CTR and CR
+ * (saved in gpr[29]) and return to the program. When no chunks are left,
+ * the limit is over and the program is abandoned through the common fault
+ * path (vector 9), which returns to the kernel like a bad memory access.
+ * Only r11, r12, CTR and CR are touched before the decision; XER and the
+ * other registers are never changed on the resume path.
+ */
+open400i_timeout_vector_handler:
+    mfcr    11
+    std     11, 232(12)
+    ld      11, 296(12)
+    cmpdi   11, 0
+    beq     1f
+    addi    11, 11, -1
+    std     11, 296(12)
+    lis     11, 0x7FFF
+    ori     11, 11, 0xFFFF
+    mtspr   22, 11
+    ld      11, 232(12)
+    mtcrf   0xFF, 11
+    ld      11, 248(12)
+    mtctr   11
+    ld      11, 240(12)
+    mfspr   12, 273
+    rfid
+1:
+    li      0, 9
+    b       .Lfault_vector_common
+    .size open400i_timeout_vector_handler, .-open400i_timeout_vector_handler
+
     .globl  open400i_data_vector_handler
     .globl  open400i_instruction_vector_handler
     .globl  open400i_alignment_vector_handler
@@ -109,6 +178,47 @@ open400i_instruction_vector_handler:
     b       .Lfault_vector_common
 open400i_alignment_vector_handler:
     li      0, 6
+    b       .Lfault_vector_common
+
+/*
+ * More vectors (2026-12-06). Before these were installed, a program that
+ * touched an address outside every segment hung the system, and a vector or
+ * VSX instruction ran whatever the firmware left at 0xF20/0xF40. Codes: 2
+ * machine check, 8 floating point unavailable, 0xA data segment (0x380),
+ * 0xB instruction segment (0x480), 0xC facility unavailable (0xF60), 0xD
+ * trace, 0xE vector unavailable (0xF20), 0xF VSX unavailable (0xF40).
+ */
+    .globl  open400i_machine_check_vector_handler
+    .globl  open400i_fp_unavailable_vector_handler
+    .globl  open400i_data_segment_vector_handler
+    .globl  open400i_instruction_segment_vector_handler
+    .globl  open400i_facility_vector_handler
+    .globl  open400i_trace_vector_handler
+    .globl  open400i_vector_unavailable_vector_handler
+    .globl  open400i_vsx_unavailable_vector_handler
+open400i_machine_check_vector_handler:
+    li      0, 2
+    b       .Lfault_vector_common
+open400i_fp_unavailable_vector_handler:
+    li      0, 8
+    b       .Lfault_vector_common
+open400i_data_segment_vector_handler:
+    li      0, 10
+    b       .Lfault_vector_common
+open400i_instruction_segment_vector_handler:
+    li      0, 11
+    b       .Lfault_vector_common
+open400i_facility_vector_handler:
+    li      0, 12
+    b       .Lfault_vector_common
+open400i_trace_vector_handler:
+    li      0, 13
+    b       .Lfault_vector_common
+open400i_vector_unavailable_vector_handler:
+    li      0, 14
+    b       .Lfault_vector_common
+open400i_vsx_unavailable_vector_handler:
+    li      0, 15
     b       .Lfault_vector_common
 
 .Lfault_vector_common:
@@ -132,6 +242,8 @@ open400i_alignment_vector_handler:
     std     0, 280(12)             /* DAR. */
     mfspr   0, 18
     std     0, 288(12)             /* DSISR. */
+    mflr    0
+    std     0, 216(12)             /* LR, in the gpr[27] slot (for reports). */
     mfspr   1, 274
     clrrdi  1, 1, 4
     mfspr   2, 275
@@ -183,6 +295,9 @@ open400i_user_enter:
     std     29, 152(1)
     std     30, 160(1)
     std     31, 168(1)
+    /* cr2-cr4 are nonvolatile for the C caller; the program may change them. */
+    mfcr    0
+    std     0, 176(1)
 
     /* Save a private kernel return stack independently of user GPR state. */
     addis   10, 2, open400i_user_kernel_resume_sp@toc@ha
@@ -197,8 +312,14 @@ open400i_user_enter:
     mfmsr   0
     li      10, 1
     sldi    10, 10, 15
-    andc    0, 0, 10            /* Keep external/decrementer interrupts masked. */
-    ori     0, 0, 0x4030       /* PR plus instruction/data relocation. */
+    andc    0, 0, 10
+    /*
+     * PR plus instruction/data relocation, and EE so the decrementer (armed
+     * by user_program_run with the time limit) can stop a runaway program.
+     * The kernel itself keeps EE clear: every interrupt clears it, and the
+     * resume path restores the supervisor MSR.
+     */
+    ori     0, 0, 0xC030
     mtspr   27, 0
     mtspr   26, 12
     rfid
@@ -227,6 +348,8 @@ open400i_user_resume:
     ld      29, 152(1)
     ld      30, 160(1)
     ld      31, 168(1)
+    ld      0, 176(1)
+    mtcrf   0xFF, 0
     addi    1, 1, 208
     blr
     .size open400i_user_enter, .-open400i_user_enter

@@ -18,15 +18,18 @@ parser.add_argument("--log", required=True, type=Path)
 parser.add_argument("--timeout", type=float, default=80.0)
 parser.add_argument("--choices", default="1",
                     help="comma-separated responses for profile/password/job prompts")
+# Ends the run when this text appears instead (a guest that stops itself).
+parser.add_argument("--stop-marker", default="")
 parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 command = args.command[1:] if args.command[:1] == ["--"] else args.command
 if not command:
     parser.error("a QEMU command is required after --")
 choices = args.choices.split(",")
-if not choices or any(not choice or len(choice) > 64 or "\n" in choice
+# 191 matches the console command buffer (192 bytes including the terminator).
+if not choices or any(not choice or len(choice) > 191 or "\n" in choice
                       for choice in choices):
-    parser.error("responses must be nonempty comma-separated tokens up to 64 characters")
+    parser.error("responses must be nonempty comma-separated tokens up to 191 characters")
 if "0" in choices[:-1]:
     parser.error("0 halts the guest and must be the final choice")
 
@@ -63,7 +66,7 @@ try:
             prompt_markers = (b"Open400i> ", b"Profile: ", b"Set password (4-64 chars): ",
                               b"Confirm password: ", b"Password: ",
                               b"Current password: ", b"New password (4-64 chars): ",
-                              b"Confirm new password: ")
+                              b"Confirm new password: ", b"Reply: ")
             prompts = sum(captured.count(marker) for marker in prompt_markers)
             if sent_choices < len(choices) and prompts > sent_choices:
                 choice = choices[sent_choices]
@@ -72,7 +75,9 @@ try:
                 elif profile_response_sent and choice.upper().startswith(("CALL ", "SBMJOB ")):
                     program_choices_sent += 1
                 profile_response_sent = True
-                for character in choice + "\r":
+                # <ENTER> sends an empty line (an inquiry's default reply).
+                text = "" if choice == "<ENTER>" else choice
+                for character in text + "\r":
                     os.write(master_fd, character.encode("ascii"))
                     time.sleep(0.01)
                 sent_choices += 1
@@ -81,6 +86,8 @@ try:
             marker = (b"Boot halted by selection"
                       if choices[-1] == "0" or choices[-1].upper() == "SIGNOFF"
                       else f"Job complete: {jobs_selected}".encode("ascii"))
+            if args.stop_marker:
+                marker = args.stop_marker.encode("ascii")
             if marker in captured:
                 completed = True
                 break

@@ -6,7 +6,7 @@ int main(void)
     static const char name[] = "demo/note";
     static const char expected[] = "persisted across guest reboot";
     static const char success[] = "Persistent object survived reboot\n";
-    uint8_t entries[32U * OPEN400I_OBJECT_LIST_ENTRY_BYTES];
+    static uint8_t entries[OPEN400I_OBJECT_LIST_MAX_BYTES];
     uint8_t value[64];
 
     long list_count = open400i_object_list(entries, sizeof(entries));
@@ -19,6 +19,17 @@ int main(void)
     if (get_result != (long)(sizeof(expected) - 1U)) {
         (void)open400i_write("Object read failed\n", 19);
         return 2;
+    }
+    /*
+     * value is on the stack. Compare it here, in the program: until the
+     * kernel translated stack pointers (2026-12-06) the bytes went to the
+     * wrong physical page and this buffer kept its old contents.
+     */
+    for (unsigned i = 0; i + 1U < sizeof(expected); ++i) {
+        if (value[i] != (uint8_t)expected[i]) {
+            (void)open400i_write("Object value did not reach the stack buffer\n", 44);
+            return 4;
+        }
     }
     (void)open400i_write("DEMO/NOTE\n", 10);
     (void)open400i_write(value, sizeof(expected) - 1U);

@@ -11,13 +11,19 @@ system calls are Open400i interfaces; they are not IBM i object formats or MI.
 - A name is either `NAME` or `LIBRARY/NAME`. Each component has 1–15 ASCII
   letters, digits, `_`, `-`, or `.`. Names are case-insensitive and stored in
   uppercase.
-- The initial store holds at most 32 live objects. Each value is at most 4096
-  bytes. Each append-only bank supports up to 1024 committed operations.
+- The store holds at most 128 live objects (32 before 2026-12-06;
+  `OPEN400I_OBJECT_MAX_COUNT`). The disk format is unchanged. Each value is at most 16384
+  bytes (4096 before selector format 3, 2026-12-06). Each append-only bank supports up to 1024 committed operations.
   Delete records consume log space; the kernel compacts live objects into the
   inactive bank when the active bank fills.
 - The kernel rebuilds an in-memory index by scanning the log at every boot.
   The first blank sector ends the log. A malformed or incomplete tail is
   ignored; new writes replace that tail. Read or device errors fail mounting.
+- After a read or write error the failing call returns -5, and the next call
+  mounts the store again (2026-12-06; before that the store refused every
+  call until reboot). The remount replays the log like a boot, so the same
+  torn-tail rules apply. Compaction never remounts part-way: a failure there
+  leaves the previous bank selected, and the remount uses it.
 
 ## Record layout
 
@@ -26,8 +32,13 @@ zero or more data sectors, and one commit sector. Values are padded with zeroes
 to a sector boundary. Records are appended in sequence order.
 
 Each selector sector contains `O4BANK01`, a 64-bit generation at bytes 8–15,
-active bank number at byte 16, flags at byte 17, format version 1 at bytes
-18–19, and an FNV-1a checksum at bytes 20–23. Flag bit 0 means the selected
+active bank number at byte 16, flags at byte 17, format version at bytes
+18–19, and an FNV-1a checksum at bytes 20–23. Format 1 was written until
+2026-12-06; this kernel writes format 2 and, at mount, rewrites any valid
+format 1 selector as format 2 with the same generation, bank and flags (the
+older slot first). Kernels from before then accept only format 1, so they
+refuse to mount the store rather than replay records they do not
+understand. Flag bit 0 means the selected
 bank was reused and may have stale sectors after its current log end. In that
 case appends write the next blank end marker before committing each record so
 replay cannot interpret an older bank tail as current data. Recovery chooses
@@ -42,7 +53,10 @@ owner user ID at bytes 20–23. Version 3 uses the same sequence and owner field
 as version 2 and uses bit 0 of byte 10 for public-read authority. Version 4
 stores a 32-bit sequence at bytes 16–19, 16-bit owner ID at bytes 20–21, and
 16-bit group ID at bytes 22–23. In version 4, bit 0 of byte 10 grants public
-read and bit 1 grants read to the object's group. All versions store the
+read, bit 1 grants read to the object's group, and bit 2 (2026-12-06) lets
+the group replace the value. A kernel from before bit 2 would stop replay at
+such a record and append over the rest of the log; the format 2 selector
+(above) makes those kernels refuse the store instead. All versions store the
 FNV-1a checksum at bytes 24–27, header length 64 at bytes 28–31, and canonical
 name at bytes 32–63.
 All remaining bytes are zero. The checksum is calculated over the full header
@@ -55,6 +69,29 @@ interrupted final append invisible while preserving earlier records. This
 prototype assumes a successful 512-byte block write is atomic enough for its
 commit-sector check; stronger device guarantees and explicit flush ordering
 remain future storage work.
+
+Since 2026-12-06 value data moves in commands of up to 8 sectors (reads,
+replay hashing, compaction copies, and the data part of an append). The
+device may write the sectors of one command in any order, which is safe
+because none of them is visible until the commit sector names their hash.
+The header, the end marker, the commit, and the selectors are single-sector
+commands, each issued only after the previous command returned. The
+on-disk format did not change.
+
+Leftovers of a crash (2026-12-06). An append cut off by a power loss can
+leave its data sectors (and even its header) past the tail that the next
+mount finds; because data is written before the header, the tail sector
+itself may be blank while sectors after it are not. Until the log has
+grown past them, those leftovers could be read as a torn tail at every
+boot, and since they hold user data, a value crafted to look like a record
+could even be replayed as one. So after every mount, appends that end
+within one maximum record (35 sectors) of the mounted tail also write the
+blank end marker before their commit, as appends into a reused bank always
+do. The model test enumerates every crash point of a workload that
+compacts (each write lands whole or torn, then power is lost) and checks
+that every object shows the last completed state or the one in flight, that
+new writes work, and that the next mount finds a clean tail. It found this
+case.
 
 Compaction first writes the older selector so both valid selectors identify
 the current bank. It then copies live values to the other bank and writes a
@@ -92,8 +129,9 @@ administrative kernel access. New objects belong to their creating ID. Only
 the owner or administrator can replace, delete, or change authority. By
 default, only the owner or administrator can read an object; the owner can
 enable public-read authority, which also makes the object visible in other
-users' lists. Owners can also grant read/list access to the object's group;
-group members cannot modify the object or its authority. `GETUID` lets programs
+users' lists. Owners can also grant read/list access to the object's group,
+and optionally the right to replace its value (group change); group members
+can never delete the object or change its authority or owner. `GETUID` lets programs
 inspect their assigned identity; programs cannot choose it. This is a local
 learning login only: profiles are built-in and the first person to initialize
 each one can enroll its password. The salt derives from the virtual-platform
