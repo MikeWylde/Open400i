@@ -124,10 +124,13 @@ void net_close(void);
  * number of the script job that runs the statement. */
 int sql_execute(uint32_t user_id, uint32_t session, const char *text);
 void sql_session_end(uint32_t session);
+int sql_program_execute(uint32_t user_id, uint32_t session, const char *text,
+                        uint32_t length, uint8_t *out, uint32_t capacity);
 /* Provided by kernel.c for sql.c. */
 void open400i_sql_failure(uint32_t message_id, const char *text);
 int open400i_sql_create_file(uint32_t user_id, const char *crtpf_arguments);
 int open400i_sql_delete_object(uint32_t user_id, const char *name);
+int open400i_sql_create_index(uint32_t user_id, const char *crtlf_arguments);
 int net_remote_connected(void);
 int net_remote_event(uint8_t peer_ip[4]);
 uint32_t net_remote_connections(void);
@@ -206,6 +209,34 @@ uint32_t record_file_find_key(const uint8_t *slot, uint32_t except);
 void record_file_start(uint32_t rcdlen, uint32_t keylen);
 /* Field definitions (O4PF0003, 2026-12-06). */
 #define OPEN400I_RECORD_MAX_FIELDS 8U
+/* Keyed and logical files (O4PF0004, O4LF0001; 2026-12-07). */
+#define OPEN400I_RECORD_MAX_KEYS 8U
+#define OPEN400I_RECORD_MAX_LOGICALS 8U
+void record_file_start_keyed(uint32_t count, const char *names, const char *types,
+                             const uint8_t *lengths, const uint8_t *codes,
+                             uint32_t key_fields, int unique);
+void record_file_reparse(void);
+int record_file_order_compare(uint32_t left, uint32_t right);
+uint32_t record_file_key_of(const uint8_t *slot, uint8_t *key);
+uint32_t record_file_field_places(uint32_t index);
+uint32_t record_file_field_key(uint32_t index);
+uint32_t record_file_key_count(void);
+int record_file_key_is_unique(void);
+int record_file_is_logical(void);
+uint32_t record_file_version(void);
+const char *record_file_physical(uint32_t *length);
+uint32_t record_file_position(uint32_t op, const uint8_t *key, uint32_t parts, uint32_t from);
+int record_file_position_as(uint32_t user_id, const char *name, uint32_t length,
+                            uint32_t op, uint32_t parts, const char *key, uint32_t key_length,
+                            uint32_t from, char *out, uint32_t capacity);
+int record_file_create_logical_as(uint32_t user_id, const char *name, uint32_t length,
+                                  const char *physical, uint32_t physical_len,
+                                  const char *names, const uint8_t *descending,
+                                  uint32_t count, int unique, uint32_t *clash);
+uint32_t record_file_logical_count(void);
+uint32_t record_file_logical(uint32_t index, const char **name, int *unique,
+                             const uint8_t **codes);
+int record_file_before_delete(const char *name, uint32_t length);
 uint32_t record_file_field_count(void);
 void record_file_field(uint32_t index, const char **name, char *type,
                        uint32_t *length, uint32_t *offset);

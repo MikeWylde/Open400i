@@ -34,7 +34,7 @@ static inline uint32_t open400i_record_desc_length(const unsigned char *desc)
 
 static inline uint32_t open400i_record_desc_count(const unsigned char *desc)
 {
-    return open400i_desc_u16(desc + 4);
+    return desc[5]; /* desc[4] holds flags since 2026-12-07 */
 }
 
 static inline const unsigned char *open400i_record_desc_field(const unsigned char *desc,

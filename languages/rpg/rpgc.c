@@ -369,6 +369,7 @@ struct File {
     char *ext;
     char *cname;
     int rcdlen, keylen, nfields;
+    int nparts, part[8]; /* key fields (indexes into fname), in key order */
     char fname[MAX_FIELDS][11];
     char ftype[MAX_FIELDS];
     int flen[MAX_FIELDS], foff[MAX_FIELDS];
@@ -390,7 +391,7 @@ struct Expr {
 
 enum {
     S_ASSIGN, S_IF, S_DOW, S_DOU, S_FOR, S_SELECT, S_ITER, S_LEAVE, S_RETURN, S_DSPLY,
-    S_CALL, S_CLEAR, S_MONITOR, S_FILE, S_EXSR, S_LEAVESR
+    S_CALL, S_CLEAR, S_MONITOR, S_FILE, S_EXSR, S_LEAVESR, S_SQL
 };
 
 struct Stmt {
@@ -1111,8 +1112,7 @@ static void parse_dcl_f(void)
     if (count == 0)
         fail(n->line, "record file %s has no fields; create it with CRTPF ... FIELDS()", f->ext);
     f->rcdlen = (desc[0] << 8) | desc[1];
-    f->keylen = (desc[2] << 8) | desc[3];
-    if (kw.keyed && f->keylen == 0) fail(n->line, "KEYED, but %s has no key field", f->ext);
+    int keylen = (desc[2] << 8) | desc[3];
     f->nfields = count;
     for (int i = 0; i < count; ++i) {
         unsigned char *e = desc + 8 + 16 * i;
@@ -1146,6 +1146,17 @@ static void parse_dcl_f(void)
             f->fsym[i] = s;
         }
     }
+    /* The key: the fields' places in it (flags bit 1 or 2), or else the
+     * fields within the leading key-length bytes (older files). */
+    if (desc[4] & 6) {
+        for (int place = 1; place <= 8; ++place)
+            for (int i = 0; i < count; ++i)
+                if ((desc[8 + 16 * i + 15] & 0x7F) == place) f->part[f->nparts++] = i;
+    } else {
+        for (int i = 0; i < count && f->foff[i] < keylen && f->nparts < 8; ++i) f->part[f->nparts++] = i;
+    }
+    for (int k = 0; k < f->nparts; ++k) f->keylen += f->flen[f->part[k]];
+    if (kw.keyed && f->keylen == 0) fail(n->line, "KEYED, but %s has no key field", f->ext);
     Sym *fs = new_sym(n->s, SY_FILE, n->line);
     fs->file = f;
     fs->name = fmt("%s", n->s);
@@ -1368,8 +1379,22 @@ static Stmt *parse_if_rest(int line, Proc *p)
     return s;
 }
 
-static const char *FILE_OPS[] = {"READ", "CHAIN", "SETLL", "WRITE", "UPDATE", "DELETE",
-                                  "OPEN", "CLOSE", 0};
+static const char *FILE_OPS[] = {"READE", "READPE", "READP", "READ", "CHAIN", "SETLL", "SETGT",
+                                  "WRITE", "UPDATE", "DELETE", "OPEN", "CLOSE", 0};
+
+/* After a file operation's name: "(a : b) FILE;", a key list, rather than
+ * the arguments of a procedure call of that name. */
+static int key_list_then_file(void)
+{
+    int depth = 0, k = 1;
+    for (;; ++k) {
+        Tok *t = peek_at(k);
+        if (t->kind == T_EOF || is_op(t, ";")) return 0;
+        if (is_op(t, "(")) ++depth;
+        if (is_op(t, ")") && --depth == 0) break;
+    }
+    return peek_at(k + 1)->kind == T_ID && is_op(peek_at(k + 2), ";");
+}
 
 static int is_assign_op(Tok *t)
 {
@@ -1508,6 +1533,26 @@ static Stmt *parse_statement(Proc *p)
         expect_end();
         return s;
     }
+    /* O4SQL 'header' : SQLCODE : SQLSTATE : SQLERRMC : SQLROWS : vars...;
+     * what the SQL precompiler (languages/sql/sqlpre.c) makes of EXEC SQL. */
+    if (same(w, "O4SQL") && peek_at(1)->kind == T_STR) {
+        next_tok();
+        Stmt *s = new_stmt(S_SQL, line);
+        Tok *h = next_tok();
+        s->op = dup_n(h->s, h->len);
+        s->flag = h->len;
+        Expr *list[80];
+        int n = 0;
+        while (accept_op(":")) {
+            if (n == 80) fail(line, "too many SQL host variables");
+            list[n++] = parse_primary();
+        }
+        expect_end();
+        s->keys = zalloc(sizeof(Expr *) * (size_t)(n ? n : 1));
+        memcpy(s->keys, list, sizeof(Expr *) * (size_t)n);
+        s->nkeys = n;
+        return s;
+    }
     if (same(w, "CLEAR") || same(w, "RESET")) {
         next_tok();
         Stmt *s = new_stmt(S_CLEAR, line);
@@ -1530,7 +1575,7 @@ static Stmt *parse_statement(Proc *p)
         return s;
     }
     for (int k = 0; FILE_OPS[k]; ++k)
-        if (same(w, FILE_OPS[k]) && !is_op(peek_at(1), "(") ) {
+        if (same(w, FILE_OPS[k]) && (!is_op(peek_at(1), "(") || key_list_then_file())) {
             next_tok();
             Stmt *s = new_stmt(S_FILE, line);
             s->op = (char *)FILE_OPS[k];
@@ -1680,48 +1725,13 @@ static int describe_file(const char *name, unsigned char *out, int capacity)
                           (long)capacity);
 }
 #else
-/* Host: the same LIB.FILE.pf text files the host run-time uses. */
+/* Host: the same LIB.FILE.pf text files the host run-time uses (rpghost.h). */
+#include "rpghost.h"
 static int describe_file(const char *name, unsigned char *out, int capacity)
 {
-    const char *dir = getenv("RPG_HOST_FILES");
-    char path[512];
-    snprintf(path, sizeof(path), "%s/", dir ? dir : ".");
-    size_t at = strlen(path);
-    for (const char *p = name; *p && at + 4 < sizeof(path); ++p) path[at++] = *p == '/' ? '.' : *p;
-    strcpy(path + at, ".pf");
-    FILE *f = fopen(path, "r");
-    if (!f) return -2;
-    char line[512];
-    if (!fgets(line, sizeof(line), f)) {
-        fclose(f);
-        return -74;
-    }
-    fclose(f);
-    char *tok = strtok(line, " \n");
-    int keylen = tok ? atoi(tok) : 0, count = 0, offset = 0;
-    while ((tok = strtok(0, " \n")) != 0) {
-        char *c1 = strchr(tok, ':');
-        char *c2 = c1 ? strchr(c1 + 1, ':') : 0;
-        if (!c2 || 8 + 16 * (count + 1) > capacity) return -75;
-        unsigned char *e = out + 8 + 16 * count;
-        memset(e, ' ', 10);
-        memcpy(e, tok, (size_t)(c1 - tok) > 10 ? 10 : (size_t)(c1 - tok));
-        e[10] = (unsigned char)c1[1];
-        e[11] = (unsigned char)atoi(c2 + 1);
-        e[12] = (unsigned char)(offset >> 8);
-        e[13] = (unsigned char)offset;
-        e[14] = e[15] = 0;
-        offset += e[11];
-        ++count;
-    }
-    out[0] = (unsigned char)(offset >> 8);
-    out[1] = (unsigned char)offset;
-    out[2] = 0;
-    out[3] = (unsigned char)keylen;
-    out[4] = 0;
-    out[5] = (unsigned char)count;
-    out[6] = out[7] = 0;
-    return count;
+    RpgHostFile h;
+    int r = rpg_host_open(name, &h);
+    return r ? r : rpg_host_describe(&h, 0, out, capacity);
 }
 #endif
 
@@ -2359,10 +2369,10 @@ static Val gen_bif(Expr *e)
         return val(V_NUM, 0, fmt("({ long long __r%d = 0; for (int __i%d = (int)%s - 1; __i%d < %d; ++__i%d) if (__i%d >= 0 && %s) { __r%d = __i%d + 1; break; } __r%d; })",
                                  id, id, start, id, lv.t.dim, id, id, test, id, id, id));
     }
-    if (same(w, "EOF") || same(w, "FOUND")) {
+    if (same(w, "EOF") || same(w, "FOUND") || same(w, "EQUAL")) {
         bif_args(e, 0, 1);
         File *f = bif_file(e);
-        const char *field = same(w, "EOF") ? "eof" : "found";
+        const char *field = same(w, "EOF") ? "eof" : same(w, "FOUND") ? "found" : "equal";
         if (f) return val(V_BOOL, 0, fmt("(%s.%s != 0)", f->cname, field));
         return val(V_BOOL, 0, fmt("(rpg_last_file && rpg_last_file->%s)", field));
     }
@@ -2582,27 +2592,109 @@ static void gen_store(LV *lv, Expr *value, int half, int line)
     }
 }
 
-static void gen_key(File *f, Stmt *s, const char *keyvar)
+/* Stores what the SQL run-time hands back into a host variable: `c` is a
+ * C expression of kind V_NUM (with `scale`) or V_STR. */
+static void gen_sql_store(Expr *e, int kind, const char *c, int scale, int line)
+{
+    LV lv;
+    if (!lvalue(e, &lv, 0) || lv.t.dim)
+        fail(line, "an SQL host variable must be a variable (not an expression or a whole array)");
+    const char *name = lv.sym ? lv.sym->name : "variable";
+    if (lv.t.date || lv.t.kind == TY_CHAR) {
+        if (kind != V_STR) c = fmt("rpg_char_num(%s, %d)", c, scale);
+        line_out("rpg_set_char(%s, %d, %s);", lv.c, lv.t.date ? 10 : lv.t.len, c);
+    } else if (lv.t.kind == TY_VARCHAR) {
+        if (kind != V_STR) c = fmt("rpg_char_num(%s, %d)", c, scale);
+        line_out("rpg_set_vchar(&(%s).len, (%s).d, %d, %s);", lv.c, lv.c, lv.t.len, c);
+    } else if (lv.t.kind == TY_NUM) {
+        if (kind == V_STR) {
+            c = fmt("rpg_sql_number(%s, %d)", c, lv.t.scale);
+            scale = lv.t.scale;
+        }
+        line_out("%s", num_store(&lv, fmt("rpg_fit(%s, %d, \"%s\")",
+                                          rescale(val(V_NUM, scale, (char *)c), lv.t.scale, 0),
+                                          lv.t.len, name)));
+    } else {
+        fail(line, "%s cannot take an SQL value; use a number, character or date variable", name);
+    }
+}
+
+/* O4SQL: the inputs to the run-time, the statement, then SQLCODE, SQLSTATE,
+ * SQLERRMC, SQLROWS and (when a row came back) the INTO variables. */
+static void gen_sql(Stmt *s)
+{
+    const char *h = s->op;
+    int length = s->flag, nout = 0;
+    for (int i = 2; i < length && h[i] >= '0' && h[i] <= '9'; ++i) nout = nout * 10 + h[i] - '0';
+    if (length < 4 || h[1] != ':' || s->nkeys < 4 + nout)
+        fail(s->line, "O4SQL needs a header, SQLCODE, SQLSTATE, SQLERRMC, SQLROWS and the INTO variables");
+    line_out("{");
+    ++indent;
+    line_out("rpg_sql_begin();");
+    for (int i = 4 + nout; i < s->nkeys; ++i) {
+        Val v = gen_expr(s->keys[i]);
+        if (v.k == V_NUM) line_out("rpg_sql_num(%s, %d);", v.c, v.scale);
+        else if (v.k == V_STR) line_out("rpg_sql_text(%s);", v.c);
+        else if (v.k == V_DATE) line_out("rpg_sql_text(rpg_date_fmt(%s, 'I'));", v.c);
+        else fail(s->line, "an SQL host variable must be a number, characters or a date");
+    }
+    line_out("rpg_sql_run(%s);", c_string(h, length));
+    gen_sql_store(s->keys[0], V_NUM, "rpg_sql_code()", 0, s->line);
+    gen_sql_store(s->keys[1], V_STR, "rpg_sql_state()", 0, s->line);
+    gen_sql_store(s->keys[2], V_STR, "rpg_sql_message()", 0, s->line);
+    gen_sql_store(s->keys[3], V_NUM, "rpg_sql_rows()", 0, s->line);
+    if (nout) {
+        line_out("if (rpg_sql_has_row()) {");
+        ++indent;
+        for (int i = 0; i < nout; ++i)
+            gen_sql_store(s->keys[4 + i], V_STR, fmt("rpg_sql_value(%d)", i), 0, s->line);
+        --indent;
+        line_out("}");
+    }
+    --indent;
+    line_out("}");
+}
+
+/* The key values of a file operation, in key order, into `keyvar`; the
+ * C arguments "keyvar, length, parts" for the run-time call. Fewer values
+ * than key fields make a partial key. */
+static char *gen_key(File *f, Stmt *s, const char *keyvar)
 {
     if (f->keylen == 0) fail(s->line, "%s has no key; %s by key needs a keyed file", f->ext, s->op);
-    line_out("char %s[%d];", keyvar, f->keylen);
-    line_out("memset(%s, ' ', %d);", keyvar, f->keylen);
-    int nkeyf = 0;
-    while (nkeyf < f->nfields && f->foff[nkeyf] < f->keylen) ++nkeyf;
-    if (s->nkeys > nkeyf) fail(s->line, "%s has %d key field%s, not %d", f->ext, nkeyf, nkeyf == 1 ? "" : "s", s->nkeys);
+    if (s->nkeys > f->nparts)
+        fail(s->line, "%s has %d key field%s, not %d", f->ext, f->nparts, f->nparts == 1 ? "" : "s", s->nkeys);
+    int length = 0;
+    for (int i = 0; i < s->nkeys; ++i) length += f->flen[f->part[i]];
+    line_out("char %s[%d];", keyvar, length);
+    int at = 0;
     for (int i = 0; i < s->nkeys; ++i) {
-        char *at = fmt("%s + %d", keyvar, f->foff[i]);
-        if (f->ftype[i] == 'S') {
+        int k = f->part[i];
+        char *to = fmt("%s + %d", keyvar, at);
+        at += f->flen[k];
+        if (f->ftype[k] == 'S') {
             Val v = need(s->keys[i], V_NUM);
-            line_out("rpg_put_snum(%s, %d, %s, \"%s\");", at, f->flen[i], rescale(v, 0, 0), f->fname[i]);
+            line_out("rpg_put_snum(%s, %d, %s, \"%s\");", to, f->flen[k], rescale(v, 0, 0), f->fname[k]);
         } else {
             Val v = gen_expr(s->keys[i]);
-            if (v.k == V_DATE && f->ftype[i] == 'L') v = val(V_STR, 0, fmt("rpg_date_fmt(%s, 'I')", v.c));
-            if (v.k != V_STR) fail(s->line, "key field %s takes %s", f->fname[i],
-                                   f->ftype[i] == 'L' ? "a date" : "characters");
-            line_out("rpg_put_text(%s, %d, %s);", at, f->flen[i], v.c);
+            if (v.k == V_DATE && f->ftype[k] == 'L') v = val(V_STR, 0, fmt("rpg_date_fmt(%s, 'I')", v.c));
+            if (v.k != V_STR) fail(s->line, "key field %s takes %s", f->fname[k],
+                                   f->ftype[k] == 'L' ? "a date" : "characters");
+            line_out("rpg_put_text(%s, %d, %s);", to, f->flen[k], v.c);
         }
     }
+    return fmt("%s, %d, %d", keyvar, length, s->nkeys);
+}
+
+/* A record number for CHAIN, SETLL or SETGT on a file without a key. */
+static char *gen_rrn(File *f, Stmt *s)
+{
+    if (s->nkeys != 1) fail(s->line, "%s has no key: %s takes one record number", f->ext, s->op);
+    return rescale(need(s->keys[0], V_NUM), 0, 0);
+}
+
+static int is_spec(Stmt *s, const char *a, const char *b)
+{
+    return s->nkeys == 1 && s->keys[0]->kind == E_SPEC && (same(s->keys[0]->s, a) || same(s->keys[0]->s, b));
 }
 
 static void gen_file_op(Stmt *s)
@@ -2614,11 +2706,11 @@ static void gen_file_op(Stmt *s)
         line_out("/* %s %s: record files need no opening */", op, f->name);
         return;
     }
-    if (same(op, "READ") || same(op, "WRITE") || same(op, "UPDATE")) {
+    if (same(op, "READ") || same(op, "READP") || same(op, "WRITE") || same(op, "UPDATE")) {
         if (s->nkeys) fail(s->line, "%s takes only the file name", op);
     }
-    if (same(op, "READ")) {
-        line_out("rpg_f_read(&%s);", f->cname);
+    if (same(op, "READ") || same(op, "READP")) {
+        line_out("rpg_f_%s(&%s);", same(op, "READ") ? "read" : "readp", f->cname);
         line_out("if (!%s.eof) %s_in();", f->cname, f->cname);
         return;
     }
@@ -2627,51 +2719,62 @@ static void gen_file_op(Stmt *s)
         line_out("rpg_f_%s(&%s);", same(op, "WRITE") ? "write" : "update", f->cname);
         return;
     }
-    if (same(op, "CHAIN")) {
-        if (!s->nkeys) fail(s->line, "CHAIN needs a key: CHAIN key %s", f->name);
+    const char *lower = same(op, "READE") ? "reade" : same(op, "READPE") ? "readpe"
+                      : same(op, "CHAIN") ? "chain" : same(op, "SETLL") ? "setll"
+                      : same(op, "SETGT") ? "setgt" : "delete";
+    if (same(op, "READE") || same(op, "READPE")) {
+        if (f->keylen == 0) fail(s->line, "%s has no key; %s needs a keyed file", f->ext, op);
         line_out("{");
         ++indent;
-        gen_key(f, s, "__k");
-        line_out("rpg_f_chain(&%s, __k);", f->cname);
-        line_out("if (%s.found) %s_in();", f->cname, f->cname);
+        if (s->nkeys) line_out("rpg_f_%s(&%s, %s);", lower, f->cname, gen_key(f, s, "__k"));
+        else line_out("rpg_f_%s(&%s, 0, 0, 0);", lower, f->cname);
+        line_out("if (!%s.eof) %s_in();", f->cname, f->cname);
         --indent;
         line_out("}");
         return;
     }
-    if (same(op, "SETLL")) {
-        if (s->nkeys == 1 && s->keys[0]->kind == E_SPEC) {
-            const char *w = s->keys[0]->s;
-            if (same(w, "LOVAL") || same(w, "START")) {
-                line_out("rpg_f_setll(&%s, 0, RPG_SETLL_START);", f->cname);
-                return;
-            }
-            if (same(w, "HIVAL") || same(w, "END")) {
-                line_out("rpg_f_setll(&%s, 0, RPG_SETLL_END);", f->cname);
-                return;
-            }
+    if (same(op, "SETLL") || same(op, "SETGT")) {
+        int start = is_spec(s, "LOVAL", "START"), end = is_spec(s, "HIVAL", "END");
+        if (start || end) {
+            line_out("rpg_f_%s(&%s, 0, 0, 0, %s);", lower, f->cname, start ? "RPG_SETLL_START" : "RPG_SETLL_END");
+            return;
         }
-        if (!s->nkeys) fail(s->line, "SETLL needs a key, *START or *END");
-        line_out("{");
-        ++indent;
-        gen_key(f, s, "__k");
-        line_out("rpg_f_setll(&%s, __k, RPG_SETLL_KEY);", f->cname);
-        --indent;
-        line_out("}");
-        return;
-    }
-    if (same(op, "DELETE")) {
-        if (!s->nkeys) {
-            line_out("rpg_f_delete(&%s, 0);", f->cname);
+        if (!s->nkeys) fail(s->line, "%s needs a key, *START or *END", op);
+        if (f->keylen == 0) {
+            line_out("rpg_f_set_rrn(&%s, %s, %d);", f->cname, gen_rrn(f, s), same(op, "SETGT"));
             return;
         }
         line_out("{");
         ++indent;
-        gen_key(f, s, "__k");
-        line_out("rpg_f_delete(&%s, __k);", f->cname);
+        line_out("rpg_f_%s(&%s, %s, RPG_SETLL_KEY);", lower, f->cname, gen_key(f, s, "__k"));
         --indent;
         line_out("}");
         return;
     }
+    if (same(op, "CHAIN")) {
+        if (!s->nkeys) fail(s->line, "CHAIN needs a key: CHAIN key %s", f->name);
+        if (f->keylen == 0) {
+            line_out("rpg_f_chain_rrn(&%s, %s);", f->cname, gen_rrn(f, s));
+        } else {
+            line_out("{");
+            ++indent;
+            line_out("rpg_f_chain(&%s, %s);", f->cname, gen_key(f, s, "__k"));
+            --indent;
+            line_out("}");
+        }
+        line_out("if (%s.found) %s_in();", f->cname, f->cname);
+        return;
+    }
+    /* DELETE [key] */
+    if (!s->nkeys) {
+        line_out("rpg_f_delete(&%s, 0, 0, 0);", f->cname);
+        return;
+    }
+    line_out("{");
+    ++indent;
+    line_out("rpg_f_delete(&%s, %s);", f->cname, gen_key(f, s, "__k"));
+    --indent;
+    line_out("}");
 }
 
 /* name(a : b); for a DCL-PR ... EXTPGM prototype: CALL_PROGRAM, then the
@@ -2989,6 +3092,9 @@ static void gen_stmt(Stmt *s)
     case S_FILE:
         gen_file_op(s);
         break;
+    case S_SQL:
+        gen_sql(s);
+        break;
     case S_EXSR: {
         if (gen_proc) fail(s->line, "subroutines belong to the main part of the program");
         Sym *sr = find_in(subrs, s->op);
@@ -3072,8 +3178,12 @@ static void gen_file_functions(void)
 {
     for (int i = 0; i < nfiles; ++i) {
         File *f = files[i];
-        bprintf(&out_data, "static RpgFile %s = {\"%s\", \"%s\", %d, %d};\n", f->cname, f->ext, f->name,
-                f->rcdlen, f->keylen);
+        bprintf(&out_data, "static RpgFile %s = {\"%s\", \"%s\", %d, %d, %d, {", f->cname, f->ext, f->name,
+                f->rcdlen, f->keylen, f->nparts);
+        for (int k = 0; k < f->nparts; ++k) bprintf(&out_data, "%s%d", k ? ", " : "", f->foff[f->part[k]]);
+        bprintf(&out_data, "%s}, {", f->nparts ? "" : "0");
+        for (int k = 0; k < f->nparts; ++k) bprintf(&out_data, "%s%d", k ? ", " : "", f->flen[f->part[k]]);
+        bprintf(&out_data, "%s}};\n", f->nparts ? "" : "0");
         Buf *saved = code;
         code = &out_code;
         line_out("static void %s_in(void)", f->cname);

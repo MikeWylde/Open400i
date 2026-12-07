@@ -120,11 +120,17 @@ variables (unlike IBM i, where CALL passes by reference).
 Call 20 (2026-12-06), record describe (`r3` name, `r4` name length, `r5`
 buffer, `r6` capacity), returns a record file's layout and its field count
 (0 for a file without fields, -75 if the buffer is shorter than 8 + 16 per
-field). The buffer holds the record length, key length and field count (2
-bytes each), the slot count (2 bytes: records ever added, deleted ones
+field). The buffer holds the record length and key length (2 bytes each), a
+flags byte (2026-12-07: bit 0 the key is unique, bit 1 the name is a
+logical file, bit 2 numeric key fields sort by value; 0 before), the field
+count (1 byte), the slot count (2 bytes: records ever added, deleted ones
 included, so a program reading by RRN knows where the file ends; zero before
 2026-12-07), then per field its name (10, blank-padded), type
-(`A` or `S`), length, offset in the record (2) and 2 zero bytes.
+(`A`, `S`, `L`, `T` or `Z`), length, offset in the record (2), decimal
+places (0 for now) and, for an `O4PF0004` file or a logical file, the
+field's place in the key (from 1, plus 0x80 when it sorts descending; 0
+when it is not a key field; always 0 for older files, whose key is the
+leading key-length bytes).
 `include/open400i_record.h` decodes it and reads or sets a field in a
 record buffer (`open400i_record_field_find`, `_get_text`, `_set_text`,
 `_get_number`, `_set_number`); a changed record goes back with call 16,
@@ -189,6 +195,37 @@ Call 29 (2026-12-07), SET_PARAMETER (`r3` index, `r4` value, `r5` length):
 replaces the program's parameter `index` (from 0) with up to 32 bytes, for
 a CALL_PROGRAM caller to get back (-61 when there is no such parameter).
 RPG programs hand their parameters back this way when they end.
+
+Call 30 (2026-12-07), RECORD_POSITION (`r3` name, `r4` name length | op
+<< 16 | parts << 24, `r5` key, `r6` key length | from << 32, `r7` buffer,
+`r8` capacity), reads a record by its place in key order and returns its
+RRN, copying the record like call 12. `name` may be a physical or a logical
+file; a logical file brings its own key. op: 1 FIRST, 2 LAST, 3 EQ (the
+first record with the key), 4 GE, 5 GT, 6 LE (the last record with the key
+or the next lower), 7 LT, 8 NEXT and 9 PREV (the record after or before RRN
+`from` in key order; equal keys are in RRN order). The key is the key
+fields one after another as they are in a record, blank-padded to the
+length of the first `parts` key fields (0: all); EQ to LT compare only
+those, which gives partial-key reads. NEXT and PREV with key length 0 take
+the key of the record at `from`, which must exist; with the full key given
+they work after that record was deleted. A file without a key has RRN order
+and takes FIRST, LAST, NEXT and PREV. Returns -61 when there is no such
+record, -22 for a bad op, parts or key, plus the record-file errors. The
+COBOL file handler and RPG `SETLL`/`READE` build on it.
+
+Call 31 (2026-12-07), SQL (`r3` statement, `r4` length, `r5` buffer, `r6`
+capacity), runs one statement of the SQL subset (the `SQL` command's) for
+the program, without writing to the console, except the messages of
+statements that make or delete objects. A SELECT leaves its rows in the
+buffer: a 16-bit item count per row, a 32-bit row count, then each value
+as a 16-bit length and its text, row after row. Returns the rows read or
+changed (0 for statements without rows), or minus the Open400i message
+number on failure (-2 no such table or column, -17 a duplicate key, -22 a
+statement that is not valid), with the message as text in the buffer;
+-90 when the rows do not fit. A program's statements, and those of the
+programs it calls, are one SQL session: a transaction begun with `BEGIN`
+is rolled back if the program ends with it open. Embedded SQL
+(languages/sql) builds on it.
 
 Call 19 (2026-12-06) sets the run's result text, up to 32 bytes (-90 if
 longer; a later call replaces it). After a console run it is printed as

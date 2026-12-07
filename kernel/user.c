@@ -125,6 +125,11 @@ static struct user_syscall_frame syscall_frame;
 static int problem_state_syscall_reported;
 /* Kernel-selected training profile for the active sequential job. */
 static uint32_t current_job_user_id = OPEN400I_DEFAULT_USER_ID;
+/* SQL statements of a program (and the programs it calls) form one
+ * session; an open transaction ends with the program. */
+static uint32_t user_sql_session;
+static uint32_t user_sql_runs;
+
 
 /*
  * Parameters for the next program run (CALL program PARM(...)); every run
@@ -1078,6 +1083,60 @@ int open400i_syscall_dispatch(struct user_syscall_frame *frame)
         frame->gpr[3] = (uint64_t)(int64_t)result;
         return 0;
     }
+    if (number == OPEN400I_SYS_SQL) {
+        static char text[4096];
+        uint64_t length = frame->gpr[4];
+        uint64_t out = frame->gpr[5];
+        uint64_t capacity = frame->gpr[6];
+        if (length == 0 || length >= sizeof(text)) {
+            frame->gpr[3] = (uint64_t)-90;
+            return 0;
+        }
+        if (capacity > 65536U) capacity = 65536U;
+        if (!user_range_accessible(frame->gpr[3], length, 0) ||
+            !in_guest_ram(user_to_kernel(frame->gpr[3]), length) || capacity < 64U ||
+            !user_range_accessible(out, capacity, 1) ||
+            !in_guest_ram(user_to_kernel(out), capacity)) {
+            frame->gpr[3] = (uint64_t)-14; /* EFAULT */
+            return 0;
+        }
+        const char *from = (const char *)user_to_kernel(frame->gpr[3]);
+        for (uint64_t i = 0; i < length; ++i) text[i] = from[i];
+        frame->gpr[3] = (uint64_t)(int64_t)sql_program_execute(
+            current_job_user_id, user_sql_session, text, (uint32_t)length,
+            (uint8_t *)user_to_kernel(out), (uint32_t)capacity);
+        return 0;
+    }
+    if (number == OPEN400I_SYS_RECORD_POSITION) {
+        char name[OPEN400I_OBJECT_NAME_BYTES] = {0};
+        uint64_t packed = frame->gpr[4];
+        uint64_t name_length = packed & 0xFFFFU;
+        uint32_t op = (uint32_t)(packed >> 16) & 0xFFU;
+        uint32_t parts = (uint32_t)(packed >> 24) & 0xFFU;
+        uint64_t key = frame->gpr[5];
+        uint64_t key_length = frame->gpr[6] & 0xFFFFFFFFU;
+        uint32_t from = (uint32_t)(frame->gpr[6] >> 32);
+        uint64_t out = frame->gpr[7];
+        uint64_t capacity = frame->gpr[8];
+        if (key_length > OPEN400I_RECORD_MAX_LENGTH || (packed >> 32) != 0) {
+            frame->gpr[3] = (uint64_t)-22;
+            return 0;
+        }
+        if (capacity > OPEN400I_RECORD_MAX_LENGTH) capacity = OPEN400I_RECORD_MAX_LENGTH;
+        if (!copy_user_object_name(frame->gpr[3], name_length, name) ||
+            (key_length != 0 && (!user_range_accessible(key, key_length, 0) ||
+                                 !in_guest_ram(user_to_kernel(key), key_length))) ||
+            (capacity != 0 && (!user_range_accessible(out, capacity, 1) ||
+                               !in_guest_ram(user_to_kernel(out), capacity)))) {
+            frame->gpr[3] = (uint64_t)-14; /* EFAULT */
+            return 0;
+        }
+        frame->gpr[3] = (uint64_t)(int64_t)record_file_position_as(
+            current_job_user_id, name, (uint32_t)name_length, op, parts,
+            (const char *)user_to_kernel(key), (uint32_t)key_length, from,
+            (char *)user_to_kernel(out), (uint32_t)capacity);
+        return 0;
+    }
     if (number == OPEN400I_SYS_RECORD_DESCRIBE) {
         char name[OPEN400I_OBJECT_NAME_BYTES] = {0};
         uint64_t out = frame->gpr[5];
@@ -1387,7 +1446,9 @@ static int user_program_run_once(const uint8_t *program_image, uint64_t program_
 int user_program_run(const uint8_t *program_image, uint64_t program_size)
 {
     user_result_length = -1;
+    user_sql_session = 0x80000000U | (++user_sql_runs & 0xFFFFU);
     int status = user_program_run_once(program_image, program_size);
+    sql_session_end(user_sql_session);
     user_parameter_count = 0;
     return status;
 }

@@ -2657,6 +2657,15 @@ static void command_delete_object(uint32_t user_id, const char *arguments)
         console_failure(OPEN400I_MSG_AUTH, "Not authorized: only the owner or a security administrator can delete it.\n");
         return;
     }
+    result = record_file_before_delete(name, length);
+    if (result == -26) {
+        console_failure(OPEN400I_MSG_INPUT, "Logical files are built over this file; delete them first (DSPDBR lists them).\n");
+        return;
+    }
+    if (result != 0) {
+        console_failure(OPEN400I_MSG_STORAGE, "Could not update the physical file of this logical file.\n");
+        return;
+    }
     if (object_store_delete_as(0U, name, length) != 0) {
         console_failure(OPEN400I_MSG_STORAGE, "Object deletion failed.\n");
         return;
@@ -3767,6 +3776,8 @@ static int record_file_command(const char *command, const char **arguments)
     if ((*arguments = command_argument(command, "RSTLIB")) != 0) return 17;
     if ((*arguments = command_argument(command, "DSPSAVF")) != 0) return 18;
     if ((*arguments = command_argument(command, "SQL")) != 0) return 19;
+    if ((*arguments = command_argument(command, "CRTLF")) != 0) return 20;
+    if ((*arguments = command_argument(command, "DSPDBR")) != 0) return 21;
     return -1;
 }
 
@@ -5430,11 +5441,11 @@ struct menu {
     char name[10];
     char title[36];
     uint32_t count;
-    struct menu_item items[10];
+    struct menu_item items[11];
 };
 
-static const struct menu menus[7] = {
-    {"MAIN", "Open400i Main Menu", 10, {
+static const struct menu menus[8] = {
+    {"MAIN", "Open400i Main Menu", 11, {
         {1, MENU_OPEN, 1, "Libraries and objects", ""},
         {2, MENU_OPEN, 2, "Jobs and job logs", ""},
         {3, MENU_OPEN, 3, "Messages", ""},
@@ -5444,6 +5455,7 @@ static const struct menu menus[7] = {
         {7, MENU_RUN, 0, "Show all commands", "HELP"},
         {8, MENU_RUN, 0, "About Open400i", "ABOUT"},
         {9, MENU_RUN, 0, "Support this project and donate", "SUPPORT"},
+        {10, MENU_OPEN, 7, "Programs and languages", ""},
         {90, MENU_RUN, 0, "Sign off", "SIGNOFF"}}},
     {"LIBOBJ", "Libraries and Objects", 7, {
         {1, MENU_WORK, 0, "Work with libraries", ""},
@@ -5465,13 +5477,14 @@ static const struct menu menus[7] = {
         {2, MENU_SEND, 0, "Send a message", ""},
         {3, MENU_RUN, 0, "Clear your messages", "CLRMSGQ"},
         {4, MENU_RUN, 0, "Display message descriptions", "DSPMSGD"}}},
-    {"SQL", "Database and SQL", 6, {
+    {"SQL", "Database and SQL", 7, {
         {1, MENU_PROMPT, 0, "Run an SQL statement", "SQL "},
         {2, MENU_PROMPT, 0, "Query a table", "SQL SELECT * FROM "},
         {3, MENU_PROMPT, 0, "Create a table", "SQL CREATE TABLE "},
         {4, MENU_PROMPT, 0, "Display a file's records", "DSPPFM "},
         {5, MENU_PROMPT, 0, "Display a file's fields", "DSPFFD "},
-        {6, MENU_RUN, 0, "Show the SQL statements", "HELP SQL"}}},
+        {6, MENU_RUN, 0, "Show the SQL statements", "HELP SQL"},
+        {7, MENU_WORK, 6, "Work with database files", ""}}},
     {"SECURITY", "User Profiles and Security", 6, {
         {1, MENU_WORK, 4, "Work with user profiles", ""},
         {2, MENU_RUN, 0, "Display your profile", "DSPUSRPRF"},
@@ -5485,6 +5498,16 @@ static const struct menu menus[7] = {
         {3, MENU_RUN, 0, "Display the network status", "NETSTAT"},
         {4, MENU_PROMPT, 0, "Ping an address", "PING 10.0.2.2"},
         {5, MENU_RUN, 0, "Display the time limit", "DSPTIMLMT"}}},
+    {"PROGRAMS", "Programs and Languages", 9, {
+        {1, MENU_WORK, 5, "Work with stream files", ""},
+        {2, MENU_PROMPT, 0, "Call a program", "CALL "},
+        {3, MENU_PROMPT, 0, "Compile a C program", "CRTBNDC PGM() SRCSTMF()"},
+        {4, MENU_PROMPT, 0, "Compile a COBOL program", "CRTBNDCBL PGM() SRCSTMF()"},
+        {5, MENU_PROMPT, 0, "Compile an RPG program", "CRTBNDRPG PGM() SRCSTMF()"},
+        {6, MENU_PROMPT, 0, "Compile COBOL with embedded SQL", "CRTSQLCBL PGM() SRCSTMF()"},
+        {7, MENU_PROMPT, 0, "Compile RPG with embedded SQL", "CRTSQLRPG PGM() SRCSTMF()"},
+        {8, MENU_PROMPT, 0, "Edit a stream file", "EDTSTMF "},
+        {9, MENU_RUN, 0, "Show help for the compilers", "HELP LANGUAGES"}}},
 };
 
 static uint32_t menu_stack[4];
@@ -5652,7 +5675,7 @@ static int qr_show(const char *text, uint32_t length, const char *caption)
  * first word) that the command loop runs one by one before the list is
  * shown again. Messages have their own screens.
  */
-#define WORK_MESSAGES 5
+#define WORK_MESSAGES 50
 #define WORK_ITEMS 64U
 #define WORK_PAGE 12U
 
@@ -5667,7 +5690,7 @@ struct work_kind {
     char commands[4][24];
 };
 
-static const struct work_kind work_kinds[5] = {
+static const struct work_kind work_kinds[7] = {
     {"WRKLIB", "Work with Libraries", "WRKLIB", "", "Library",
      "4=Delete   5=Work with its objects", "45", {"DLTLIB %", "@OBJ %", "", ""}},
     {"WRKOBJ", "Work with Objects", "WRKOBJ", "OBJECT", "",
@@ -5679,6 +5702,12 @@ static const struct work_kind work_kinds[5] = {
     {"WRKUSRPRF", "Work with User Profiles", "WRKUSRPRF", "NAME", "",
      "5=Display   7=Disable   8=Enable   9=Reset password", "5789",
      {"DSPUSRPRF %", "CHGUSRPRF % DISABLE", "CHGUSRPRF % ENABLE", "CHGUSRPRF % RESETPWD"}},
+    {"WRKSTMF", "Work with Stream Files", "WRKSTMF", "", "Stream file                       Size        Owner",
+     "4=Delete   5=Display   7=Compile   9=Call (NAME.PGM)", "4579",
+     {"DLTSTMF %", "DSPSTMF %", "#", "!"}},
+    {"WRKFILE", "Work with Database Files", "WRKFILE", "FILE", "",
+     "4=Delete   5=Records   6=Fields   8=Logical files", "4568",
+     {"DLTOBJ %", "DSPPFM %", "DSPFFD %", "DSPDBR %"}},
 };
 
 static int work_kind = -1;
@@ -5688,7 +5717,7 @@ static char work_column[73];
 static char work_filter[12];
 static uint32_t work_filter_length;
 static uint32_t work_top;
-static char work_queue[WORK_PAGE][48];
+static char work_queue[WORK_PAGE][112];
 static uint32_t work_queue_count, work_queue_next;
 
 static void menu_copy(char *out, uint32_t capacity, const char *text)
@@ -5811,7 +5840,7 @@ static void work_parse(void)
         uint32_t end = i++;
         if (end > start && work_capture[end - 1U] == '\r') --end;
         if (end < start + 3U || work_capture[start] != ' ' || work_capture[start + 1U] != ' ' ||
-            work_capture[start + 2U] == ' ')
+            work_capture[start + 2U] == ' ' || work_capture[start + 2U] == '(')
             continue;
         const char *text = work_capture + start + 2U;
         uint32_t length = end - start - 2U;
@@ -5835,6 +5864,101 @@ static void work_parse(void)
         ++work_item_count;
     }
     if (work_top >= work_item_count) work_top = 0;
+}
+
+/*
+ * Option 7 and 9 on Work with Stream Files (2026-12-07). The program name
+ * is the file's last part up to its first dot, in capitals: hello.rpgle
+ * compiles into HELLO.PGM, and 9 on HELLO.PGM runs CALL HELLO.
+ */
+static uint32_t work_program_name(const char *file, uint32_t length, char *name, uint32_t *dot)
+{
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < length; ++i)
+        if (file[i] == '/') start = i + 1U;
+    uint32_t n = 0;
+    while (start + n < length && file[start + n] != '.') {
+        char c = menu_upper(file[start + n]);
+        if (n >= 10U || !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && n != 0))) return 0;
+        name[n++] = c;
+    }
+    name[n] = '\0';
+    *dot = start + n;
+    return n;
+}
+
+static int work_ends_with(const char *file, uint32_t length, uint32_t dot, const char *suffix)
+{
+    uint32_t n = 0;
+    while (suffix[n] != '\0') ++n;
+    if (length - dot != n) return 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (menu_upper(file[dot + i]) != menu_upper(suffix[i])) return 0;
+    return 1;
+}
+
+/* Whether a source holds EXEC SQL (any case, any spacing between the words). */
+static int work_source_has_sql(const char *file, uint32_t length)
+{
+    static uint8_t source[65536];
+    int got = stream_file_read(menu_user_id(), file, length, 0, source, sizeof(source));
+    for (int i = 0; i + 8 <= got; ++i) {
+        static const char exec[] = "EXEC";
+        uint32_t n = 0;
+        while (n < 4U && menu_upper((char)source[i + (int)n]) == exec[n]) ++n;
+        if (n != 4U || (i > 0 && source[i - 1] != ' ' && source[i - 1] != '\n' && source[i - 1] != '\t'))
+            continue;
+        int j = i + 4;
+        if (j >= got || (source[j] != ' ' && source[j] != '\t' && source[j] != '\n' && source[j] != '\r')) continue;
+        while (j < got && (source[j] == ' ' || source[j] == '\t' || source[j] == '\n' || source[j] == '\r')) ++j;
+        if (j + 3 <= got && menu_upper((char)source[j]) == 'S' && menu_upper((char)source[j + 1]) == 'Q' &&
+            menu_upper((char)source[j + 2]) == 'L')
+            return 1;
+    }
+    return 0;
+}
+
+/* The command for option 7 ('#') or 9 ('!'), or 0 with a note set. */
+static int work_stream_command(char pattern, const char *file, uint32_t length, char *out, uint32_t capacity)
+{
+    char name[12];
+    uint32_t dot = 0;
+    if (work_program_name(file, length, name, &dot) == 0) {
+        menu_set_note("The name before the dot must be 1-10 letters or digits, starting with a letter.");
+        return 0;
+    }
+    const char *command = 0;
+    if (pattern == '!') {
+        if (!work_ends_with(file, length, dot, ".PGM")) {
+            menu_set_note("Option 9 calls a program: a NAME.PGM file.");
+            return 0;
+        }
+        command = "CALL ";
+    } else if (work_ends_with(file, length, dot, ".c")) {
+        command = "CRTBNDC";
+    } else if (work_ends_with(file, length, dot, ".cob") || work_ends_with(file, length, dot, ".cbl")) {
+        command = work_source_has_sql(file, length) ? "CRTSQLCBL" : "CRTBNDCBL";
+    } else if (work_ends_with(file, length, dot, ".rpgle")) {
+        command = work_source_has_sql(file, length) ? "CRTSQLRPG" : "CRTBNDRPG";
+    } else {
+        menu_set_note("Option 7 compiles .c, .cob, .cbl and .rpgle files.");
+        return 0;
+    }
+    uint32_t n = 0;
+    for (uint32_t i = 0; command[i] != '\0' && n + 1U < capacity; ++i) out[n++] = command[i];
+    if (pattern != '!') {
+        static const char pgm[] = " PGM(";
+        for (uint32_t i = 0; pgm[i] != '\0' && n + 1U < capacity; ++i) out[n++] = pgm[i];
+    }
+    for (uint32_t i = 0; name[i] != '\0' && n + 1U < capacity; ++i) out[n++] = name[i];
+    if (pattern != '!') {
+        static const char src[] = ") SRCSTMF(";
+        for (uint32_t i = 0; src[i] != '\0' && n + 1U < capacity; ++i) out[n++] = src[i];
+        for (uint32_t i = 0; i < length && n + 1U < capacity; ++i) out[n++] = file[i];
+        if (n + 1U < capacity) out[n++] = ')';
+    }
+    out[n] = '\0';
+    return 1;
 }
 
 /* The list screen; returns 1 with a command to run, 0 back to the menu. */
@@ -5916,6 +6040,14 @@ static int work_screen(char *command, uint32_t capacity)
                 return work_relist(command, capacity);
             }
             char *out = work_queue[work_queue_count];
+            if (pattern[0] == '#' || pattern[0] == '!') {
+                if (!work_stream_command(pattern[0], item, word, out, sizeof(work_queue[0]))) {
+                    bad = 2;
+                    break;
+                }
+                ++work_queue_count;
+                continue;
+            }
             uint32_t n = 0;
             for (uint32_t p = 0; pattern[p] != '\0' && n + 1U < sizeof(work_queue[0]); ++p) {
                 if (pattern[p] != '%') {
@@ -5927,10 +6059,8 @@ static int work_screen(char *command, uint32_t capacity)
             out[n] = '\0';
             ++work_queue_count;
         }
-        if (bad) {
-            menu_set_note("That option is not valid on this list.");
-            continue;
-        }
+        if (bad == 1) menu_set_note("That option is not valid on this list.");
+        if (bad) continue;
         if (work_queue_count == 0) {
             menu_set_note("Type an option number next to an entry, then press Enter.");
             continue;
@@ -6774,14 +6904,65 @@ static int pf_fill_record(uint8_t *slot, const char *text)
 }
 
 /*
- * CRTPF ... FIELDS(name:Tn ...) [KEYFLD(name)]: parses the definitions;
- * returns the field count (0 after printing why) and the key field count.
+ * KEYFLD(a b *DESCEND c): up to 8 field names, each optionally followed by
+ * *DESCEND. Fills names (10 bytes each, uppercase, blank-padded) and
+ * descending[]; returns the count, 0 if the list is empty or malformed.
+ */
+static uint32_t pf_parse_key_list(const char *list, char names[80], uint8_t descending[8])
+{
+    uint32_t count = 0;
+    const char *p = list;
+    for (;;) {
+        while (*p == ' ') ++p;
+        if (*p == '\0') break;
+        char word[12];
+        uint32_t used = 0;
+        while (*p != ' ' && *p != '\0') {
+            if (used >= 10U) return 0;
+            word[used++] = script_upper(*p++);
+        }
+        if (used == 8U && word[0] == '*' && word[1] == 'D' && word[2] == 'E' &&
+            word[3] == 'S' && word[4] == 'C' && word[5] == 'E' && word[6] == 'N' &&
+            word[7] == 'D') {
+            if (count == 0 || descending[count - 1U]) return 0;
+            descending[count - 1U] = 1;
+            continue;
+        }
+        if (word[0] == '*' || count == OPEN400I_RECORD_MAX_KEYS) return 0;
+        for (uint32_t n = 0; n < 10U; ++n) names[count * 10U + n] = n < used ? word[n] : ' ';
+        descending[count++] = 0;
+    }
+    return count;
+}
+
+/* UNIQUE(*YES|*NO): 1, 0, `otherwise` when absent, -1 when malformed. */
+static int pf_parse_unique(const char *arguments, int otherwise)
+{
+    char raw[8];
+    int got = script_keyword_value(arguments, "UNIQUE", raw, sizeof(raw));
+    if (got == -1) return otherwise;
+    if (got == 4 && raw[0] == '*' && script_upper(raw[1]) == 'Y' &&
+        script_upper(raw[2]) == 'E' && script_upper(raw[3]) == 'S') return 1;
+    if (got == 3 && raw[0] == '*' && script_upper(raw[1]) == 'N' &&
+        script_upper(raw[2]) == 'O') return 0;
+    return -1;
+}
+
+/*
+ * CRTPF ... FIELDS(name:Tn ...) [KEYFLD(name ...)] [UNIQUE(*YES|*NO)]:
+ * parses the definitions; returns the field count (0 after printing why).
+ * The key: either *key_fields leading fields (an O4PF0003 file: KEYFLD
+ * names the first field only and the key stays unique), or, when *keyed
+ * is set, codes[0 .. *key_count) (field index, + 0x80 descending) for an
+ * O4PF0004 file, unique when *unique is set.
  */
 static uint32_t pf_parse_fields(const char *arguments, char names[80], char types[8],
-                                uint8_t lengths[8], uint32_t *key_fields)
+                                uint8_t lengths[8], uint32_t *key_fields,
+                                uint8_t codes[8], uint32_t *key_count, int *unique,
+                                int *keyed)
 {
     static const char usage[] =
-        "Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name)]: up to 8 fields, A 1-128, S 1-9 digits, L a date, T a time, Z a timestamp, 128 in all\n";
+        "Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name [*DESCEND] ...)] [UNIQUE(*YES|*NO)]: up to 8 fields, A 1-128, S 1-9 digits, L a date, T a time, Z a timestamp, 128 in all; up to 8 key fields\n";
     char raw[176];
     int got = script_keyword_value(arguments, "FIELDS", raw, sizeof(raw));
     if (got <= 0) {
@@ -6822,23 +7003,38 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
         ++count;
     }
     *key_fields = 0;
-    char key[16];
+    *key_count = 0;
+    *keyed = 0;
+    *unique = pf_parse_unique(arguments, 1);
+    char key[100];
     int key_got = script_keyword_value(arguments, "KEYFLD", key, sizeof(key));
     if (!bad && key_got > 0) {
-        bad = 1;
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t n = 0;
-            while (n < 10U) {
-                char c = n < (uint32_t)key_got ? key[n] : ' ';
-                if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-                if (names[i * 10U + n] != c) break;
-                ++n;
+        static char key_names[80];
+        uint8_t descending[8];
+        uint32_t keys = pf_parse_key_list(key, key_names, descending);
+        if (keys == 0) bad = 1;
+        for (uint32_t k = 0; !bad && k < keys; ++k) {
+            int found = -1;
+            for (uint32_t i = 0; i < count && found < 0; ++i) {
+                uint32_t n = 0;
+                while (n < 10U && names[i * 10U + n] == key_names[k * 10U + n]) ++n;
+                if (n == 10U) found = (int)i;
             }
-            if (n == 10U && key_got <= 10) { *key_fields = i + 1U; bad = 0; }
+            for (uint32_t j = 0; found >= 0 && j < k; ++j)
+                if ((codes[j] & 0x7FU) == (uint32_t)found) found = -1; /* named twice */
+            if (found < 0) bad = 1;
+            else codes[k] = (uint8_t)((uint32_t)found | (descending[k] ? 0x80U : 0U));
+        }
+        if (!bad) {
+            *key_count = keys;
+            if (keys == 1U && codes[0] == 0U && *unique == 1) *key_fields = 1;
+            else *keyed = 1;
         }
     } else if (key_got != -1) {
         bad = 1;
     }
+    if (*unique < 0 || (*key_count == 0 && script_keyword_value(arguments, "UNIQUE", key, sizeof(key)) != -1))
+        bad = 1;
     char other[8];
     if (bad || script_keyword_value(arguments, "RCDLEN", other, sizeof(other)) != -1 ||
         script_keyword_value(arguments, "KEYLEN", other, sizeof(other)) != -1 ||
@@ -7555,11 +7751,134 @@ int open400i_sql_create_file(uint32_t user_id, const char *crtpf_arguments)
     return command_completed;
 }
 
+int open400i_sql_create_index(uint32_t user_id, const char *crtlf_arguments)
+{
+    command_completed = 0;
+    command_record_file(user_id, crtlf_arguments, 20);
+    return command_completed;
+}
+
 int open400i_sql_delete_object(uint32_t user_id, const char *name)
 {
     command_completed = 0;
     command_delete_object(user_id, name);
     return command_completed;
+}
+
+/*
+ * CRTLF library/lf PFILE(library/file) KEYFLD(a [*DESCEND] ...)
+ * [UNIQUE(*YES|*NO)] (2026-12-07): a logical file, another key over a
+ * physical file's records (see kernel/record_file.c). DSPDBR library/file
+ * lists the logical files over a physical file.
+ */
+static void command_logical_file(uint32_t user_id, const char *arguments, int create)
+{
+    char name[OPEN400I_OBJECT_NAME_BYTES];
+    const char *cursor = arguments;
+    uint32_t length = command_object_name(&cursor, name);
+    if (length == 0) return;
+    while (*cursor == ' ') ++cursor;
+    if (!create) {
+        if (*cursor != '\0') {
+            console_failure(OPEN400I_MSG_INPUT, "Usage: DSPDBR library/file\n");
+            return;
+        }
+        if (!pf_load(user_id, name, length)) return;
+        if (record_file_is_logical()) {
+            uint32_t physical_length = 0;
+            const char *physical = record_file_physical(&physical_length);
+            console_write_text("Logical file ");
+            console_write_bytes(name, length);
+            console_write_text(" is built over ");
+            console_write_bytes(physical, physical_length);
+            console_write_text(".\n");
+            command_completed = 1;
+            return;
+        }
+        uint32_t count = record_file_logical_count();
+        command_completed = 1;
+        console_write_text("Files built over ");
+        console_write_bytes(name, length);
+        console_write_text(": ");
+        console_write_u32(count);
+        console_write_text("\n");
+        for (uint32_t i = 0; i < count; ++i) {
+            const char *logical = 0;
+            const uint8_t *codes = 0;
+            int unique = 0;
+            uint32_t keys = record_file_logical(i, &logical, &unique, &codes);
+            uint32_t used = OPEN400I_OBJECT_NAME_BYTES;
+            while (used > 0 && logical[used - 1U] == ' ') --used;
+            console_write_text("  ");
+            console_write_bytes(logical, used);
+            console_write_text(unique ? "  unique key:" : "  key:");
+            for (uint32_t k = 0; k < keys; ++k) {
+                const char *field_name = 0;
+                char type = 0;
+                uint32_t field_length = 0, offset = 0;
+                record_file_field(codes[k] & 0x7FU, &field_name, &type, &field_length, &offset);
+                uint32_t name_used = 0;
+                while (name_used < 10U && field_name[name_used] != ' ') ++name_used;
+                console_write_text(" ");
+                console_write_bytes(field_name, name_used);
+                if ((codes[k] & 0x80U) != 0) console_write_text(" *DESCEND");
+            }
+            console_write_text("\n");
+        }
+        return;
+    }
+    static const char usage[] =
+        "Usage: CRTLF library/lf PFILE(library/file) KEYFLD(field [*DESCEND] ...) [UNIQUE(*YES|*NO)]\n";
+    char physical[OPEN400I_OBJECT_NAME_BYTES];
+    char key[100];
+    int physical_got = script_keyword_value(cursor, "PFILE", physical, sizeof(physical));
+    int key_got = script_keyword_value(cursor, "KEYFLD", key, sizeof(key));
+    int unique = pf_parse_unique(cursor, 0);
+    static char key_names[80];
+    uint8_t descending[8];
+    uint32_t keys = key_got > 0 ? pf_parse_key_list(key, key_names, descending) : 0U;
+    uint32_t slash = 0;
+    while (physical_got > 0 && slash < (uint32_t)physical_got && physical[slash] != '/') ++slash;
+    if (physical_got <= 0 || slash == 0 || slash + 1U >= (uint32_t)physical_got ||
+        keys == 0 || unique < 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return;
+    }
+    uint32_t owner = 0;
+    slash = 0;
+    while (name[slash] != '/') ++slash;
+    if (!library_exists_for_user(user_id, name, slash)) {
+        console_failure(OPEN400I_MSG_NOTFOUND, "Library not found or access denied.\n");
+        return;
+    }
+    if (object_store_get_owner(name, length, &owner) == 0) {
+        console_failure(OPEN400I_MSG_EXISTS, "An object with that name already exists.\n");
+        return;
+    }
+    uint32_t clash = 0;
+    int result = record_file_create_logical_as(user_id, name, length, physical,
+                                               (uint32_t)physical_got, key_names, descending,
+                                               keys, unique, &clash);
+    if (result == -2) {
+        console_failure(OPEN400I_MSG_NOTFOUND, "Physical file not found.\n");
+    } else if (result == -74) {
+        console_failure(OPEN400I_MSG_DAMAGED, "PFILE must be a physical file with fields (CRTPF ... FIELDS()).\n");
+    } else if (result == -22) {
+        console_failure(OPEN400I_MSG_INPUT, "KEYFLD names a field the file does not have.\n");
+    } else if (result == -17) {
+        console_write_text("Duplicate key: record ");
+        console_write_u32(clash);
+        console_failure(OPEN400I_MSG_EXISTS, " repeats another record's key, so the key cannot be unique.\n");
+    } else if (result == -28) {
+        console_failure(OPEN400I_MSG_FULL, "No room: a file has at most 8 logical files, and its header must fit.\n");
+    } else if (result != 0) {
+        console_failure_result(result, "Logical file not created (no authority or storage error).\n");
+    } else {
+        command_completed = 1;
+        console_write_text("Logical file created over ");
+        console_write_bytes(physical, (uint32_t)physical_got);
+        console_write_text(".\n");
+    }
 }
 
 static void command_record_file(uint32_t user_id, const char *arguments, int which)
@@ -7568,6 +7887,10 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
         /* A script job's statements belong to that job; the console's to 0. */
         uint32_t session = console_capture_active ? script_job_number : 0U;
         if (sql_execute(user_id, session, arguments)) command_completed = 1;
+        return;
+    }
+    if (which == 20 || which == 21) {
+        command_logical_file(user_id, arguments, which == 20);
         return;
     }
     if (which >= 16) {
@@ -7591,12 +7914,15 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
         static char field_names[80];
         static char field_types[8];
         static uint8_t field_lengths[8];
-        uint32_t field_count = 0, key_fields = 0;
+        uint8_t key_codes[8];
+        uint32_t field_count = 0, key_fields = 0, key_count = 0;
+        int unique = 1, keyed = 0;
         char probe[4];
         int with_fields = script_keyword_value(cursor, "FIELDS", probe, sizeof(probe)) != -1;
         if (with_fields) {
             field_count = pf_parse_fields(cursor, field_names, field_types,
-                                          field_lengths, &key_fields);
+                                          field_lengths, &key_fields, key_codes,
+                                          &key_count, &unique, &keyed);
             if (field_count == 0) return;
         }
         char raw[8];
@@ -7622,7 +7948,10 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
             console_failure(OPEN400I_MSG_EXISTS, "An object with that name already exists.\n");
             return;
         }
-        if (with_fields)
+        if (keyed)
+            record_file_start_keyed(field_count, field_names, field_types, field_lengths,
+                                    key_codes, key_count, unique);
+        else if (with_fields)
             record_file_start_fields(field_count, field_names, field_types,
                                      field_lengths, key_fields);
         else
@@ -7655,7 +7984,15 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
         console_write_u32(count);
         console_write_text(" field(s), RCDLEN(");
         console_write_u32(pf_rcdlen);
-        console_write_text(")\n  FIELD       TYPE  LENGTH  FROM  KEY\n");
+        console_write_text(")\n");
+        if (record_file_is_logical()) {
+            uint32_t physical_length = 0;
+            const char *physical = record_file_physical(&physical_length);
+            console_write_text("  Logical file over ");
+            console_write_bytes(physical, physical_length);
+            console_write_text("\n");
+        }
+        console_write_text("  FIELD       TYPE  LENGTH  FROM  KEY\n");
         for (uint32_t i = 0; i < count; ++i) {
             const char *field_name = 0;
             char type = 0;
@@ -7668,7 +8005,24 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
             console_write_text("     ");
             console_write_u32_padded(field_length, 8);
             console_write_u32_padded(offset + 1U, 6);
-            console_write_text(offset < pf_keylen ? "yes\n" : "\n");
+            if (record_file_version() <= 3U) {
+                console_write_text(offset < pf_keylen ? "yes\n" : "\n");
+                continue;
+            }
+            uint32_t place = record_file_field_key(i);
+            if (place != 0) {
+                console_write_u32(place & 0x7FU);
+                if ((place & 0x80U) != 0) console_write_text(" descending");
+            }
+            console_write_text("\n");
+        }
+        if (record_file_version() >= 4U) {
+            if (record_file_key_count() == 0)
+                console_write_text("  No key: arrival order.\n");
+            else
+                console_write_text(record_file_key_is_unique()
+                                   ? "  The key is unique.\n"
+                                   : "  Keys may repeat; equal keys are in arrival order.\n");
         }
         return;
     }
@@ -7678,7 +8032,7 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
             return;
         }
         if (!pf_fill_record(pf_slot(pf_slots + 1U), cursor)) return;
-        if (pf_keylen != 0) {
+        {
             uint32_t existing = pf_find_key(pf_slot(pf_slots + 1U), 0U);
             if (existing != 0) {
                 console_write_text("Duplicate key; record ");
@@ -7699,7 +8053,7 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
         while (*cursor == ' ') ++cursor;
         if (which == 2) {
             if (!pf_fill_record(pf_slot(rrn), cursor)) return;
-            uint32_t existing = pf_keylen != 0 ? pf_find_key(pf_slot(rrn), rrn) : 0U;
+            uint32_t existing = pf_find_key(pf_slot(rrn), rrn);
             if (existing != 0) {
                 /* Nothing was saved; the buffer is reloaded by the next command. */
                 console_write_text("Duplicate key; record ");
@@ -7726,6 +8080,13 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
         command_completed = 1;
         console_write_text("File ");
         console_write_bytes(name, length);
+        if (record_file_is_logical()) {
+            uint32_t physical_length = 0;
+            const char *physical = record_file_physical(&physical_length);
+            console_write_text(" (logical, over ");
+            console_write_bytes(physical, physical_length);
+            console_write_text(")");
+        }
         console_write_text(": RCDLEN(");
         console_write_u32(pf_rcdlen);
         if (pf_keylen != 0) {
@@ -7739,7 +8100,8 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
         console_write_text(" deleted, room for ");
         console_write_u32(pf_capacity(pf_rcdlen) - pf_slots);
         console_write_text(" more.\n  RRN   DATA\n");
-        /* Arrival order, or key order for a keyed file (n^2, n <= 4072). */
+        /* Arrival order, or key order for a keyed file, equal keys in
+         * arrival order (n^2, n <= 4072). */
         uint32_t previous = 0;
         for (uint32_t shown = 0; shown < active; ++shown) {
             uint32_t next = 0;
@@ -7750,8 +8112,8 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
                     if (rrn > previous) { next = rrn; break; }
                     continue;
                 }
-                if (previous != 0 && pf_key_compare(slot, pf_slot(previous)) <= 0) continue;
-                if (next == 0 || pf_key_compare(slot, pf_slot(next)) < 0) next = rrn;
+                if (previous != 0 && record_file_order_compare(rrn, previous) <= 0) continue;
+                if (next == 0 || record_file_order_compare(rrn, next) < 0) next = rrn;
             }
             if (next == 0) break;
             previous = next;
@@ -7764,6 +8126,10 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
     } else {
         if (*cursor != '\0') {
             console_failure(OPEN400I_MSG_INPUT, "Usage: CLRPFM library/file\n");
+            return;
+        }
+        if (record_file_is_logical()) {
+            console_failure(OPEN400I_MSG_INPUT, "CLRPFM clears a physical file; this is a logical file.\n");
             return;
         }
         uint32_t cleared = pf_slots;
@@ -7825,28 +8191,20 @@ static int script_retrieve_record(uint32_t user_id, const char *arguments)
             console_write_text("KEY() and KEYGT() need a keyed file (CRTPF ... KEYLEN(n)).\n");
             return SCRIPT_ERROR;
         }
-        /* Build the wanted key, blank-padded, in a scratch slot past the data. */
-        static uint8_t wanted[1U + PF_MAX_RCDLEN];
+        /* The wanted key (key fields one after another), blank-padded. */
+        static uint8_t wanted[PF_MAX_RCDLEN];
         uint32_t n = 0;
-        while (key[n] != '\0' && n < pf_keylen) { wanted[1U + n] = (uint8_t)key[n]; ++n; }
+        while (key[n] != '\0' && n < pf_keylen) { wanted[n] = (uint8_t)key[n]; ++n; }
         if (key[n] != '\0') {
             console_failure(OPEN400I_MSG_TOOLONG, "Key is longer than KEYLEN.\n");
             return SCRIPT_COMMAND_FAILED;
         }
-        for (; n < pf_keylen; ++n) wanted[1U + n] = ' ';
-        if (!next) {
-            rrn = (int32_t)pf_find_key(wanted, 0U);
-        } else {
-            /* Smallest live key above `wanted` (any key when KEYGT() is empty). */
-            rrn = 0;
-            for (uint32_t r = 1; r <= pf_slots; ++r) {
-                const uint8_t *slot = pf_slot(r);
-                if (slot[0] != 1U) continue;
-                if (key[0] != '\0' && pf_key_compare(slot, wanted) <= 0) continue;
-                if (rrn == 0 || pf_key_compare(slot, pf_slot((uint32_t)rrn)) < 0)
-                    rrn = (int32_t)r;
-            }
-        }
+        for (; n < pf_keylen; ++n) wanted[n] = ' ';
+        /* KEY: the first record with it; KEYGT: the first with a higher key
+         * (any key when KEYGT() is empty). */
+        rrn = (int32_t)record_file_position(!next ? OPEN400I_RECORD_EQ
+                                            : key[0] == '\0' ? OPEN400I_RECORD_FIRST
+                                            : OPEN400I_RECORD_GT, wanted, 0U, 0U);
         if (rrn == 0) {
             console_write_text(next ? "No higher key.\n" : "Key not found.\n");
             return SCRIPT_COMMAND_FAILED;
@@ -10582,6 +10940,137 @@ static void stream_failure(int result, const char *what)
     }
 }
 
+/*
+ * HELP name (2026-12-07): the entries of the HELP text (a line that does
+ * not start with a blank, with the indented lines after it) that name the
+ * command as a whole word, in any case. Returns how many were shown.
+ */
+static uint32_t help_show_command(const char *help, uint32_t size, const char *topic)
+{
+    char word[12];
+    uint32_t word_length = 0;
+    while (*topic == ' ') ++topic;
+    while (topic[word_length] != '\0' && topic[word_length] != ' ') {
+        if (word_length + 1U >= sizeof(word)) return 0;
+        word[word_length] = menu_upper(topic[word_length]);
+        ++word_length;
+    }
+    if (word_length == 0) return 0;
+    uint32_t shown = 0, start = 0;
+    while (start < size) {
+        uint32_t end = start;
+        do {
+            while (end < size && help[end] != '\n') ++end;
+            if (end < size) ++end;
+        } while (end < size && help[end] == ' ');
+        int found = 0;
+        for (uint32_t i = start; !found && i + word_length <= end; ++i) {
+            if (i > start) {
+                char before = menu_upper(help[i - 1U]);
+                if ((before >= 'A' && before <= 'Z') || (before >= '0' && before <= '9')) continue;
+            }
+            uint32_t n = 0;
+            while (n < word_length && menu_upper(help[i + n]) == word[n]) ++n;
+            if (n != word_length) continue;
+            char after = i + n < end ? menu_upper(help[i + n]) : ' ';
+            if ((after >= 'A' && after <= 'Z') || (after >= '0' && after <= '9')) continue;
+            found = 1;
+        }
+        if (found) {
+            console_write_bytes(help + start, end - start);
+            ++shown;
+        }
+        start = end;
+    }
+    return shown;
+}
+
+/*
+ * WRKFILE [library] (2026-12-07): the physical and logical files the
+ * profile can read, with their live records and key (a logical file names
+ * the physical file under it). Work with Database Files shows the list.
+ */
+static void command_work_files(uint32_t user_id, const char *arguments,
+                               uint8_t *objects, uint32_t capacity)
+{
+    char library[12];
+    uint32_t library_length = 0;
+    const char *p = arguments;
+    while (*p == ' ') ++p;
+    while (p[library_length] != '\0' && p[library_length] != ' ') {
+        if (library_length + 1U >= sizeof(library) - 1U) {
+            console_failure(OPEN400I_MSG_INPUT, "Usage: WRKFILE [library]\n");
+            return;
+        }
+        library[library_length] = menu_upper(p[library_length]);
+        ++library_length;
+    }
+    if (library_length != 0) library[library_length++] = '/';
+    int count = object_store_list_as(user_id, objects, capacity);
+    if (count < 0) {
+        console_failure(OPEN400I_MSG_STORAGE, "Object list failed.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Database files you can read:\n");
+    console_write_text("  FILE                  TYPE  RECORDS  KEY\n");
+    uint32_t shown = 0;
+    for (int i = 0; i < count; ++i) {
+        const char *name = (const char *)(objects + (uint32_t)i * OPEN400I_OBJECT_LIST_ENTRY_BYTES);
+        uint32_t length = object_entry_length(objects, (uint32_t)i);
+        if (is_library_marker(name, length) || length < library_length) continue;
+        int match = 1;
+        for (uint32_t n = 0; n < library_length; ++n)
+            if (menu_upper(name[n]) != library[n]) match = 0;
+        if (!match) continue;
+        /* Only record files load; other objects are skipped. */
+        if (record_file_load_as(user_id, name, length) != 0) continue;
+        uint32_t active = 0;
+        for (uint32_t rrn = 1; rrn <= pf_slots; ++rrn)
+            if (pf_slot(rrn)[0] == 1U) ++active;
+        char padded[OPEN400I_OBJECT_NAME_BYTES + 1U];
+        for (uint32_t n = 0; n < length; ++n) padded[n] = name[n];
+        padded[length] = '\0';
+        console_write_text("  ");
+        console_write_padded(padded, 22);
+        console_write_text(record_file_is_logical() ? "LF    " : "PF    ");
+        console_write_u32_padded(active, 7);
+        console_write_text("  ");
+        uint32_t fields = record_file_field_count();
+        uint32_t keys = 0;
+        for (uint32_t k = 1; k <= 8U; ++k)
+            for (uint32_t f = 0; f < fields; ++f) {
+                uint32_t code = record_file_field_key(f);
+                if ((code & 0x7FU) != k) continue;
+                const char *field_name = 0;
+                char type = 0;
+                uint32_t field_length = 0, offset = 0;
+                record_file_field(f, &field_name, &type, &field_length, &offset);
+                uint32_t trimmed = 0;
+                while (trimmed < 10U && field_name[trimmed] != ' ' && field_name[trimmed] != '\0') ++trimmed;
+                if (keys++ != 0) console_write_text(" ");
+                console_write_bytes(field_name, trimmed);
+                if (code & 0x80U) console_write_text(" *DESCEND");
+            }
+        if (keys == 0 && pf_keylen != 0) {
+            console_write_text("first ");
+            console_write_u32(pf_keylen);
+            console_write_text(" characters");
+        } else if (keys == 0) {
+            console_write_text("(arrival order)");
+        }
+        if (record_file_is_logical()) {
+            uint32_t physical_length = 0;
+            const char *physical = record_file_physical(&physical_length);
+            console_write_text(", over ");
+            console_write_bytes(physical, physical_length);
+        }
+        console_write_text("\n");
+        ++shown;
+    }
+    if (shown == 0) console_write_text("  (none: CRTPF or SQL CREATE TABLE makes one)\n");
+}
+
 static void command_work_stream_files(uint32_t user_id)
 {
     static uint8_t list[STREAM_FILE_MAX_COUNT * STREAM_FILE_LIST_ENTRY_BYTES];
@@ -10638,6 +11127,14 @@ static void command_display_stream_file(uint32_t user_id, const char *arguments)
             stream_failure(got < 0 ? got : -5, "Stream file read failed.\n");
             return;
         }
+        /* A program or library would fill the screen with binary bytes. */
+        for (int i = 0; offset == 0 && i < got; ++i)
+            if (stream_buffer[i] == 0) {
+                console_failure(OPEN400I_MSG_INPUT,
+                                "That stream file is not text (a program, library or other binary\n"
+                                "  data); DSPSTMF shows text files only. WRKSTMF shows its size.\n");
+                return;
+            }
         console_write_bytes((const char *)stream_buffer, (uint32_t)got);
         last = stream_buffer[got - 1];
         offset += (uint32_t)got;
@@ -11103,11 +11600,136 @@ static int command_create_rpg_program(const char *arguments, uint32_t user_id,
     return STREAM_PROGRAM_SELECTION;
 }
 
+/*
+ * CRTSQLCBL / CRTSQLRPG PGM(NAME) SRCSTMF(file) (2026-12-07): COBOL or RPG
+ * with embedded SQL, in three jobs. Step 1 runs the SQL precompiler
+ * (stream file SQLPRE.PGM, languages/sql), which writes NAME-sql.cob or
+ * NAME-sql.rpgle with each EXEC SQL turned into a call; steps 2 and 3 are
+ * those of CRTBNDCBL or CRTBNDRPG on that file.
+ */
+static int sql_step; /* 1 after sqlpre was started, 2 after the compiler */
+static char sql_source[STREAM_FILE_NAME_BYTES];
+static uint32_t sql_source_length;
+
+static int command_create_sql_program(const char *arguments, uint32_t user_id,
+                                      const struct open400i_program_entry *programs,
+                                      uint32_t program_count, int rpg)
+{
+    char program[16], source[STREAM_FILE_NAME_BYTES];
+    if (keyword_value(arguments, "PGM", program, sizeof(program)) == 0 ||
+        keyword_value(arguments, "SRCSTMF", source, sizeof(source)) == 0) {
+        console_failure(OPEN400I_MSG_INPUT, rpg ? "Usage: CRTSQLRPG PGM(name) SRCSTMF(file)\n"
+                                                : "Usage: CRTSQLCBL PGM(name) SRCSTMF(file)\n");
+        return -1;
+    }
+    cobol_program_file_length = stream_program_file(program, cobol_program_file);
+    if (cobol_program_file_length == 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Program names have 1-10 of A-Z, 0-9 and _.\n");
+        return -1;
+    }
+    uint32_t source_length = 0;
+    while (source[source_length] != '\0') ++source_length;
+    if (source_length >= OPEN400I_PARAMETER_MAX_BYTES ||
+        !stream_file_name_valid(source, source_length)) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "SRCSTMF names a stream file of up to 31 characters.\n");
+        return -1;
+    }
+    uint32_t occ_index = program_count;
+    for (uint32_t i = 0; i < program_count; ++i)
+        if (command_equals(programs[i].name, "OCC")) occ_index = i;
+    int compiler_there = rpg ? stream_file_size(user_id, "RPGC.PGM", 8U) > 0 &&
+                                   stream_file_size(user_id, "rpg/rpg.lst", 11U) > 0
+                             : stream_file_size(user_id, "COBC.PGM", 8U) > 0 &&
+                                   stream_file_size(user_id, "cobol/cobol.lst", 15U) > 0;
+    if (occ_index == program_count || !compiler_there ||
+        stream_file_size(user_id, "SQLPRE.PGM", 10U) <= 0) {
+        console_failure(OPEN400I_MSG_NOTFOUND,
+                        rpg ? "SQL for RPG is not installed on this disk (needs OCC, SQLPRE.PGM, RPGC.PGM and rpg/).\n"
+                            : "SQL for COBOL is not installed on this disk (needs OCC, SQLPRE.PGM, COBC.PGM and cobol/).\n");
+        return -1;
+    }
+    uint32_t base = cobol_program_file_length - 4U;
+    for (uint32_t i = 0; i < base; ++i) cobol_c_file[i] = cobol_program_file[i];
+    cobol_c_file[base] = '.';
+    cobol_c_file[base + 1U] = 'c';
+    cobol_c_file[base + 2U] = '\0';
+    cobol_c_file_length = base + 2U;
+    /* NAME-sql.cob or NAME-sql.rpgle: the precompiled source. */
+    const char *suffix = rpg ? "-sql.rpgle" : "-sql.cob";
+    sql_source_length = 0;
+    for (uint32_t i = 0; i < base; ++i) sql_source[sql_source_length++] = cobol_program_file[i];
+    for (uint32_t i = 0; suffix[i] != '\0'; ++i) sql_source[sql_source_length++] = suffix[i];
+    sql_source[sql_source_length] = '\0';
+    user_program_clear_parameters();
+    /* A program gets at most OPEN400I_PARAMETER_MAX (4) parameters. */
+    (void)user_program_add_parameter(rpg ? "-lrpg" : "-lcobol", rpg ? 5U : 7U);
+    (void)user_program_add_parameter("-o", 2);
+    (void)user_program_add_parameter(sql_source, sql_source_length);
+    (void)user_program_add_parameter(source, source_length);
+    stream_program_call_name[0] = 'S';
+    stream_program_call_name[1] = 'Q';
+    stream_program_call_name[2] = 'L';
+    stream_program_call_name[3] = 'P';
+    stream_program_call_name[4] = 'R';
+    stream_program_call_name[5] = 'E';
+    stream_program_call_name[6] = '\0';
+    open400i_job_time_limit_seconds = 300;
+    cobol_step_pending = 1;
+    compile_language = rpg;
+    sql_step = 1;
+    console_write_text("Compiling ");
+    console_write_text(source);
+    console_write_text(" into program ");
+    console_write_bytes(cobol_program_file, base);
+    console_write_text(", step 1 of 3: sqlpre turns the embedded SQL into calls in ");
+    console_write_text(sql_source);
+    console_write_text(".\n");
+    return STREAM_PROGRAM_SELECTION;
+}
+
+/* Step 2 of CRTSQLCBL / CRTSQLRPG, after sqlpre ended: cobc or rpgc. */
+static int sql_compile_step(void)
+{
+    sql_step = 2;
+    if (!open400i_user_exit_valid || open400i_user_exit_status != 0) {
+        sql_step = 0;
+        cobol_step_pending = 0;
+        console_failure(OPEN400I_MSG_STORAGE,
+                        "SQL precompile failed in sqlpre: see its messages above.\n");
+        return -1;
+    }
+    char output_option[STREAM_FILE_NAME_BYTES];
+    output_option[0] = '-';
+    output_option[1] = 'o';
+    for (uint32_t i = 0; i <= cobol_c_file_length; ++i) output_option[2U + i] = cobol_c_file[i];
+    user_program_clear_parameters();
+    if (compile_language == 0) {
+        (void)user_program_add_parameter("-x", 2);
+        (void)user_program_add_parameter("-C", 2);
+    }
+    (void)user_program_add_parameter(output_option, cobol_c_file_length + 2U);
+    (void)user_program_add_parameter(sql_source, sql_source_length);
+    const char *name = compile_language == 1 ? "RPGC" : "COBC";
+    for (uint32_t i = 0; i < 5U; ++i) stream_program_call_name[i] = name[i];
+    open400i_job_time_limit_seconds = 300;
+    cobol_step_pending = 1;
+    console_write_text(compile_language == 1 ? "Step 2 of 3: rpgc translates " : "Step 2 of 3: cobc translates ");
+    console_write_text(sql_source);
+    console_write_text(" into ");
+    console_write_text(cobol_c_file);
+    console_write_text(".\n");
+    return STREAM_PROGRAM_SELECTION;
+}
+
 /* Step 2 of CRTBNDCBL, after cobc ended: OCC, or a message when cobc failed. */
 static int cobol_next_step(const struct open400i_program_entry *programs,
                            uint32_t program_count)
 {
     cobol_step_pending = 0;
+    if (sql_step == 1) return sql_compile_step();
+    int three_steps = sql_step == 2;
+    sql_step = 0;
     if (!open400i_user_exit_valid || open400i_user_exit_status != 0) {
         if (compile_language == 1)
             console_failure(OPEN400I_MSG_STORAGE,
@@ -11128,7 +11750,7 @@ static int cobol_next_step(const struct open400i_program_entry *programs,
         else
             (void)user_program_add_parameter("cobol/cobol.lst", 15);
         open400i_job_time_limit_seconds = 300;
-        console_write_text("Step 2 of 2: occ compiles ");
+        console_write_text(three_steps ? "Step 3 of 3: occ compiles " : "Step 2 of 2: occ compiles ");
         console_write_text(cobol_c_file);
         console_write_text(" into ");
         console_write_text(cobol_program_file);
@@ -11187,7 +11809,7 @@ static int boot_menu_select_program(
             console_write_bytes("\n", 1);
         }
         static const char commands[] =
-            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, CRTBNDC, CRTBNDCBL, CRTBNDRPG, SIGNOFF\n";
+            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
         console_write_bytes(commands, sizeof(commands) - 1U);
         console_write_bytes("Open400i> ", 10);
         (void)console_read_command(command, sizeof(command));
@@ -11199,7 +11821,9 @@ static int boot_menu_select_program(
             menu_stack[0] = 0;
             continue;
         }
-        if (command_equals(command, "HELP")) {
+        const char *help_topic = command_argument(command, "HELP");
+        if (help_topic != 0 && !command_equals(command, "HELP SQL") &&
+            !command_equals(command, "HELP SCRIPT") && !command_equals(command, "HELP LANGUAGES")) {
             static const char help[] =
                 "CRTLIB name creates an owned library; WRKLIB lists your libraries.\n"
                 "CRTOBJ library/name text creates an object; DSPOBJ library/name reads it.\n"
@@ -11219,7 +11843,11 @@ static int boot_menu_select_program(
                 "  the first k characters are a unique key); ADDRCD file text,\n"
                 "  CHGRCD file rrn text, DLTRCD file rrn, DSPPFM file, CLRPFM file.\n"
                 "  Or CRTPF file FIELDS(name:A10 qty:S5) [KEYFLD(name)], DSPFFD file,\n"
-                "  ADDRCD file VALUES(v1 v2 ...).\n"
+                "  ADDRCD file VALUES(v1 v2 ...). KEYFLD(a b *DESCEND) keys on any fields;\n"
+                "  UNIQUE(*NO) lets keys repeat.\n"
+                "CRTLF library/lf PFILE(library/file) KEYFLD(a ...) [UNIQUE(*YES)] makes a\n"
+                "  logical file: another key over a file's records. DSPDBR file lists them.\n"
+                "WRKFILE [library] lists physical and logical files with records and keys.\n"
                 "CRTDTAQ library/name MAXLEN(n) [KEYLEN(k)] makes a data queue; SNDDTAQ queue text,\n"
                 "  DSPDTAQ queue, CLRDTAQ queue (scripts take entries with RCVDTAQ).\n"
                 "WRKOBJ lists readable objects with owners; WRKJOBQ lists pending jobs.\n"
@@ -11230,6 +11858,9 @@ static int boot_menu_select_program(
                 "CRTBNDC PGM(name) SRCSTMF(file.c) compiles C source into NAME.PGM.\n"
                 "CRTBNDCBL PGM(name) SRCSTMF(file.cob) compiles COBOL (GnuCOBOL) into NAME.PGM.\n"
                 "CRTBNDRPG PGM(name) SRCSTMF(file.rpgle) compiles Open400i RPG into NAME.PGM.\n"
+                "CRTSQLCBL and CRTSQLRPG do the same for COBOL and RPG with EXEC SQL:\n"
+                "  sqlpre writes NAME-sql.cob or NAME-sql.rpgle first.\n"
+                "  HELP LANGUAGES says more; main menu option 10 has them all.\n"
                 "  In a script, RTNVAL(&v) after PARM takes the program's result text.\n"
                 "SBMJOB <name|number> queues a program; RUNJOB runs the next ready job;\n"
                 "  add TIMLMT(seconds) to give the job its own time limit;\n"
@@ -11264,8 +11895,19 @@ static int boot_menu_select_program(
                 "  ADDRPYLE SEQNBR(n) MSGID(id|*ANY) [CMPDTA(text)] RPY(r|*DFT), RMVRPYLE SEQNBR(n),\n"
                 "Security administrators may also DLTOBJ, DLTLIB, or CHGOBJOWN any object,\n"
                 "  and WRKOBJ *ALL lists every object, including orphans.\n"
+                "HELP name shows only that command's help (HELP CRTPF).\n"
                 "SIGNOFF halts.\n";
-            console_write_bytes(help, sizeof(help) - 1U);
+            while (*help_topic == ' ') ++help_topic;
+            if (*help_topic == '\0') {
+                console_write_bytes(help, sizeof(help) - 1U);
+                continue;
+            }
+            if (help_show_command(help, sizeof(help) - 1U, help_topic) == 0) {
+                static const char topics[] =
+                    "No help for that. HELP lists all commands; HELP name shows one\n"
+                    "command's help. Other topics: HELP SQL, HELP SCRIPT, HELP LANGUAGES.\n";
+                console_write_bytes(topics, sizeof(topics) - 1U);
+            }
             continue;
         }
         if (command_equals(command, "HELP SQL")) {
@@ -11344,6 +11986,26 @@ static int boot_menu_select_program(
             console_write_bytes(script_help, sizeof(script_help) - 1U);
             continue;
         }
+        if (command_equals(command, "HELP LANGUAGES")) {
+            static const char languages_help[] =
+                "Programs are compiled inside Open400i from stream files (WRKSTMF lists\n"
+                "them, EDTSTMF name edits one) into NAME.PGM, which CALL NAME runs:\n"
+                "  CRTBNDC PGM(name) SRCSTMF(file.c)          C, with occ\n"
+                "  CRTBNDCBL PGM(name) SRCSTMF(file.cob)      COBOL: cobc, then occ\n"
+                "  CRTBNDRPG PGM(name) SRCSTMF(file.rpgle)    free-form RPG: rpgc, then occ\n"
+                "  CRTSQLCBL PGM(name) SRCSTMF(file.cob)      COBOL with EXEC SQL\n"
+                "  CRTSQLRPG PGM(name) SRCSTMF(file.rpgle)    RPG with exec sql\n"
+                "  CALL name [PARM(a 'b c')]                  up to 4 parameters\n"
+                "COBOL INDEXED, RELATIVE and SEQUENTIAL files and RPG file operations\n"
+                "(CHAIN, READE, SETLL, ...) use record files: make them with CRTPF and\n"
+                "CRTLF, look at them with DSPPFM. Embedded SQL sets SQLCODE, SQLSTATE,\n"
+                "SQLERRMC and SQLROWS after each statement (HELP SQL for the statements).\n"
+                "A disk made by `make run-languages` holds the compilers and examples;\n"
+                "DSPSTMF try.txt there lists commands to try. Main menu option 10 has\n"
+                "these commands too.\n";
+            console_write_bytes(languages_help, sizeof(languages_help) - 1U);
+            continue;
+        }
         if (command_equals(command, "SIGNOFF") || command_equals(command, "0")) {
             sql_session_end(0);
             audit_record(AUDIT_EVENT_SIGNOFF, user_id, 0, 0U);
@@ -11370,6 +12032,11 @@ static int boot_menu_select_program(
             command_display_object(user_id, arguments);
             continue;
         }
+        arguments = command_argument(command, "WRKFILE");
+        if (arguments != 0) {
+            command_work_files(user_id, arguments, objects, sizeof(objects));
+            continue;
+        }
         if (command_equals(command, "WRKSTMF")) {
             command_work_stream_files(user_id);
             continue;
@@ -11384,6 +12051,14 @@ static int boot_menu_select_program(
         }
         if ((arguments = command_argument(command, "EDTSTMF")) != 0) {
             command_edit_stream_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "CRTSQLRPG")) != 0 ||
+            (arguments = command_argument(command, "CRTSQLCBL")) != 0) {
+            int rpg = command_argument(command, "CRTSQLRPG") != 0;
+            int selection = command_create_sql_program(arguments, user_id, programs,
+                                                       program_count, rpg);
+            if (selection > 0) return selection;
             continue;
         }
         if ((arguments = command_argument(command, "CRTBNDRPG")) != 0) {

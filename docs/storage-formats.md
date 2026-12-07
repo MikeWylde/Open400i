@@ -276,6 +276,34 @@ boundary. An `S` field holds digits, right-aligned with leading zeros, and
 may start with `-`. Capacity is (16384 - header - 4) / (1 + record length).
 An older kernel reports such a file as damaged and does not change it.
 
+Keyed files with fields (2026-12-07) use magic `O4PF0004`: `CRTPF ...
+KEYFLD()` naming other than just the first field, `*DESCEND`, or
+`UNIQUE(*NO)`, and any file that a logical file is built over (CRTLF turns
+an `O4PF0003` file into this format, records unchanged). Header: record
+length, slot count, the file's own key length, field count, key field count
+(0-8), flags (bit 0: the key is unique), logical file count (0-8) and 4
+zero bytes (4 each, 40 bytes); then 16 bytes per field (name 10, type,
+length, decimal places (0 for now), 3 zero bytes); then 8 key bytes, one
+per key field in key order: the field's index, plus 0x80 when the field
+sorts descending; then 48 bytes per logical file built over this file (its
+name, 32 bytes, uppercase and blank-padded; flags, bit 0 unique; key field
+count; 8 key bytes as above; 6 zero bytes). Then the slots and FNV as
+before. In this format an `S` key field sorts by value (so -20 comes before
+250); equal keys sort by RRN. Every write (through the file or any of its
+logical files) checks the file's own key if it is unique and the key of
+each unique logical file. Older kernels refuse the file as damaged.
+
+## Logical file, `<LIB>/<NAME>` (user-owned)
+
+Written by `CRTLF` or SQL `CREATE INDEX` (2026-12-07): magic `O4LF0001`,
+the physical file's name length (4), its name, then FNV over everything
+before it. The key itself is in the physical file's header (above), under
+the logical file's name, so a logical file whose entry is missing there is
+reported as damaged. Reading or writing through a logical file loads the
+physical file and uses the logical file's key; records are always stored in
+the physical file. `DLTOBJ` of a logical file takes its entry out of the
+physical file first; a physical file with entries cannot be deleted.
+
 ## Data queue, `<LIB>/<NAME>` (user-owned)
 
 Written by `CRTDTAQ` (2026-12-06). Header (16 bytes): magic `O4DQ0001` (8),

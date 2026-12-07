@@ -179,6 +179,24 @@ allocator. The allocator still is not a complete memory manager; the check
 verifies two-page allocation/readback, free-list reuse, and aligned heap
 allocations up to one page in size.
 
+## A disk with the compilers
+
+`make run` boots a disk with only the sample program. To work with the
+compilers inside Open400i, build them once and boot the languages disk:
+
+```bash
+make cobol rpg sql        # cobol downloads GnuCOBOL 3.2 and GMP 6.3.0
+make run-languages
+```
+
+`build/open400i-languages.img` holds OCC, COBOL (COBC.PGM, libcob, libgmp),
+RPG (RPGC.PGM, librpg), SQLPRE.PGM, the examples of languages/c, cobol, rpg
+and sql, and `try.txt` (languages/try-languages.txt), which lists commands
+to type. `make run-languages` makes the disk only when it is missing, so
+your work on it stays; `make languages-disk` makes it again, without your
+work, after a compiler changed. `make check-languages-disk` checks a copy:
+try.txt displays, and one example in each language compiles and runs.
+
 ## RPG and COBOL host examples
 
 The host-side language pilot contains a fixed-format COBOL arithmetic example

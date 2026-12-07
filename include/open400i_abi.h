@@ -164,7 +164,44 @@ enum open400i_syscall_number {
      * OPEN400I_PARAMETER_MAX_BYTES), which a CALL_PROGRAM caller gets back.
      * -61 when the program has no such parameter.
      */
-    OPEN400I_SYS_SET_PARAMETER = 29
+    OPEN400I_SYS_SET_PARAMETER = 29,
+    /*
+     * RECORD_POSITION(name, name_length | op << 16 | parts << 24, key,
+     * key_length | from << 32, buffer, capacity) (2026-12-07): finds a
+     * record by its place in the file's key order (a logical file's key
+     * when `name` is one) and copies it like RECORD_READ; returns its RRN.
+     * op is one of OPEN400I_RECORD_FIRST ... _PREV below. `key` is the key
+     * fields one after another, as they are in the record (blank-padded to
+     * the length of the first `parts` key fields; parts 0: all of them).
+     * NEXT and PREV step from the record at RRN `from` in key order (equal
+     * keys in RRN order); with key_length 0 they take that record's key,
+     * otherwise the full key given, so the record may be gone. A file
+     * without a key is in RRN order and takes FIRST, LAST, NEXT and PREV.
+     * -61 when no record is there; -22 for a bad op, parts or key.
+     */
+    OPEN400I_SYS_RECORD_POSITION = 30,
+    /*
+     * SQL(text, length, buffer, capacity) (2026-12-07): runs one SQL
+     * statement (the SQL command's subset) for the program, writing
+     * nothing to the console. A SELECT returns its row count and leaves
+     * [items u16][rows u32] then each row's values (length byte, text) in
+     * the buffer; another statement returns the rows it changed. A
+     * failure returns -(message number) with the message in the buffer.
+     * A program's transaction (BEGIN) ends with the program. Embedded
+     * SQL (languages/sql) is built on it.
+     */
+    OPEN400I_SYS_SQL = 31
+};
+enum {
+    OPEN400I_RECORD_FIRST = 1, /* lowest key */
+    OPEN400I_RECORD_LAST = 2,  /* highest key */
+    OPEN400I_RECORD_EQ = 3,    /* first record with this key */
+    OPEN400I_RECORD_GE = 4,    /* first with this key or the next higher */
+    OPEN400I_RECORD_GT = 5,    /* first with a higher key */
+    OPEN400I_RECORD_LE = 6,    /* last with this key or the next lower */
+    OPEN400I_RECORD_LT = 7,    /* last with a lower key */
+    OPEN400I_RECORD_NEXT = 8,  /* the record after `from` */
+    OPEN400I_RECORD_PREV = 9   /* the record before `from` */
 };
 #define OPEN400I_INPUT_MAX_BYTES 256U
 #define OPEN400I_STREAM_FILE_NAME_BYTES 64U
@@ -326,6 +363,16 @@ static inline long open400i_record_describe(const char *file, uint64_t file_leng
 {
     return open400i_syscall6(OPEN400I_SYS_RECORD_DESCRIBE, (uintptr_t)file, file_length,
                              (uintptr_t)buffer, capacity, 0, 0);
+}
+
+static inline long open400i_record_position(const char *file, uint64_t file_length,
+                                            uint64_t op, uint64_t parts,
+                                            const void *key, uint64_t key_length,
+                                            uint64_t from, void *buffer, uint64_t capacity)
+{
+    return open400i_syscall6(OPEN400I_SYS_RECORD_POSITION, (uintptr_t)file,
+                             file_length | (op << 16) | (parts << 24), (uintptr_t)key,
+                             key_length | (from << 32), (uintptr_t)buffer, capacity);
 }
 
 static inline long open400i_set_result(const void *text, uint64_t length)

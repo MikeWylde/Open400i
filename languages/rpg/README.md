@@ -22,9 +22,10 @@ library, the messages and the examples are original work.
 |---|---|
 | `rpgc.c` | The compiler: tokens, a syntax tree, then C (one file, about 3,000 lines) |
 | `rpgrt.c`, `rpgrt.h` | Run-time library: decimal arithmetic, character values, built-in functions, MONITOR, record files, program parameters |
+| `rpghost.h` | Record files as text files, for rpgc and rpgrt.c built on a development machine |
 | `build_rpg.py` | Compiles both with occ for an Open400i disk (`make rpg`) |
 | `check_model.py` | Host check: the examples with gcc (`make check-rpg-model`) |
-| `examples/` | `hello`, `invoice`, `stock` (record file), `greet` (parameters), `features` (smaller features), `ask` (console input; its answers are in `ask.input`), `layout` (data structure overlays), `report` (edit words), `dates` (the DATE type), `calltax` (calls `addtax`, which calls `taxlog`), each with the output it must print |
+| `examples/` | `hello`, `invoice`, `stock` (record file), `orders` (keys of several fields, a logical file, READE/READPE/SETGT, record numbers), `greet` (parameters), `features` (smaller features), `ask` (console input; its answers are in `ask.input`), `layout` (data structure overlays), `report` (edit words), `dates` (the DATE type), `calltax` (calls `addtax`, which calls `taxlog`), each with the output it must print |
 | `tests/` | Sources that must be refused with a given message, and one that must stop with a run-time error |
 
 ## Building and checking
@@ -36,7 +37,8 @@ make check-rpg        # QEMU: CRTBNDRPG and CALL of every example inside Open400
 ```
 
 `make check-rpg` seeds a disk with occ, rpgc and the library, creates the
-record file DEMO/STOCK with CRTPF, compiles the examples with CRTBNDRPG,
+record files DEMO/STOCK, SHOP/ORDERS and SHOP/NOTES with CRTPF and the
+logical file SHOP/BYAMT with CRTLF, compiles the examples with CRTBNDRPG,
 runs them (CALLTAX calling ADDTAX and TAXLOG), shows the file with DSPPFM and checks that a source
 with a type error ends in rpgc's message.
 
@@ -67,7 +69,8 @@ does not matter outside quotes, and an optional `**FREE` line comes first.
   number or indicator subfield cannot be a `FOR` counter or a reference
   parameter.
 - `DCL-F name EXTFILE('LIB/FILE') [KEYED] [USAGE(...)];` names an Open400i
-  record file made with `CRTPF ... FIELDS()`. rpgc reads the file's field
+  record file made with `CRTPF ... FIELDS()`, or a logical file made with
+  `CRTLF` (its physical file's fields, its own key). rpgc reads the file's field
   list while compiling (the RECORD_DESCRIBE system call) and declares one
   variable per field: `An` fields become `CHAR(n)`, `Sn` fields `ZONED(n:0)`,
   `L`, `T` and `Z` fields `CHAR(10)`, `CHAR(8)` and `CHAR(19)`.
@@ -90,10 +93,12 @@ does not matter outside quotes, and an optional `**FREE` line comes first.
 `DSPLY value '' variable;`, which then waits for a line typed on the console
 after `Input> ` and puts it in the variable), `CLEAR`
 (`RESET` does the same), `CALLP` or a plain call, `MONITOR`/`ON-ERROR`/
-`ENDMON`, and the file operations `READ`, `CHAIN key`, `SETLL key|*START|
-*END|*LOVAL|*HIVAL`, `WRITE`, `UPDATE`, `DELETE [key]` (`OPEN` and `CLOSE`
-do nothing: record files need no opening). Several key values go in
-parentheses: `CHAIN (a:b) file;`.
+`ENDMON`, and the file operations `READ`, `READP`, `READE [key]`,
+`READPE [key]`, `CHAIN key`, `SETLL key|*START|*END|*LOVAL|*HIVAL`, `SETGT`
+(the same), `WRITE`, `UPDATE`, `DELETE [key]` (`OPEN` and `CLOSE` do
+nothing: record files need no opening). Several key values go in
+parentheses: `CHAIN (a:b) file;`; fewer values than the file has key
+fields make a partial key.
 
 **Expressions**: numbers with up to 18 digits, `'text'` (`''` for a quote),
 `+ - * / **` (whole-number literal powers), `+` joining character values,
@@ -102,7 +107,7 @@ parentheses: `CHAIN (a:b) file;`.
 
 **Built-in functions**: `%TRIM`, `%TRIML`, `%TRIMR`, `%SUBST`, `%SCAN`,
 `%REPLACE`, `%XLATE`, `%UPPER`, `%LOWER`, `%LEN`, `%CHAR`, `%DEC`, `%DECH`,
-`%INT`, `%INTH`, `%ABS`, `%REM`, `%DIV`, `%ELEM`, `%LOOKUP`, `%EOF`, `%FOUND`,
+`%INT`, `%INTH`, `%ABS`, `%REM`, `%DIV`, `%ELEM`, `%LOOKUP`, `%EOF`, `%FOUND`, `%EQUAL`,
 `%PARMS`, `%ERROR` (the message ID of the last error a MONITOR caught),
 `%CHECK`, `%CHECKR`, `%SCANRPL`, `%MAX`, `%MIN`, `%SIZE`, `%EDITC` and
 `%EDITW`.
@@ -181,12 +186,38 @@ or DELETE before a read). Inside MONITOR the ON-ERROR part runs; elsewhere
 the program prints the message with the line of the statement and ends
 with exit status 2.
 
-**Record files.** READ reads the next record (in key order for a keyed file,
-in RRN order otherwise, skipping deleted records) and sets `%EOF`. CHAIN
-reads the record with a key and sets `%FOUND`. SETLL positions a keyed file
-so that the next READ returns the first key equal to or above the value.
-WRITE adds a record from the field variables; UPDATE and DELETE work on the
-record read last. Keys are the file's leading fields (KEYFLD in CRTPF).
+**Record files.** A file's key is the fields named by KEYFLD in CRTPF or
+CRTLF, in that order (up to 8, any of the record's fields, ascending or
+descending); a key value list gives them in the same order, and a shorter
+list is a partial key (examples/orders.rpgle).
+
+- READ reads the next record (in key order for a keyed file, in record
+  number order otherwise, skipping deleted records) and READP the one
+  before; both set `%EOF` at either end.
+- READE and READPE do the same but only while the record's key starts with
+  the key given (or, without one, the key of the last SETLL or SETGT, or of
+  the record read last); otherwise `%EOF` is set. A loop
+  `SETLL 'ADA' orders; READE 'ADA' orders; DOW NOT %EOF(orders); ...`
+  reads every record of one customer.
+- CHAIN reads the first record with the key (a partial key: the first that
+  starts with it) and sets `%FOUND`.
+- SETLL places the file before the first record with the key or a higher
+  one, SETGT after the last record with the key or a lower one; the next
+  READ or READP starts there. SETLL sets `%EQUAL` when a record has that
+  very key and `%FOUND` when there is any record from there on.
+  `*START`/`*LOVAL` and `*END`/`*HIVAL` go to either end.
+- WRITE adds a record from the field variables; UPDATE and DELETE work on
+  the record read last, `DELETE key` on the first record with the key.
+  Every write checks the physical file's key and those of its unique
+  logical files, so a duplicate ends in RPG1021 even through a logical
+  file.
+- A file without a key is read by record number: `CHAIN 2 notes;`,
+  `SETLL 2` (READ starts at record 2) and `SETGT 2` (at record 3).
+- After `%EOF` the next READ stays at the end (and READP after the
+  beginning stays there) until SETLL or SETGT places the file again.
+
+Embedded SQL (`exec sql ...;`, compiled with `CRTSQLRPG`) is described in
+[languages/sql](../sql/README.md).
 
 ## Not there (yet)
 
@@ -209,8 +240,11 @@ one byte array; a number subfield is read and written through
 is an `RpgStr` (pointer and length) that points into a variable or into a
 temporary area; each statement releases the temporary values of the
 statement before. MONITOR uses `setjmp`/`longjmp`. Each record-file
-operation is one Open400i system call (RECORD_READ, RECORD_READ_KEY,
-RECORD_READ_NEXT, RECORD_ADD, RECORD_UPDATE, RECORD_DELETE); a field moves
+operation is one Open400i system call (RECORD_READ, RECORD_POSITION for
+everything in key order, RECORD_ADD, RECORD_UPDATE, RECORD_DELETE), so no
+file stays open in the kernel: the program keeps the place it has reached
+(the record number and key of the record read last, or the key of a SETLL
+or SETGT not yet followed by a read); a field moves
 between its variable and the record buffer in the generated `f_NAME_in` and
 `f_NAME_out` functions. A date is a day number (days since 1970-01-01) in
 expressions and ten characters in its variable. A program call is the
@@ -219,7 +253,10 @@ the called program and copies it back; the called program's `rpg_end`
 hands its parameters' final values back with SET_PARAMETER.
 
 On a development machine `rpgrt.c` keeps record files as text files
-(`LIB.FILE.pf` in `$RPG_HOST_FILES`: the key length and the fields on the
-first line, then one line per record) so that `make check-rpg-model` needs
-no QEMU. There a program call runs the called program's host executable
+(`LIB.FILE.pf` in `$RPG_HOST_FILES`, described in `rpghost.h`: the fields,
+the key (`key=CUST,ID`, `-` after a field for descending, or a length for
+leading bytes) and `unique=no` on the first line, then one line per
+record; a logical file's line is only `over=LIB/FILE key=...`) so that
+`make check-rpg-model` needs no QEMU. On the host a write through a
+logical file checks the physical file's key but not other logical files'. There a program call runs the called program's host executable
 from `$RPG_HOST_PROGRAMS`, which writes its parameters back to a file.

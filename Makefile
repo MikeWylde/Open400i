@@ -390,6 +390,47 @@ run: $(TARGET) $(QEMU_RUN_DISK)
 	@python3 -c 'import os,sys; p=sys.argv[1]; n=256*1024*1024; s=os.path.getsize(p); (s<n) and (os.truncate(p,n), print("Grew", p, "to 256 MiB for stream files"))' $(QEMU_RUN_DISK)
 	$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(QEMU_RUN_DISK)) -kernel $(TARGET)
 
+# A disk for trying the compilers: OCC, COBOL, RPG and the SQL precompiler,
+# the examples, and try.txt (languages/try-languages.txt), which says what to
+# type. `make run-languages` makes the disk only when it is missing, so what
+# you build on it stays; `make languages-disk` makes it again, empty of your
+# work, after the compilers changed. `make cobol` downloads GnuCOBOL and GMP.
+LANGUAGES_DISK ?= $(BUILD)/open400i-languages.img
+LANGUAGES_DISK_ARGS = $(USER_PROGRAM_ARGS) --program OCC=$(BUILD)/occ.elf \
+	$$(cat $(BUILD)/cobol/out/files.txt $(BUILD)/rpg/out/files.txt $(BUILD)/sql/out/files.txt | sed 's/^/--file /') \
+	--file try.txt=languages/try-languages.txt --file hello.c=languages/c/examples/hello.c \
+	$(foreach f,$(wildcard languages/cobol/examples/*.cob languages/cobol/examples/*.cpy \
+		languages/rpg/examples/*.rpgle languages/sql/examples/*),--file $(notdir $(f))=$(f))
+LANGUAGES_DISK_INPUTS = $(TARGET) $(USER_PROGRAM_FILES) $(BUILD)/occ.elf \
+	$(BUILD)/cobol/out/files.txt $(BUILD)/rpg/out/files.txt $(BUILD)/sql/out/files.txt languages/try-languages.txt
+
+.PHONY: languages-disk run-languages
+languages-disk: $(LANGUAGES_DISK_INPUTS)
+	python3 tools/seed_qemu_disk.py $(LANGUAGES_DISK) $(LANGUAGES_DISK_ARGS)
+
+run-languages: $(LANGUAGES_DISK_INPUTS)
+	@[ -f $(LANGUAGES_DISK) ] || python3 tools/seed_qemu_disk.py $(LANGUAGES_DISK) $(LANGUAGES_DISK_ARGS)
+	@echo "Sign on, then: DSPSTMF try.txt"
+	$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(LANGUAGES_DISK)) -kernel $(TARGET)
+
+# The languages disk works as try.txt says: it lists the files and one
+# example in each language compiles and runs (on a copy, not your disk).
+.PHONY: check-languages-disk
+check-languages-disk: $(LANGUAGES_DISK_INPUTS)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-langdisk-test.img $(LANGUAGES_DISK_ARGS)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-langdisk.log --timeout 1200 --separator '|' \
+		--choices '1|learnme|learnme|DSPSTMF try.txt|CRTBNDC PGM(HELLO) SRCSTMF(hello.c)|CALL HELLO PARM(Ada)|CRTBNDCBL PGM(HELLOCBL) SRCSTMF(hello.cob)|CALL HELLOCBL|CRTBNDRPG PGM(HELLORPG) SRCSTMF(hello.rpgle)|CALL HELLORPG|CRTLIB SQLDEMO|CRTSQLRPG PGM(ORDSQL) SRCSTMF(ordsql.rpgle)|CALL ORDSQL|0' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-langdisk-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-langdisk.log; \
+	grep -aF "Trying the compilers on Open400i" $$L; \
+	grep -aF "Hello, Ada, from a program compiled inside Open400i!" $$L; \
+	grep -aF "Hello from COBOL on Open400i" $$L; \
+	grep -aF "DSPLY  Hello from RPG on Open400i" $$L; \
+	grep -aF "DSPLY  ADA total: 900, then SQLSTATE 02000" $$L; \
+	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 12; \
+	grep -aF "Timer interrupt OK" $$L; \
+	echo "The languages disk works"
+
 # SLOF takes a while to initialize the pSeries machine under TCG. Allow enough
 # time for firmware, kernel checks, storage I/O, and the selected ELF program.
 .PHONY: check-boot check-storage check-sequential-jobs check-object-storage check-command-shell check-job-log check-password-change check-job-queue check-profile-admin check-object-lifecycle check-system-namespace check-job-control check-command-script check-script-call check-format-migration check-message-queue check-password-rules check-script-vars check-script-control check-script-blocks check-script-numbers check-time-limit check-clock \
@@ -1354,7 +1395,7 @@ check-record-file: $(TARGET) $(RECORD_READER) $(RECORD_IO) $(RECORD_FIELDS)
 		--timeout 150 --choices '1,learnme,CRTPF DEMO/ITEMS FIELDS(ITEM:A6 QTY:S4 NOTE:A10) KEYFLD(item),CRTPF DEMO/BADF FIELDS(X:A10 Y:S12),CRTPF DEMO/BADF FIELDS(X:A6) RCDLEN(6),DSPFFD DEMO/ITEMS,DSPFFD DEMO/ITEM,ADDRCD DEMO/ITEMS VALUES(BOLT 5 '\''hex head'\''),ADDRCD DEMO/ITEMS VALUES(NUT -12 x),ADDRCD DEMO/ITEMS NAIL  abcd,ADDRCD DEMO/ITEMS VALUES(PIN 12345 a),ADDRCD DEMO/ITEMS VALUES(PIN 1.5 a),ADDRCD DEMO/ITEMS VALUES(PIN 1),ADDRCD DEMO/ITEMS VALUES(BOLT 1 dup),ADDRCD DEMO/ITEM VALUES(a),CHGRCD DEMO/ITEMS 1 VALUES(BOLT 7 '\''hex head'\''),DSPPFM DEMO/ITEMS,CRTOBJ DEMO/FS DCL VAR(&Q) TYPE(*DEC) LEN(4);DCL VAR(&N) LEN(10);RTVRCD FILE(DEMO/ITEMS) KEY(NUT) FIELD(QTY) VAR(&Q);CHGVAR VAR(&Q) VALUE(&Q + 2);SNDMSG q=&Q,ADDLINE DEMO/FS RTVRCD FILE(DEMO/ITEMS) RRN(1) FIELD(note) VAR(&N);SNDMSG n=&N;RTVRCD FILE(DEMO/ITEMS) RRN(1) FIELD(ITEM) VAR(&Q);SNDMSG fs-never,CRTOBJ DEMO/FB DCL VAR(&N) LEN(10);RTVRCD FILE(DEMO/ITEMS) RRN(1) FIELD(BOGUS) VAR(&N);SNDMSG fb-never,SBMJOB SCRIPT DEMO/FS,SBMJOB SCRIPT DEMO/FB,RUNJOB *ALL,CALL recfld,DSPPFM DEMO/ITEMS,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pf-test.img) -kernel $(TARGET)
 	@grep -aF "File created; room for 3117 records." $(BUILD)/qemu-pf-fields.log
-	@test "$$(grep -acF 'Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name)]' $(BUILD)/qemu-pf-fields.log)" -eq 2
+	@test "$$(grep -acF 'Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name [*DESCEND] ...)] [UNIQUE(*YES|*NO)]' $(BUILD)/qemu-pf-fields.log)" -eq 2
 	@grep -aF "File DEMO/ITEMS: 3 field(s), RCDLEN(20)" $(BUILD)/qemu-pf-fields.log
 	@grep -aE "^  ITEM        A     6       1     yes.?$$" $(BUILD)/qemu-pf-fields.log
 	@grep -aE "^  QTY         S     4       7     .?$$" $(BUILD)/qemu-pf-fields.log
@@ -2193,7 +2234,9 @@ COBOL_OUT = $(BUILD)/cobol/out
 COBOL_FILES = $(COBOL_OUT)/files.txt
 COBOL_EXAMPLES = languages/cobol/examples
 
-$(COBOL_FILES): $(BUILD)/occ-host languages/cobol/build_cobol.py languages/cobol/config_open400i.py
+$(COBOL_FILES): $(BUILD)/occ-host languages/cobol/build_cobol.py languages/cobol/config_open400i.py \
+		languages/cobol/open400i_call.c languages/cobol/open400i_fileio.c \
+		languages/cobol/open400i_sql.c languages/sql/o4sql.h
 	python3 languages/cobol/build_cobol.py $(BUILD)/occ-host $(BUILD) $(if $(TARBALLS),--tarballs $(TARBALLS))
 
 .PHONY: cobol
@@ -2204,13 +2247,18 @@ cobol: $(COBOL_FILES)
 # pictures, a table, a sequential stream file written and read back, STRING,
 # INSPECT and intrinsic functions. A missing source ends in cobc's message.
 .PHONY: check-cobol
-check-cobol: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
+check-cobol: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES) $(BUILD)/rpg/out/files.txt
 	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-cobol-test.img --program OCC=$(BUILD)/occ.elf \
-		$$(sed 's/^/--file /' $(COBOL_FILES)) \
+		$$(sed 's/^/--file /' $(COBOL_FILES)) $$(sed 's/^/--file /' $(BUILD)/rpg/out/files.txt) \
 		--file hello.cob=$(COBOL_EXAMPLES)/hello.cob --file orders.cob=$(COBOL_EXAMPLES)/orders.cob \
-		--file ask.cob=$(COBOL_EXAMPLES)/ask.cob
+		--file ask.cob=$(COBOL_EXAMPLES)/ask.cob --file copyuse.cob=$(COBOL_EXAMPLES)/copyuse.cob \
+		--file CUSTREC.cpy=$(COBOL_EXAMPLES)/CUSTREC.cpy --file parms.cob=$(COBOL_EXAMPLES)/parms.cob \
+		--file callcob.cob=$(COBOL_EXAMPLES)/callcob.cob \
+		--file undefined_name.cob=languages/cobol/tests/undefined_name.cob \
+		--file addtax.rpgle=languages/rpg/examples/addtax.rpgle \
+		--file taxlog.rpgle=languages/rpg/examples/taxlog.rpgle
 	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-cobol.log --timeout 900 --separator '|' \
-		--choices '1|learnme|learnme|CRTBNDCBL PGM(HELLO) SRCSTMF(hello.cob)|CALL HELLO|CRTBNDCBL PGM(ORDERS) SRCSTMF(orders.cob)|CALL ORDERS|DSPSTMF orders.dat|CRTBNDCBL PGM(NONE) SRCSTMF(missing.cob)|CRTBNDCBL PGM(ASK) SRCSTMF(ask.cob)|CALL ASK|Grace|41|0' -- \
+		--choices '1|learnme|learnme|CRTBNDCBL PGM(HELLO) SRCSTMF(hello.cob)|CALL HELLO|CRTBNDCBL PGM(ORDERS) SRCSTMF(orders.cob)|CALL ORDERS|DSPSTMF orders.dat|CRTBNDCBL PGM(NONE) SRCSTMF(missing.cob)|CRTBNDCBL PGM(ASK) SRCSTMF(ask.cob)|CALL ASK|Grace|41|CRTBNDCBL PGM(COPYUSE) SRCSTMF(copyuse.cob)|CALL COPYUSE|CRTBNDCBL PGM(PARMS) SRCSTMF(parms.cob)|CALL PARMS PARM(Ada 42)|CRTBNDCBL PGM(UNDEF) SRCSTMF(undefined_name.cob)|CRTBNDRPG PGM(ADDTAX) SRCSTMF(addtax.rpgle)|CRTBNDRPG PGM(TAXLOG) SRCSTMF(taxlog.rpgle)|CRTBNDCBL PGM(CALLCOB) SRCSTMF(callcob.cob)|CALL CALLCOB|0' -- \
 		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-cobol-test.img) -kernel $(TARGET)
 	@set -e; L=$(BUILD)/qemu-cobol.log; \
 	grep -aF "Compiling hello.cob into program HELLO, step 1 of 2" $$L; \
@@ -2228,9 +2276,118 @@ check-cobol: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
 	grep -aF "TERMINAL    00020125000" $$L; \
 	grep -aF "COBOL compile failed in cobc" $$L; \
 	grep -aF "Hello Grace, next year you will be 42." $$L; \
-	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 9; \
+	grep -aE "^Copybook record: ADA +1234\.50.?$$" $$L; \
+	test "$$(grep -ac "^Parameters: 02" $$L)" -eq 2; \
+	test "$$(grep -aEc "^Parameter: Ada.?$$" $$L)" -eq 2; \
+	test "$$(grep -aEc "^Parameter: 42.?$$" $$L)" -eq 2; \
+	grep -aF "error: 'NOWHERE' is not defined" $$L; \
+	test "$$(grep -ac "COBOL compile failed in cobc" $$L)" -eq 2; \
+	grep -aF "DSPLY  TAXLOG: zone A at 20.00%" $$L; \
+	grep -aE "^After ADDTAX, amount: +120\.00.?$$" $$L; \
+	grep -aE "^Rate used: +20\.00.?$$" $$L; \
+	grep -aF "Return code: +000000000" $$L; \
+	grep -aF "NOSUCH is not a program" $$L; \
+	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 22; \
 	grep -aF "Timer interrupt OK" $$L; \
 	echo "COBOL compiled and ran inside Open400i"
+
+# COBOL INDEXED, RELATIVE and SEQUENTIAL files on record files: a keyed
+# physical file, a logical file over it (another key), and file status when
+# a program does not fit the file (examples/custfile.cob, tests/file_status.cob).
+.PHONY: check-cobol-files
+check-cobol-files: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-cobfile-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(COBOL_FILES)) --file custfile.cob=$(COBOL_EXAMPLES)/custfile.cob \
+		--file file_status.cob=languages/cobol/tests/file_status.cob
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-cobfile.log --timeout 900 --separator '|' \
+		--choices '1|learnme|learnme|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)|CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME)|CRTBNDCBL PGM(CUSTFILE) SRCSTMF(custfile.cob)|CALL CUSTFILE|DSPPFM SHOP/CUST|CRTBNDCBL PGM(FILESTAT) SRCSTMF(file_status.cob)|CALL FILESTAT|0' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-cobfile-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-cobfile.log; \
+	grep -aF "OPEN I-O: 00" $$L; \
+	grep -aF "WRITE: 00" $$L; \
+	grep -aF "WRITE same key: 22" $$L; \
+	grep -aF "READ C0002: 00 Linus" $$L; \
+	grep -aF "READ C0009: invalid key 23" $$L; \
+	test "$$(grep -a "^Next: " $$L | cut -c7-11 | tr '\n' ' ')" = "C0002 C0003 C0004 "; \
+	grep -aF "End of file: 10" $$L; \
+	grep -aF "REWRITE: 00" $$L; \
+	grep -aF "DELETE: 00" $$L; \
+	grep -aF "DELETE again: 23" $$L; \
+	grep -aF "Last: C0003 00" $$L; \
+	grep -aF "Before it: C0002 00" $$L; \
+	test "$$(grep -aA3 "^By name, through" $$L | grep -aoE "C000[0-9]" | tr -d '\n')" = C0001C0003C0002; \
+	grep -aF "Name starting Li: Linus        00" $$L; \
+	grep -aF "READ Grace by name: C0003 00" $$L; \
+	grep -aF "RRN 2: C0001Ada         0000125 00" $$L; \
+	grep -aF "RRN 4: deleted, 23" $$L; \
+	grep -aF "WRITE RRN 6: 24" $$L; \
+	grep -aF "WRITE RRN 5: 00" $$L; \
+	test "$$(grep -a "^Arrival order: " $$L | cut -c16-20 | tr -d '\n')" = C0003C0001C0002C0005; \
+	grep -aF "File SHOP/CUST: RCDLEN(24) KEYLEN(5), 4 records, 1 deleted" $$L; \
+	grep -aF "No such file: 35" $$L; \
+	grep -aF "Optional, missing: 05" $$L; \
+	grep -aF "Read it: 10" $$L; \
+	grep -aF "Record length 20: 39" $$L; \
+	grep -aF "Key not the file's: 39" $$L; \
+	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 6; \
+	grep -aF "Timer interrupt OK" $$L; \
+	echo "COBOL files on record files OK"
+
+# ============================================================================
+# Embedded SQL for COBOL and RPG (languages/sql)
+# ============================================================================
+# sqlpre turns EXEC SQL into calls of the SQL run-time (o4sql.h, compiled
+# into libcob.a and librpg.a); `make sql` compiles it with occ into
+# SQLPRE.PGM. CRTSQLCBL and CRTSQLRPG run sqlpre, then cobc or rpgc, then occ.
+SQL_DIR = languages/sql
+SQL_FILES = $(BUILD)/sql/out/files.txt
+
+$(SQL_FILES): $(BUILD)/occ-host $(SQL_DIR)/sqlpre.c $(SQL_DIR)/build_sql.py
+	python3 $(SQL_DIR)/build_sql.py $(BUILD)/occ-host $(BUILD)
+
+.PHONY: sql
+sql: $(SQL_FILES)
+
+# CRTSQLCBL and CRTSQLRPG compile the examples inside Open400i and CALL runs
+# them: SQL tables made, changed and read through host variables, SELECT
+# INTO, a cursor, SQLCODE and SQLSTATE, and a transaction rolled back. The
+# precompiler refuses WHENEVER (tests/whenever.rpgle).
+.PHONY: check-sql-programs
+check-sql-programs: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES) $(RPG_FILES) $(SQL_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-sqlpgm-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(COBOL_FILES)) $$(sed 's/^/--file /' $(RPG_FILES)) \
+		$$(sed 's/^/--file /' $(SQL_FILES)) \
+		--file custsql.cob=$(SQL_DIR)/examples/custsql.cob --file ordsql.rpgle=$(SQL_DIR)/examples/ordsql.rpgle \
+		--file whenever.rpgle=$(SQL_DIR)/tests/whenever.rpgle
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-sqlpgm.log --timeout 1200 --separator '|' \
+		--choices '1|learnme|learnme|CRTLIB SQLDEMO|CRTSQLCBL PGM(CUSTSQL) SRCSTMF(custsql.cob)|CALL CUSTSQL|CRTSQLRPG PGM(ORDSQL) SRCSTMF(ordsql.rpgle)|CALL ORDSQL|CRTSQLRPG PGM(BADSQL) SRCSTMF(whenever.rpgle)|0' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-sqlpgm-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-sqlpgm.log; \
+	grep -aF "Step 3 of 3: occ compiles CUSTSQL.c into CUSTSQL.PGM." $$L; \
+	grep -aF "sqlpre: CUSTSQL-sql.cob written" $$L; \
+	grep -aF "CREATE TABLE: +000000000 00000" $$L; \
+	grep -aF "INSERT: +000000000 rows 000000001" $$L; \
+	grep -aF "Same key: -000000017 23505" $$L; \
+	grep -aE "^Customer 2: Grace +-50 \+000000000" $$L; \
+	grep -aF "Customer 9: +000000100 02000" $$L; \
+	grep -aF "UPDATE: +000000000 rows 000000003" $$L; \
+	test "$$(grep -a "^Row: " $$L | tr -d '\r' | tr -s ' ' | tr '\n' '|')" = "Row: 0001 Ada -125|Row: 0002 Grace -25|Row: 0003 Linus 75|Row: 0004 O'Hara 150|"; \
+	grep -aF "End of rows: +000000100 02000" $$L; \
+	grep -aF "Count: 0004" $$L; \
+	grep -aF "Error: -000000002 42704 No column NOPE in that table." $$L; \
+	grep -aF "DROP TABLE: +000000000" $$L; \
+	grep -aF "rpgc: ORDSQL-sql.rpgle compiled into ORDSQL.c" $$L; \
+	grep -aF "DSPLY  CREATE TABLE: 0" $$L; \
+	grep -aF "DSPLY  Order 4: BOB 400" $$L; \
+	test "$$(grep -a "DSPLY  ADA order" $$L | cut -c18 | tr -d '\n')" = 531; \
+	grep -aF "DSPLY  ADA total: 900, then SQLSTATE 02000" $$L; \
+	grep -aF "DSPLY  Deleted 2, rolled back, rows: 5" $$L; \
+	grep -aF "DSPLY  Nothing to delete: 100" $$L; \
+	grep -aF "whenever.rpgle:4: error: WHENEVER is not supported" $$L; \
+	grep -aF "SQL precompile failed in sqlpre" $$L; \
+	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 8; \
+	grep -aF "Timer interrupt OK" $$L; \
+	echo "Embedded SQL in COBOL and RPG OK"
 
 # ============================================================================
 # RPG (Open400i's own RPG compiler, languages/rpg)
@@ -2241,7 +2398,8 @@ check-cobol: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
 RPG_DIR = languages/rpg
 RPG_OUT = $(BUILD)/rpg/out
 RPG_FILES = $(RPG_OUT)/files.txt
-RPG_SOURCES = $(RPG_DIR)/rpgc.c $(RPG_DIR)/rpgrt.c $(RPG_DIR)/rpgrt.h $(RPG_DIR)/build_rpg.py
+RPG_SOURCES = $(RPG_DIR)/rpgc.c $(RPG_DIR)/rpgrt.c $(RPG_DIR)/rpgrt.h $(RPG_DIR)/build_rpg.py \
+	$(RPG_DIR)/rpghost.h languages/sql/o4sql.h
 
 $(RPG_FILES): $(BUILD)/occ-host $(RPG_SOURCES)
 	python3 $(RPG_DIR)/build_rpg.py $(BUILD)/occ-host $(BUILD)
@@ -2249,7 +2407,7 @@ $(RPG_FILES): $(BUILD)/occ-host $(RPG_SOURCES)
 .PHONY: rpg
 rpg: $(RPG_FILES)
 
-$(BUILD)/rpgc-host: $(RPG_DIR)/rpgc.c
+$(BUILD)/rpgc-host: $(RPG_DIR)/rpgc.c $(RPG_DIR)/rpghost.h
 	@mkdir -p $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
 
@@ -2269,6 +2427,7 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 		$$(sed 's/^/--file /' $(RPG_FILES)) \
 		--file hello.rpgle=$(RPG_DIR)/examples/hello.rpgle --file invoice.rpgle=$(RPG_DIR)/examples/invoice.rpgle \
 		--file stock.rpgle=$(RPG_DIR)/examples/stock.rpgle --file greet.rpgle=$(RPG_DIR)/examples/greet.rpgle \
+		--file orders.rpgle=$(RPG_DIR)/examples/orders.rpgle \
 		--file features.rpgle=$(RPG_DIR)/examples/features.rpgle \
 		--file ask.rpgle=$(RPG_DIR)/examples/ask.rpgle \
 		--file layout.rpgle=$(RPG_DIR)/examples/layout.rpgle \
@@ -2279,7 +2438,7 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 		--file calltax.rpgle=$(RPG_DIR)/examples/calltax.rpgle \
 		--file bad.rpgle=$(RPG_DIR)/tests/type_mismatch.rpgle
 	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-rpg.log --timeout 1500 --separator '|' \
-		--choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/STOCK FIELDS(ITEM:A6 QTY:S4 PRICE:S7 NOTE:A10) KEYFLD(ITEM)|CRTBNDRPG PGM(HELLO) SRCSTMF(hello.rpgle)|CALL HELLO|CRTBNDRPG PGM(INVOICE) SRCSTMF(invoice.rpgle)|CALL INVOICE|CRTBNDRPG PGM(STOCK) SRCSTMF(stock.rpgle)|CALL STOCK|DSPPFM DEMO/STOCK|CRTBNDRPG PGM(GREET) SRCSTMF(greet.rpgle)|CALL GREET PARM(Ada 3)|CRTBNDRPG PGM(FEATURES) SRCSTMF(features.rpgle)|CALL FEATURES|CRTBNDRPG PGM(ASK) SRCSTMF(ask.rpgle)|CALL ASK|Ada|3|yes|yes|no|CRTBNDRPG PGM(LAYOUT) SRCSTMF(layout.rpgle)|CALL LAYOUT|CRTBNDRPG PGM(REPORT) SRCSTMF(report.rpgle)|CALL REPORT|CRTBNDRPG PGM(DATES) SRCSTMF(dates.rpgle)|CALL DATES|CRTBNDRPG PGM(ADDTAX) SRCSTMF(addtax.rpgle)|CRTBNDRPG PGM(TAXLOG) SRCSTMF(taxlog.rpgle)|CRTBNDRPG PGM(CALLTAX) SRCSTMF(calltax.rpgle)|CALL CALLTAX|CRTBNDRPG PGM(BAD) SRCSTMF(bad.rpgle)|0' -- \
+		--choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/STOCK FIELDS(ITEM:A6 QTY:S4 PRICE:S7 NOTE:A10) KEYFLD(ITEM)|CRTBNDRPG PGM(HELLO) SRCSTMF(hello.rpgle)|CALL HELLO|CRTBNDRPG PGM(INVOICE) SRCSTMF(invoice.rpgle)|CALL INVOICE|CRTBNDRPG PGM(STOCK) SRCSTMF(stock.rpgle)|CALL STOCK|DSPPFM DEMO/STOCK|CRTLIB SHOP|CRTPF SHOP/ORDERS FIELDS(ID:S4 CUST:A6 AMOUNT:S7) KEYFLD(CUST ID)|CRTLF SHOP/BYAMT PFILE(SHOP/ORDERS) KEYFLD(AMOUNT *DESCEND ID)|CRTPF SHOP/NOTES FIELDS(NOTE:A20)|CRTBNDRPG PGM(ORDERS) SRCSTMF(orders.rpgle)|CALL ORDERS|CRTBNDRPG PGM(GREET) SRCSTMF(greet.rpgle)|CALL GREET PARM(Ada 3)|CRTBNDRPG PGM(FEATURES) SRCSTMF(features.rpgle)|CALL FEATURES|CRTBNDRPG PGM(ASK) SRCSTMF(ask.rpgle)|CALL ASK|Ada|3|yes|yes|no|CRTBNDRPG PGM(LAYOUT) SRCSTMF(layout.rpgle)|CALL LAYOUT|CRTBNDRPG PGM(REPORT) SRCSTMF(report.rpgle)|CALL REPORT|CRTBNDRPG PGM(DATES) SRCSTMF(dates.rpgle)|CALL DATES|CRTBNDRPG PGM(ADDTAX) SRCSTMF(addtax.rpgle)|CRTBNDRPG PGM(TAXLOG) SRCSTMF(taxlog.rpgle)|CRTBNDRPG PGM(CALLTAX) SRCSTMF(calltax.rpgle)|CALL CALLTAX|CRTBNDRPG PGM(BAD) SRCSTMF(bad.rpgle)|0' -- \
 		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-rpg-test.img) -kernel $(TARGET)
 	@set -e; L=$(BUILD)/qemu-rpg.log; \
 	grep -aF "Compiling hello.rpgle into program HELLO, step 1 of 2" $$L; \
@@ -2298,6 +2457,20 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 	grep -aF "DSPLY  3 items worth 206.98" $$L; \
 	grep -aF "DSPLY  First item from BOM on: NUT" $$L; \
 	grep -aE "BOLT.*0100.*sold 20" $$L; \
+	test "$$(grep -a "^DSPLY  ADA order" $$L | tr -d '\r' | tr '\n' '|')" = "DSPLY  ADA order 1: 1500|DSPLY  ADA order 3: 990|DSPLY  ADA order 5: 40|"; \
+	grep -aF "DSPLY  ADA has orders" $$L; \
+	grep -aF "DSPLY  No ADAM; next: BOB 2" $$L; \
+	grep -aF "DSPLY  Last ADA order: 5" $$L; \
+	grep -aF "DSPLY  BOB order 2 now 300" $$L; \
+	grep -aF "DSPLY  First CY order: 4" $$L; \
+	test "$$(grep -a "^DSPLY  By amount" $$L | tr -d '\r' | cut -c19- | tr '\n' '|')" = "1500 ADA 1|990 ADA 3|990 CY 4|300 BOB 2|40 ADA 5|"; \
+	test "$$(grep -ac "^DSPLY  Amount 990: order" $$L)" -eq 2; \
+	grep -aF "DSPLY  Through BYAMT: RPG1021" $$L; \
+	grep -aF "DSPLY  Order 5 deleted" $$L; \
+	grep -aF "DSPLY  Note 2: second note" $$L; \
+	grep -aF "DSPLY  No note 9" $$L; \
+	grep -aF "DSPLY  After 2: third note" $$L; \
+	grep -aF "DSPLY  Last note: third note" $$L; \
 	grep -aF "DSPLY  Hello, Ada! (3 of 3)" $$L; \
 	grep -aF "DSPLY  swapped: -abcabc" $$L; \
 	grep -aF "DSPLY  round div: -4 rem -1 div 3" $$L; \
@@ -2325,7 +2498,7 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 	grep -aF "DSPLY  Not called: RPG0211" $$L; \
 	grep -aF "TOTAL is a number; use %DEC() or %INT()" $$L; \
 	grep -aF "RPG compile failed in rpgc" $$L; \
-	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 34; \
+	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 37; \
 	grep -aF "Timer interrupt OK" $$L; \
 	echo "RPG compiled and ran inside Open400i"
 
@@ -2376,6 +2549,76 @@ pictures-5250: $(TARGET) $(USER_SAMPLE)
 		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pictures.img) -kernel $(TARGET)
 	@ls $(BUILD)/pictures
+
+# Main menu option 10, Programs and Languages, over 5250: Work with Stream
+# Files (option 5 displays a text file and refuses a binary one), HELP
+# LANGUAGES, a compile prompt, HELP for one command (and for an unknown
+# word). Then WRKFILE and
+# Work with Database Files (Database and SQL, option 7): options 8 and 6.
+.PHONY: check-5250-programs
+check-5250-programs: $(TARGET) $(USER_SAMPLE)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-5250pgm-test.img --program sample=$(USER_SAMPLE) \
+		--file BIN.PGM=$(USER_SAMPLE) --file hello.c=languages/c/examples/hello.c \
+		--file try.txt=languages/try-languages.txt
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250pgm.log --serial-log $(BUILD)/qemu-5250pgm-serial.log --port $$PORT \
+		--timeout 200 --choices '1|learnme|learnme|10|1|5<TAB>5|<ENTER>|<ENTER>|<F12>|9|<ENTER>|3|<F3>|HELP FOO|HELP CRTLF|HELP wrkfile|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada 125)|ADDRCD SHOP/CUST VALUES(C0002 Linus 5)|CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME *DESCEND)|CRTPF SHOP/LOG RCDLEN(20)|CRTOBJ SHOP/NOTE hello|WRKFILE SHOP|WRKFILE NOPE|MENU|4|7|8<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|90' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-5250pgm-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250pgm.log; \
+	grep -aE "^ +10\. Programs and languages$$" $$L; \
+	grep -aE "^ PROGRAMS +Programs and Languages +System: OPEN400I$$" $$L; \
+	grep -aE "^ WRKSTMF +Work with Stream Files +System: OPEN400I$$" $$L; \
+	grep -aE "^      hello\.c +587 bytes  \*SYSTEM$$" $$L; \
+	grep -aF "That stream file is not text (a program, library or other binary" $$L; \
+	grep -aF "> DSPSTMF hello.c" $$L; \
+	grep -aF "then CALL HELLO PARM(your-name). */" $$L; \
+	grep -aF "  CRTSQLRPG PGM(name) SRCSTMF(file.rpgle)    RPG with exec sql" $$L; \
+	grep -aE "^ ===> CRTBNDC PGM\(\) SRCSTMF\(\)$$" $$L; \
+	grep -aF "No help for that. HELP lists all commands; HELP name shows one" $$L; \
+	grep -aF "CRTLF library/lf PFILE(library/file) KEYFLD(a ...) [UNIQUE(*YES)] makes a" $$L; \
+	grep -aF "  logical file: another key over a file's records. DSPDBR file lists them." $$L; \
+	grep -aF "WRKFILE [library] lists physical and logical files with records and keys." $$L; \
+	test "$$(grep -acE '^  SHOP/CUST +PF +2 +ID$$' $$L)" -eq 1; \
+	grep -aE "^  SHOP/CUSTNAME +LF +2 +NAME \*DESCEND, over SHOP/CUST$$" $$L; \
+	grep -aE "^  SHOP/LOG +PF +0 +\(arrival order\)$$" $$L; \
+	! grep -aF "SHOP/NOTE " $$L; \
+	grep -aF "  (none: CRTPF or SQL CREATE TABLE makes one)" $$L; \
+	grep -aE "^ WRKFILE +Work with Database Files +System: OPEN400I$$" $$L; \
+	grep -aE "^      SHOP/CUSTNAME +LF +2 +NAME \*DESCEND, over SHOP/CUST$$" $$L; \
+	grep -aF "> DSPDBR SHOP/CUST" $$L; \
+	grep -aF "> DSPFFD SHOP/CUSTNAME" $$L; \
+	grep -aF "Boot halted by selection" $(BUILD)/qemu-5250pgm-serial.log; \
+	echo "Programs and Languages menu OK"
+
+# Work with Stream Files, option 7 and 9, over 5250: option 7 picks the
+# compile command from the extension (and CRTSQLRPG when the source holds
+# EXEC SQL), option 9 calls NAME.PGM, and option 7 on a text file only says
+# what it compiles.
+.PHONY: check-5250-compile
+check-5250-compile: $(TARGET) $(USER_SAMPLE) $(BUILD)/occ.elf $(RPG_FILES) $(SQL_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-5250cmp-test.img --program sample=$(USER_SAMPLE) \
+		--program OCC=$(BUILD)/occ.elf $$(sed 's/^/--file /' $(RPG_FILES)) $$(sed 's/^/--file /' $(SQL_FILES)) \
+		--file hello.c=languages/c/examples/hello.c --file hello.rpgle=$(RPG_DIR)/examples/hello.rpgle \
+		--file ordsql.rpgle=$(SQL_DIR)/examples/ordsql.rpgle --file try.txt=languages/try-languages.txt
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250cmp.log --serial-log $(BUILD)/qemu-5250cmp-serial.log --port $$PORT \
+		--timeout 900 --choices '1|learnme|learnme|10|1|<TAB><TAB><TAB><TAB><TAB>7<TAB>7<TAB>7|<ENTER>|<ENTER>|<ENTER>|<TAB><TAB><TAB><TAB><TAB><TAB><TAB><TAB>7|<TAB><TAB><TAB><TAB><TAB><TAB><TAB><TAB><TAB>9|<ENTER>|<F3>|<F3>|CRTLIB SQLDEMO|CALL ORDSQL|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-5250cmp-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250cmp.log; \
+	grep -aF "4=Delete   5=Display   7=Compile   9=Call (NAME.PGM)" $$L; \
+	grep -aF "> CRTBNDC PGM(HELLO) SRCSTMF(hello.c)" $(BUILD)/qemu-5250cmp-serial.log; \
+	grep -aF "> CRTBNDRPG PGM(HELLO) SRCSTMF(hello.rpgle)" $(BUILD)/qemu-5250cmp-serial.log; \
+	grep -aF "> CRTSQLRPG PGM(ORDSQL) SRCSTMF(ordsql.rpgle)" $(BUILD)/qemu-5250cmp-serial.log; \
+	grep -aF "Step 3 of 3: occ compiles ORDSQL.c into ORDSQL.PGM." $(BUILD)/qemu-5250cmp-serial.log; \
+	grep -aF "Option 7 compiles .c, .cob, .cbl and .rpgle files." $$L; \
+	grep -aF "> CALL HELLO" $$L; \
+	grep -aF "DSPLY  Hello from RPG on Open400i" $$L; \
+	grep -aF "DSPLY  ADA total: 900, then SQLSTATE 02000" $$L; \
+	test "$$(grep -ac "exit status: 0x00000000" $(BUILD)/qemu-5250cmp-serial.log)" -eq 8; \
+	grep -aF "Boot halted by selection" $(BUILD)/qemu-5250cmp-serial.log; \
+	echo "Compile and call from Work with Stream Files OK"
 
 .PHONY: check-5250-emulator
 check-5250-emulator: $(TARGET) $(USER_SAMPLE)
@@ -2545,6 +2788,49 @@ $(BUILD)/record-file-model-test: tests/record_file_model.c kernel/record_file.c 
 .PHONY: check-record-file-model
 check-record-file-model: $(BUILD)/record-file-model-test
 	$(BUILD)/record-file-model-test
+
+$(BUILD)/logical-file-model-test: tests/logical_file_model.c kernel/record_file.c include/open400i.h include/open400i_abi.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+		-o $@ tests/logical_file_model.c kernel/record_file.c
+
+.PHONY: check-logical-file-model
+check-logical-file-model: $(BUILD)/logical-file-model-test
+	$(BUILD)/logical-file-model-test
+
+# Keyed physical files and logical files (CRTLF, DSPDBR, SQL CREATE INDEX).
+.PHONY: check-logical-files
+check-logical-files: $(TARGET) $(USER_SAMPLE)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-lf-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-lf.log --timeout 300 --separator '|' \
+		--choices "1|learnme|learnme|CRTLIB SHOP|CRTPF SHOP/ORDERS FIELDS(ID:S4 CUST:A6 AMOUNT:S7 DUE:L) KEYFLD(ID)|ADDRCD SHOP/ORDERS VALUES(3 ADA 1500 2026-12-09)|ADDRCD SHOP/ORDERS VALUES(1 BOB 250 2026-12-08)|ADDRCD SHOP/ORDERS VALUES(2 ADA 990 2026-12-10)|ADDRCD SHOP/ORDERS VALUES(4 CY -20 2026-12-08)|CRTLF SHOP/BYCUST PFILE(SHOP/ORDERS) KEYFLD(CUST AMOUNT *DESCEND)|DSPPFM SHOP/BYCUST|CRTLF SHOP/BYAMT PFILE(SHOP/ORDERS) KEYFLD(AMOUNT)|DSPPFM SHOP/BYAMT|CRTLF SHOP/BYDUE PFILE(SHOP/ORDERS) KEYFLD(DUE) UNIQUE(*YES)|CRTLF SHOP/BAD PFILE(SHOP/ORDERS) KEYFLD(NOPE)|DSPDBR SHOP/ORDERS|DSPFFD SHOP/BYCUST|ADDRCD SHOP/BYCUST VALUES(5 DAN 75 2026-12-11)|DSPPFM SHOP/ORDERS|ADDRCD SHOP/ORDERS VALUES(5 X 1 2026-12-12)|DLTRCD SHOP/ORDERS 4|CRTLF SHOP/BYDUE PFILE(SHOP/ORDERS) KEYFLD(DUE) UNIQUE(*YES)|ADDRCD SHOP/ORDERS VALUES(6 EVE 10 2026-12-08)|DLTOBJ SHOP/ORDERS|SQL CREATE INDEX SHOP/BYCUST2 ON SHOP/ORDERS (CUST, ID DESC)|DSPPFM SHOP/BYCUST2|SQL SELECT ID, CUST FROM SHOP/BYCUST2 WHERE CUST = 'ADA'|SQL DROP TABLE SHOP/BYCUST2|SQL DROP INDEX SHOP/BYCUST2|CLRPFM SHOP/BYAMT|CRTPF SHOP/LOG FIELDS(DAY:L MSG:A20) KEYFLD(DAY *DESCEND) UNIQUE(*NO)|ADDRCD SHOP/LOG VALUES(2026-12-01 first)|ADDRCD SHOP/LOG VALUES(2026-12-05 second)|ADDRCD SHOP/LOG VALUES(2026-12-01 third)|DSPPFM SHOP/LOG|DSPFFD SHOP/LOG|DLTOBJ SHOP/BYCUST|DLTOBJ SHOP/BYAMT|DLTOBJ SHOP/BYDUE|DSPDBR SHOP/ORDERS|DLTOBJ SHOP/ORDERS|SIGNOFF" -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-lf-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-lf.log; \
+	grep -aF "Logical file created over SHOP/ORDERS." $$L; \
+	grep -aF "File SHOP/BYCUST (logical, over SHOP/ORDERS): RCDLEN(27) KEYLEN(13), 4 records, 0 deleted" $$L; \
+	test "$$(grep -aA6 "^File SHOP/BYCUST (logical" $$L | grep -aoE "^  [0-9]" | tr -d ' \n')" = 1324; \
+	test "$$(grep -aA6 "^File SHOP/BYAMT (logical" $$L | grep -aoE "^  [0-9]" | tr -d ' \n')" = 4231; \
+	grep -aF "repeats another record" $$L; \
+	grep -aF "KEYFLD names a field the file does not have." $$L; \
+	grep -aF "  SHOP/BYCUST  key: CUST AMOUNT *DESCEND" $$L; \
+	grep -aF "  SHOP/BYAMT  key: AMOUNT" $$L; \
+	grep -aF "  Logical file over SHOP/ORDERS" $$L; \
+	grep -aE "^  AMOUNT +S +7 +11 +2 descending.?$$" $$L; \
+	grep -aF "Keys may repeat; equal keys are in arrival order." $$L; \
+	grep -aF "Record 5 added." $$L; \
+	grep -aE "^  5     0005DAN   00000752026-12-11[|].?$$" $$L; \
+	grep -aF "Duplicate key; record 5 has it." $$L; \
+	grep -aF "Duplicate key; record 2 has it." $$L; \
+	grep -aF "Logical files are built over this file; delete them first (DSPDBR lists them)." $$L; \
+	test "$$(grep -aA6 "^File SHOP/BYCUST2 (logical" $$L | grep -aoE "^  [0-9]" | tr -d ' \n')" = 1325; \
+	grep -aF "2 rows selected." $$L; \
+	grep -aF "That is an index; use DROP INDEX." $$L; \
+	grep -aF "CLRPFM clears a physical file; this is a logical file." $$L; \
+	test "$$(grep -aA5 "^File SHOP/LOG:" $$L | grep -aoE "^  [0-9]" | tr -d ' \n')" = 213; \
+	grep -aE "^  DAY +L +10 +1 +1 descending.?$$" $$L; \
+	grep -aF "Files built over SHOP/ORDERS: 0" $$L; \
+	test "$$(grep -acF "Object deleted." $$L)" -eq 5; \
+	grep -aF "Timer interrupt OK" $$L
+	@echo "Keyed and logical files OK"
 
 $(BUILD)/decimal-model-test: tests/decimal_model.c kernel/decimal.c include/open400i.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \

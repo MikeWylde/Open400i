@@ -1,0 +1,43 @@
+Trying the compilers on Open400i
+================================
+
+This disk holds the C compiler (OCC), COBOL (cobc and libcob), RPG (rpgc)
+and the SQL precompiler, with example programs as stream files. WRKSTMF
+lists them and DSPSTMF name shows one. Each compile command makes a
+program NAME.PGM that CALL NAME runs.
+
+C
+  CRTBNDC PGM(HELLO) SRCSTMF(hello.c)
+  CALL HELLO PARM(Ada)
+
+COBOL
+  CRTBNDCBL PGM(HELLOCBL) SRCSTMF(hello.cob)
+  CALL HELLOCBL
+  CRTBNDCBL PGM(ORDERS) SRCSTMF(orders.cob)
+  CALL ORDERS
+
+RPG
+  CRTBNDRPG PGM(HELLORPG) SRCSTMF(hello.rpgle)
+  CALL HELLORPG
+  CRTBNDRPG PGM(INVOICE) SRCSTMF(invoice.rpgle)
+  CALL INVOICE
+
+Files in key order (COBOL INDEXED files are record files)
+  CRTLIB SHOP
+  CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)
+  CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME)
+  CRTBNDCBL PGM(CUSTFILE) SRCSTMF(custfile.cob)
+  CALL CUSTFILE
+  DSPPFM SHOP/CUST
+  WRKFILE SHOP        (the files, their records and keys)
+
+Embedded SQL
+  CRTLIB SQLDEMO
+  CRTSQLCBL PGM(CUSTSQL) SRCSTMF(custsql.cob)
+  CALL CUSTSQL
+  CRTSQLRPG PGM(ORDSQL) SRCSTMF(ordsql.rpgle)
+  CALL ORDSQL
+
+To write your own program, EDTSTMF name.rpgle (or .cob, .c) opens the
+line editor; then compile it as above. A COBOL compile takes a few
+seconds longer than the others: cobc runs first, then occ with libcob.

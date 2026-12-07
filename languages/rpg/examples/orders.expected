@@ -1,0 +1,24 @@
+DSPLY  ADA has orders
+DSPLY  ADA order 1: 1500
+DSPLY  ADA order 3: 990
+DSPLY  ADA order 5: 40
+DSPLY  ADA total: 2530
+DSPLY  No ADAM; next: BOB 2
+DSPLY  Last ADA order: 5
+DSPLY  Before it: 3
+DSPLY  BOB order 2 now 300
+DSPLY  First CY order: 4
+DSPLY  By amount: 1500 ADA 1
+DSPLY  By amount: 990 ADA 3
+DSPLY  By amount: 990 CY 4
+DSPLY  By amount: 300 BOB 2
+DSPLY  By amount: 40 ADA 5
+DSPLY  Amount 990: order 3
+DSPLY  Amount 990: order 4
+DSPLY  Through BYAMT: RPG1021
+DSPLY  Order 5 deleted
+DSPLY  Note 2: second note
+DSPLY  No note 9
+DSPLY  After 2: third note
+DSPLY  Last note: third note
+DSPLY  Before it: second note

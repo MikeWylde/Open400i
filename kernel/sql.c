@@ -7,6 +7,9 @@
  *     digits), SMALLINT (5), DECIMAL(p) / NUMERIC(p) (p 1-9, no places),
  *     DATE, TIME, TIMESTAMP; the key must be the leading columns.
  *   DROP TABLE lib/t
+ *   CREATE [UNIQUE] INDEX lib/ix ON lib/t (col [ASC|DESC], ...), DROP INDEX
+ *     lib/ix (2026-12-07): an index is a logical file (CRTLF); SELECT,
+ *     INSERT, UPDATE and DELETE may name one in place of its table.
  *   INSERT INTO lib/t [(cols)] VALUES (v, ...) [, (v, ...)]
  *   SELECT * | cols | COUNT(*) / SUM / MIN / MAX / AVG(col) FROM lib/t
  *     [WHERE cond] [ORDER BY col [ASC|DESC]] [FETCH FIRST n ROWS ONLY]
@@ -25,6 +28,11 @@
  * covers one table, belongs to the console or job that started it, and
  * COMMIT refuses (and rolls back) if the stored table changed in the
  * meantime. A crash loses an uncommitted transaction.
+ *
+ * Programs run statements with the SQL system call (31, 2026-12-07):
+ * sql_program_execute runs one in program mode, where nothing is written
+ * to the console; a SELECT hands its rows back as text and a failure its
+ * message (embedded SQL, languages/sql).
  *
  * Unlike IBM i Db2 there is no catalog, no NULL, no joins, GROUP BY,
  * subqueries, views, indexes beyond the primary key, decimal places,
@@ -62,17 +70,30 @@ static uint32_t at;
 
 /* ---- output --------------------------------------------------------- */
 
+/* Program mode (sql_program_execute): no console output; the rows of a
+ * SELECT go to program_out, a failure's message to program_message. */
+static int program_mode;
+static uint8_t *program_out;
+static uint32_t program_capacity, program_used, program_row_count, program_items;
+static int program_overflow, program_selected;
+static uint32_t program_fail_id, program_last_number;
+static char program_message[128];
+
 static void write_text(const char *text)
 {
     uint32_t n = 0;
     while (text[n] != '\0') ++n;
-    console_write_bytes(text, n);
+    if (!program_mode) console_write_bytes(text, n);
 }
 
 static void write_u32(uint32_t value)
 {
     char digits[10];
     uint32_t n = 0;
+    if (program_mode) {
+        program_last_number = value; /* the count in "N rows updated." */
+        return;
+    }
     do {
         digits[n++] = (char)('0' + value % 10U);
         value /= 10U;
@@ -82,8 +103,30 @@ static void write_u32(uint32_t value)
 
 static int fail(uint32_t id, const char *text)
 {
+    if (program_mode) {
+        uint32_t n = 0;
+        while (text[n] != '\0' && n < sizeof(program_message) - 1U) {
+            program_message[n] = text[n];
+            ++n;
+        }
+        program_message[n] = '\0';
+        program_fail_id = id;
+        return 0;
+    }
     open400i_sql_failure(id, text);
     return 0;
+}
+
+/* One value of a row in program mode: a length byte, then the text. */
+static void program_value(const char *text, uint32_t length)
+{
+    if (length > 255U) length = 255U;
+    if (program_used + 1U + length > program_capacity) {
+        program_overflow = 1;
+        return;
+    }
+    program_out[program_used++] = (uint8_t)length;
+    for (uint32_t i = 0; i < length; ++i) program_out[program_used++] = (uint8_t)text[i];
 }
 
 /* "Column X ..." style messages: lead, the token's text, tail. */
@@ -280,6 +323,7 @@ static void stage_restore(void)
     uint32_t body = body_bytes();
     uint8_t *bytes = record_file_bytes();
     for (uint32_t i = 0; i < body; ++i) bytes[i] = txn_data[i];
+    record_file_reparse();
 }
 
 static int load_columns(void)
@@ -738,13 +782,63 @@ static int create_table(uint32_t user_id)
     return open400i_sql_create_file(user_id, arguments);
 }
 
-static int drop_table(uint32_t user_id, uint32_t session)
+static const char index_usage[] =
+    "Usage: SQL CREATE [UNIQUE] INDEX lib/name ON lib/table (col [ASC|DESC], ...)\n";
+
+/* CREATE [UNIQUE] INDEX: a logical file over the table, made by CRTLF. */
+static int create_index(uint32_t user_id, int unique)
+{
+    const struct token *name = &tokens[at];
+    if (name->kind != TK_WORD || name->length >= OPEN400I_OBJECT_NAME_BYTES)
+        return syntax(index_usage);
+    ++at;
+    if (!accept_word("ON")) return syntax(index_usage);
+    const struct token *table = &tokens[at];
+    if (table->kind != TK_WORD || table->length >= OPEN400I_OBJECT_NAME_BYTES)
+        return syntax(index_usage);
+    ++at;
+    static char arguments[256];
+    uint32_t n = 0;
+    static const char pfile[] = " PFILE(", keyfld[] = ") KEYFLD(", descend[] = " *DESCEND";
+    for (uint32_t i = 0; i < name->length; ++i) arguments[n++] = name->text[i];
+    for (uint32_t i = 0; pfile[i] != '\0'; ++i) arguments[n++] = pfile[i];
+    for (uint32_t i = 0; i < table->length; ++i) arguments[n++] = table->text[i];
+    for (uint32_t i = 0; keyfld[i] != '\0'; ++i) arguments[n++] = keyfld[i];
+    if (!accept_symbol("(")) return syntax(index_usage);
+    for (uint32_t count = 0;; ++count) {
+        const struct token *column = &tokens[at];
+        if (column->kind != TK_WORD || column->length > 10U || count == 8U)
+            return syntax(index_usage);
+        ++at;
+        if (count != 0) arguments[n++] = ' ';
+        for (uint32_t i = 0; i < column->length; ++i) arguments[n++] = column->text[i];
+        if (accept_word("DESC")) {
+            for (uint32_t i = 0; descend[i] != '\0'; ++i) arguments[n++] = descend[i];
+        } else {
+            (void)accept_word("ASC");
+        }
+        if (accept_symbol(")")) break;
+        if (!accept_symbol(",")) return syntax(index_usage);
+    }
+    if (!statement_end(index_usage)) return 0;
+    static const char tail[] = ") UNIQUE(*YES)";
+    for (uint32_t i = 0; i < (unique ? 14U : 1U); ++i) arguments[n++] = tail[i];
+    arguments[n] = '\0';
+    return open400i_sql_create_index(user_id, arguments);
+}
+
+static int drop_table(uint32_t user_id, uint32_t session, int index)
 {
     if (txn_open && txn_session == session)
-        return fail(MSG_INPUT, "DROP TABLE is not allowed in a transaction.\n");
+        return fail(MSG_INPUT, index ? "DROP INDEX is not allowed in a transaction.\n"
+                                     : "DROP TABLE is not allowed in a transaction.\n");
     uint32_t start = at;
-    if (!open_table(user_id, session) || !statement_end("Usage: SQL DROP TABLE lib/name\n"))
+    if (!open_table(user_id, session) ||
+        !statement_end(index ? "Usage: SQL DROP INDEX lib/name\n" : "Usage: SQL DROP TABLE lib/name\n"))
         return 0;
+    if (record_file_is_logical() != index)
+        return fail(MSG_INPUT, index ? "That is a table; use DROP TABLE.\n"
+                                     : "That is an index; use DROP INDEX.\n");
     static char name[OPEN400I_OBJECT_NAME_BYTES];
     for (uint32_t i = 0; i < tokens[start].length; ++i) name[i] = tokens[start].text[i];
     name[tokens[start].length] = '\0';
@@ -1000,7 +1094,7 @@ static void line_flush(void)
 {
     while (line_length > 0 && line[line_length - 1U] == ' ') --line_length;
     line[line_length++] = '\n';
-    console_write_bytes(line, line_length);
+    if (!program_mode) console_write_bytes(line, line_length);
     line_length = 0;
 }
 
@@ -1016,6 +1110,51 @@ static uint32_t format_i64(int64_t value, char *out)
     if (value < 0) out[length++] = '-';
     while (n != 0) out[length++] = digits[--n];
     return length;
+}
+
+/* An aggregate's value over the selected rows, as text; its length. */
+static uint32_t aggregate_value(const struct item *it, uint32_t count, char *out)
+{
+    const struct column *c = &columns[it->column];
+    if (it->kind == ITEM_COUNT) return format_i64(count, out);
+    if (count == 0) {
+        out[0] = '-';
+        return 1;
+    }
+    if (c->type == 'S') {
+        int64_t sum = 0, best = column_number(record_file_slot(rows[0]) + 1U, c);
+        for (uint32_t r = 0; r < count; ++r) {
+            int64_t v = column_number(record_file_slot(rows[r]) + 1U, c);
+            sum += v;
+            if (it->kind == ITEM_MIN ? v < best : v > best) best = v;
+        }
+        if (it->kind == ITEM_SUM) return format_i64(sum, out);
+        if (it->kind != ITEM_AVG) return format_i64(best, out);
+        /* Two decimal places, rounded half away from zero. */
+        int64_t scaled = sum * 100;
+        int64_t q = scaled / (int64_t)count, r = scaled % (int64_t)count;
+        if ((r < 0 ? -r : r) * 2 >= (int64_t)count) q += scaled < 0 ? -1 : 1;
+        int64_t whole = q / 100, cents = q % 100;
+        uint32_t n = 0;
+        if (q < 0 && whole == 0) out[n++] = '-';
+        n += format_i64(whole, out + n);
+        out[n++] = '.';
+        if (cents < 0) cents = -cents;
+        out[n++] = (char)('0' + cents / 10);
+        out[n++] = (char)('0' + cents % 10);
+        return n;
+    }
+    /* MIN / MAX of text, dates and times: by bytes. */
+    const uint8_t *best = record_file_slot(rows[0]) + 1U + c->offset;
+    for (uint32_t r = 1; r < count; ++r) {
+        const uint8_t *v = record_file_slot(rows[r]) + 1U + c->offset;
+        int cmp = 0;
+        for (uint32_t b = 0; b < c->length && cmp == 0; ++b)
+            if (v[b] != best[b]) cmp = v[b] < best[b] ? -1 : 1;
+        if (it->kind == ITEM_MIN ? cmp < 0 : cmp > 0) best = v;
+    }
+    for (uint32_t b = 0; b < c->length; ++b) out[b] = (char)best[b];
+    return c->length;
 }
 
 static uint32_t column_width(const struct column *c)
@@ -1123,7 +1262,35 @@ static int select_rows(uint32_t user_id, uint32_t session)
         const uint8_t *slot = record_file_slot(rrn);
         if (slot[0] == 1U && matches(slot + 1U)) rows[count++] = rrn;
     }
-    char number[24];
+    static char number[136];
+    if (program_mode) {
+        /* The rows as values: an aggregate row, or the selected rows. */
+        program_selected = 1;
+        program_items = item_count;
+        if (aggregates != 0) {
+            for (uint32_t i = 0; i < item_count; ++i)
+                program_value(number, aggregate_value(&items[i], count, number));
+            program_row_count = 1;
+            return 1;
+        }
+        if (ordered) sort_rows(count);
+        if (count > limit) count = limit;
+        for (uint32_t r = 0; r < count; ++r) {
+            const uint8_t *record = record_file_slot(rows[r]) + 1U;
+            for (uint32_t i = 0; i < item_count; ++i) {
+                const struct column *c = &columns[items[i].column];
+                if (c->type == 'S') {
+                    program_value(number, format_i64(column_number(record, c), number));
+                } else {
+                    uint32_t n = c->length;
+                    while (n > 0 && record[c->offset + n - 1U] == ' ') --n;
+                    program_value((const char *)record + c->offset, n);
+                }
+            }
+        }
+        program_row_count = count;
+        return 1;
+    }
     if (aggregates != 0) {
         for (uint32_t i = 0; i < item_count; ++i) {
             /* Names in a char array: a table of pointers would not be relocated. */
@@ -1142,49 +1309,8 @@ static int select_rows(uint32_t user_id, uint32_t session)
         }
         line_flush();
         for (uint32_t i = 0; i < item_count; ++i) {
-            const struct column *c = &columns[items[i].column];
             uint32_t start = line_length;
-            if (items[i].kind == ITEM_COUNT) {
-                line_put(number, format_i64(count, number));
-            } else if (count == 0) {
-                line_put("-", 1);
-            } else if (c->type == 'S') {
-                int64_t sum = 0, best = column_number(record_file_slot(rows[0]) + 1U, c);
-                for (uint32_t r = 0; r < count; ++r) {
-                    int64_t v = column_number(record_file_slot(rows[r]) + 1U, c);
-                    sum += v;
-                    if (items[i].kind == ITEM_MIN ? v < best : v > best) best = v;
-                }
-                if (items[i].kind == ITEM_SUM) {
-                    line_put(number, format_i64(sum, number));
-                } else if (items[i].kind == ITEM_AVG) {
-                    /* Two decimal places, rounded half away from zero. */
-                    int64_t scaled = sum * 100;
-                    int64_t q = scaled / (int64_t)count, r = scaled % (int64_t)count;
-                    if ((r < 0 ? -r : r) * 2 >= (int64_t)count) q += scaled < 0 ? -1 : 1;
-                    int64_t whole = q / 100, cents = q % 100;
-                    if (q < 0 && whole == 0) line_put("-", 1);
-                    line_put(number, format_i64(whole, number));
-                    line_put(".", 1);
-                    if (cents < 0) cents = -cents;
-                    number[0] = (char)('0' + cents / 10);
-                    number[1] = (char)('0' + cents % 10);
-                    line_put(number, 2);
-                } else {
-                    line_put(number, format_i64(best, number));
-                }
-            } else {
-                /* MIN / MAX of text, dates and times: by bytes. */
-                const uint8_t *best = record_file_slot(rows[0]) + 1U + c->offset;
-                for (uint32_t r = 1; r < count; ++r) {
-                    const uint8_t *v = record_file_slot(rows[r]) + 1U + c->offset;
-                    int cmp = 0;
-                    for (uint32_t b = 0; b < c->length && cmp == 0; ++b)
-                        if (v[b] != best[b]) cmp = v[b] < best[b] ? -1 : 1;
-                    if (items[i].kind == ITEM_MIN ? cmp < 0 : cmp > 0) best = v;
-                }
-                line_put((const char *)best, c->length);
-            }
+            line_put(number, aggregate_value(&items[i], count, number));
             line_pad(start + 14U);
         }
         line_flush();
@@ -1262,6 +1388,70 @@ static int commit(uint32_t user_id, uint32_t session)
     return 1;
 }
 
+/*
+ * The SQL system call: runs one statement for a program, writing nothing
+ * to the console. Returns the rows a SELECT found (out holds [items u16]
+ * [rows u32] and each row's values as a length byte and text) or the rows
+ * another statement changed; on failure -(message number), with the
+ * message as text in out. -90 when the rows do not fit in out.
+ */
+int sql_program_execute(uint32_t user_id, uint32_t session, const char *text,
+                        uint32_t length, uint8_t *out, uint32_t capacity)
+{
+    static char statement[4096];
+    if (capacity < 64U) return -75;
+    if (length >= sizeof(statement)) {
+        static const char too_long[] = "The SQL statement is longer than 4095 characters.";
+        for (uint32_t i = 0; i < sizeof(too_long); ++i) out[i] = (uint8_t)too_long[i];
+        return -90;
+    }
+    for (uint32_t i = 0; i < length; ++i) statement[i] = text[i] == '\n' ? ' ' : text[i];
+    statement[length] = '\0';
+    program_mode = 1;
+    program_out = out;
+    program_capacity = capacity;
+    program_used = 6;
+    program_row_count = 0;
+    program_items = 0;
+    program_overflow = 0;
+    program_selected = 0;
+    program_fail_id = 0;
+    program_last_number = 0;
+    program_message[0] = '\0';
+    int ok = sql_execute(user_id, session, statement);
+    program_mode = 0;
+    if (ok && program_overflow) {
+        ok = 0;
+        program_fail_id = MSG_TOOLONG;
+        const char *m = "The rows do not fit (32 KiB); select fewer with WHERE or FETCH FIRST n ROWS ONLY.";
+        uint32_t n = 0;
+        while (m[n] != '\0' && n < sizeof(program_message) - 1U) {
+            program_message[n] = m[n];
+            ++n;
+        }
+        program_message[n] = '\0';
+    }
+    if (!ok) {
+        uint32_t id = program_fail_id != 0 ? program_fail_id : MSG_INPUT;
+        const char *m = program_message[0] != '\0' ? program_message
+                      : "The statement failed; the system's message is on the console.";
+        uint32_t n = 0;
+        while (m[n] != '\0' && n < capacity - 1U) {
+            out[n] = (uint8_t)m[n];
+            ++n;
+        }
+        out[n] = 0;
+        return -(int)id;
+    }
+    out[0] = (uint8_t)(program_items >> 8);
+    out[1] = (uint8_t)program_items;
+    out[2] = (uint8_t)(program_row_count >> 24);
+    out[3] = (uint8_t)(program_row_count >> 16);
+    out[4] = (uint8_t)(program_row_count >> 8);
+    out[5] = (uint8_t)program_row_count;
+    return (int)(program_selected ? program_row_count : program_last_number);
+}
+
 void sql_session_end(uint32_t session)
 {
     if (!txn_open || txn_session != session) return;
@@ -1280,14 +1470,21 @@ int sql_execute(uint32_t user_id, uint32_t session, const char *text)
     if (accept_word("UPDATE")) return update(user_id, session);
     if (accept_word("DELETE")) return delete_rows(user_id, session);
     if (accept_word("CREATE")) {
-        if (!accept_word("TABLE")) return syntax(create_usage);
+        int unique = accept_word("UNIQUE");
+        if (accept_word("INDEX")) {
+            if (txn_open && txn_session == session)
+                return fail(MSG_INPUT, "CREATE INDEX is not allowed in a transaction.\n");
+            return create_index(user_id, unique);
+        }
+        if (unique || !accept_word("TABLE")) return syntax(create_usage);
         if (txn_open && txn_session == session)
             return fail(MSG_INPUT, "CREATE TABLE is not allowed in a transaction.\n");
         return create_table(user_id);
     }
     if (accept_word("DROP")) {
+        if (accept_word("INDEX")) return drop_table(user_id, session, 1);
         if (!accept_word("TABLE")) return syntax("Usage: SQL DROP TABLE lib/name\n");
-        return drop_table(user_id, session);
+        return drop_table(user_id, session, 0);
     }
     if (accept_word("BEGIN") || (accept_word("START") && accept_word("TRANSACTION"))) {
         (void)accept_word("WORK");
@@ -1317,5 +1514,6 @@ int sql_execute(uint32_t user_id, uint32_t session, const char *text)
         return 1;
     }
     return syntax("SQL statements: SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE,\n"
+                  "  CREATE [UNIQUE] INDEX, DROP INDEX,\n"
                   "  BEGIN, COMMIT, ROLLBACK (HELP SQL shows the forms).\n");
 }

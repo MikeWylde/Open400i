@@ -3,7 +3,7 @@
  *
  * Built with occ into rpg/librpg.a for Open400i. Built with a host C
  * compiler it serves `make check-rpg-model`: record files are then text
- * files in the folder named by RPG_HOST_FILES (see host_* below).
+ * files in the folder named by RPG_HOST_FILES (rpghost.h, host_* below).
  */
 #include "rpgrt.h"
 
@@ -15,12 +15,11 @@
 #ifdef __OPEN400I__
 #include <open400i.h>
 #define SYS_RECORD_READ 12
-#define SYS_RECORD_READ_KEY 13
 #define SYS_RECORD_ADD 14
-#define SYS_RECORD_READ_NEXT 15
 #define SYS_RECORD_UPDATE 16
 #define SYS_RECORD_DELETE 17
 #define SYS_RECORD_DESCRIBE 20
+#define SYS_RECORD_POSITION 30
 #endif
 
 int rpg_line;
@@ -1237,12 +1236,13 @@ static int sys_read(const char *name, int rrn, char *out, int capacity)
                           (long)out, (long)capacity);
 }
 
-static int sys_read_key(int call, const char *name, const char *key, int key_length, char *out,
-                        int capacity)
+/* RECORD_POSITION: the record at a place in key order; returns its RRN. */
+static int sys_position(const char *name, int op, const char *key, int key_length, int parts,
+                        int from, char *out, int capacity)
 {
-    return (int)__syscall(call == 0 ? SYS_RECORD_READ_KEY : SYS_RECORD_READ_NEXT, (long)name,
-                          (long)strlen(name), (long)key, (long)key_length, (long)out,
-                          (long)capacity);
+    return (int)__syscall(SYS_RECORD_POSITION, (long)name,
+                          (long)strlen(name) | ((long)op << 16) | ((long)parts << 24), (long)key,
+                          (long)key_length | ((long)from << 32), (long)out, (long)capacity);
 }
 
 static int sys_add(const char *name, const char *data, int length)
@@ -1263,57 +1263,37 @@ static int sys_delete(const char *name, int rrn)
 }
 #else
 /*
- * Host stand-in for record files: LIB/FILE is the text file LIB.FILE.pf in
- * $RPG_HOST_FILES (or the current folder). Line 1: the key length and the
- * fields as NAME:TYPE:LENGTH; then one line per slot, '1' (live) or '0'
- * (deleted) followed by the record.
+ * Host stand-in for record files (rpghost.h): the whole file is read for
+ * each operation and written back after a change, like the kernel does.
  */
+#include "rpghost.h"
 #define HOST_SLOTS 512
 static struct {
-    char path[256];
-    int keylen, rcdlen, nfields, slots;
-    char fname[16][11];
-    char ftype[16];
-    int flen[16];
+    RpgHostFile h;
+    int slots;
     char status[HOST_SLOTS];
     char data[HOST_SLOTS][RPG_RECORD_MAX];
 } host;
 
 static int host_load(const char *name)
 {
-    const char *dir = getenv("RPG_HOST_FILES");
-    snprintf(host.path, sizeof(host.path), "%s/", dir ? dir : ".");
-    size_t at = strlen(host.path);
-    for (const char *p = name; *p && at + 4 < sizeof(host.path); ++p)
-        host.path[at++] = *p == '/' ? '.' : *p;
-    strcpy(host.path + at, ".pf");
-    FILE *f = fopen(host.path, "r");
+    int r = rpg_host_open(name, &host.h);
+    if (r) return r;
+    FILE *f = fopen(host.h.path, "r");
     if (!f) return -2;
     char line[512];
-    host.nfields = host.rcdlen = host.slots = 0;
+    host.slots = 0;
     if (!fgets(line, sizeof(line), f)) {
         fclose(f);
         return -74;
     }
-    char *tok = strtok(line, " \n");
-    host.keylen = tok ? atoi(tok) : 0;
-    while ((tok = strtok(0, " \n")) != 0 && host.nfields < 16) {
-        char *c1 = strchr(tok, ':');
-        char *c2 = c1 ? strchr(c1 + 1, ':') : 0;
-        if (!c2) break;
-        int i = host.nfields++;
-        memset(host.fname[i], ' ', 10);
-        host.fname[i][10] = 0;
-        memcpy(host.fname[i], tok, (size_t)(c1 - tok) > 10 ? 10 : (size_t)(c1 - tok));
-        host.ftype[i] = c1[1];
-        host.flen[i] = atoi(c2 + 1);
-        host.rcdlen += host.flen[i];
-    }
     while (fgets(line, sizeof(line), f) && host.slots < HOST_SLOTS) {
-        size_t n = strcspn(line, "\n");
+        size_t n = strcspn(line, "\r\n");
         host.status[host.slots] = line[0] == '1';
         memset(host.data[host.slots], ' ', RPG_RECORD_MAX);
-        if (n > 1) memcpy(host.data[host.slots], line + 1, n - 1 > (size_t)host.rcdlen ? (size_t)host.rcdlen : n - 1);
+        size_t len = n > 1 ? n - 1 : 0;
+        if (len > (size_t)host.h.rcdlen) len = (size_t)host.h.rcdlen;
+        memcpy(host.data[host.slots], line + 1, len);
         ++host.slots;
     }
     fclose(f);
@@ -1322,17 +1302,11 @@ static int host_load(const char *name)
 
 static int host_save(void)
 {
-    FILE *f = fopen(host.path, "w");
+    FILE *f = fopen(host.h.path, "w");
     if (!f) return -5;
-    fprintf(f, "%d", host.keylen);
-    for (int i = 0; i < host.nfields; ++i) {
-        int n = 10;
-        while (n > 0 && host.fname[i][n - 1] == ' ') --n;
-        fprintf(f, " %.*s:%c:%d", n, host.fname[i], host.ftype[i], host.flen[i]);
-    }
-    fprintf(f, "\n");
+    fprintf(f, "%s\n", host.h.header);
     for (int s = 0; s < host.slots; ++s)
-        fprintf(f, "%c%.*s\n", host.status[s] ? '1' : '0', host.rcdlen, host.data[s]);
+        fprintf(f, "%c%.*s\n", host.status[s] ? '1' : '0', host.h.rcdlen, host.data[s]);
     fclose(f);
     return 0;
 }
@@ -1340,28 +1314,7 @@ static int host_save(void)
 static int sys_describe(const char *name, unsigned char *out, int capacity)
 {
     int r = host_load(name);
-    if (r) return r;
-    if (capacity < 8 + 16 * host.nfields) return -75;
-    out[0] = (unsigned char)(host.rcdlen >> 8);
-    out[1] = (unsigned char)host.rcdlen;
-    out[2] = 0;
-    out[3] = (unsigned char)host.keylen;
-    out[4] = 0;
-    out[5] = (unsigned char)host.nfields;
-    out[6] = (unsigned char)(host.slots >> 8);
-    out[7] = (unsigned char)host.slots;
-    int offset = 0;
-    for (int i = 0; i < host.nfields; ++i) {
-        unsigned char *e = out + 8 + 16 * i;
-        memcpy(e, host.fname[i], 10);
-        e[10] = (unsigned char)host.ftype[i];
-        e[11] = (unsigned char)host.flen[i];
-        e[12] = (unsigned char)(offset >> 8);
-        e[13] = (unsigned char)offset;
-        e[14] = e[15] = 0;
-        offset += host.flen[i];
-    }
-    return host.nfields;
+    return r ? r : rpg_host_describe(&host.h, host.slots, out, capacity);
 }
 
 static int sys_read(const char *name, int rrn, char *out, int capacity)
@@ -1369,61 +1322,127 @@ static int sys_read(const char *name, int rrn, char *out, int capacity)
     int r = host_load(name);
     if (r) return r;
     if (rrn < 1 || rrn > host.slots || !host.status[rrn - 1]) return -61;
-    if (capacity < host.rcdlen) return -75;
-    memcpy(out, host.data[rrn - 1], (size_t)host.rcdlen);
-    return host.rcdlen;
+    if (capacity < host.h.rcdlen) return -75;
+    memcpy(out, host.data[rrn - 1], (size_t)host.h.rcdlen);
+    return host.h.rcdlen;
 }
 
-static int host_find(const char *key, int greater)
+/* A zoned field's value, for S key fields of files with key= (by value). */
+static long long host_value(const char *p, int length)
 {
-    int best = 0;
-    for (int s = 1; s <= host.slots; ++s) {
-        if (!host.status[s - 1]) continue;
-        int c = key ? memcmp(host.data[s - 1], key, (size_t)host.keylen) : 1;
-        if (!greater) {
-            if (c == 0) return s;
-            continue;
-        }
-        if (c <= 0) continue;
-        if (best == 0 || memcmp(host.data[s - 1], host.data[best - 1], (size_t)host.keylen) < 0)
-            best = s;
+    long long v = 0;
+    int negative = 0;
+    for (int i = 0; i < length; ++i) {
+        if (p[i] == '-') negative = 1;
+        else if (p[i] >= '0' && p[i] <= '9') v = v * 10 + (p[i] - '0');
     }
-    return best;
+    return negative ? -v : v;
 }
 
-static int sys_read_key(int call, const char *name, const char *key, int key_length, char *out,
-                        int capacity)
+/* A record against a key (the key fields one after another), over `parts`
+ * key fields (0: all), in key order. */
+static int host_compare(const char *rec, const char *key, int parts)
+{
+    int at = 0;
+    for (int i = 0; i < (parts ? parts : host.h.nparts); ++i) {
+        int field = host.h.part_field[i], length = host.h.flen[field];
+        const char *a = rec + host.h.foff[field], *b = key + at;
+        int c;
+        if (host.h.modern && host.h.ftype[field] == 'S') {
+            long long x = host_value(a, length), y = host_value(b, length);
+            c = x < y ? -1 : x > y;
+        } else {
+            c = memcmp(a, b, (size_t)length);
+            c = c < 0 ? -1 : c > 0;
+        }
+        if (host.h.part_desc[i]) c = -c;
+        if (c) return c;
+        at += length;
+    }
+    return 0;
+}
+
+static void host_key_of(const char *rec, char *out)
+{
+    int at = 0;
+    for (int i = 0; i < host.h.nparts; ++i) {
+        int field = host.h.part_field[i];
+        memcpy(out + at, rec + host.h.foff[field], (size_t)host.h.flen[field]);
+        at += host.h.flen[field];
+    }
+}
+
+/* Key order, equal keys in RRN order (rrn from 1). */
+static int host_order(int a, int b)
+{
+    char key[RPG_RECORD_MAX];
+    host_key_of(host.data[b - 1], key);
+    int c = host_compare(host.data[a - 1], key, 0);
+    return c ? c : (a < b ? -1 : a > b);
+}
+
+/* The kernel's record_file_position (kernel/record_file.c), on the host file. */
+static int sys_position(const char *name, int op, const char *key, int key_length, int parts,
+                        int from, char *out, int capacity)
 {
     int r = host_load(name);
     if (r) return r;
-    if (host.keylen == 0 || key_length > host.keylen) return -22;
-    char padded[RPG_RECORD_MAX];
-    memset(padded, ' ', sizeof(padded));
-    memcpy(padded, key, (size_t)key_length);
-    int s = host_find(call == 1 && key_length == 0 ? 0 : padded, call == 1);
-    if (s == 0) return -61;
-    memcpy(out, host.data[s - 1], (size_t)host.rcdlen);
-    (void)capacity;
-    return s;
+    if (op < 1 || op > 9 || parts > host.h.nparts) return -22;
+    if (op >= 3 && op <= 7 && host.h.nparts == 0) return -22;
+    if (op == 8 || op == 9) parts = 0;
+    int wanted_length = 0;
+    for (int i = 0; i < (parts ? parts : host.h.nparts); ++i)
+        wanted_length += host.h.flen[host.h.part_field[i]];
+    if (key_length > wanted_length) return -22;
+    char wanted[RPG_RECORD_MAX];
+    memset(wanted, ' ', sizeof(wanted));
+    if ((op == 8 || op == 9) && key_length == 0) {
+        if (from < 1 || from > host.slots || !host.status[from - 1]) return -61;
+        host_key_of(host.data[from - 1], wanted);
+    } else {
+        memcpy(wanted, key, (size_t)key_length);
+    }
+    int last = op == 2 || op == 6 || op == 7 || op == 9, best = 0;
+    for (int s = 1; s <= host.slots; ++s) {
+        if (!host.status[s - 1]) continue;
+        int c = op <= 2 ? 0 : host_compare(host.data[s - 1], wanted, parts);
+        int ok = op <= 2 || (op == 3 && c == 0) || (op == 4 && c >= 0) || (op == 5 && c > 0) ||
+                 (op == 6 && c <= 0) || (op == 7 && c < 0) ||
+                 (op == 8 && (c > 0 || (c == 0 && s > from))) ||
+                 (op == 9 && (c < 0 || (c == 0 && s < from)));
+        if (!ok) continue;
+        if (best == 0 || (last ? host_order(s, best) > 0 : host_order(s, best) < 0)) best = s;
+    }
+    if (best == 0) return -61;
+    if (capacity < host.h.rcdlen) return -75;
+    memcpy(out, host.data[best - 1], (size_t)host.h.rcdlen);
+    return best;
 }
 
 static int host_checks(const char *rec, int self)
 {
-    int offset = 0;
-    for (int i = 0; i < host.nfields; ++i) {
-        if (host.ftype[i] == 'S') {
-            for (int k = 0; k < host.flen[i]; ++k) {
-                char c = rec[offset + k];
-                if (!((c >= '0' && c <= '9') || (k == 0 && c == '-'))) return -22;
-            }
+    for (int i = 0; i < host.h.nfields; ++i) {
+        if (host.h.ftype[i] != 'S') continue;
+        for (int k = 0; k < host.h.flen[i]; ++k) {
+            char c = rec[host.h.foff[i] + k];
+            if (!((c >= '0' && c <= '9') || (k == 0 && c == '-'))) return -22;
         }
-        offset += host.flen[i];
     }
-    if (host.keylen)
+    if (host.h.unique) {
+        char key[RPG_RECORD_MAX];
+        host_key_of(rec, key);
         for (int s = 1; s <= host.slots; ++s)
-            if (s != self && host.status[s - 1] &&
-                memcmp(host.data[s - 1], rec, (size_t)host.keylen) == 0)
+            if (s != self && host.status[s - 1] && host_compare(host.data[s - 1], key, 0) == 0)
                 return -17;
+    }
+    if (host.h.logical) {
+        /* Through a logical file: the physical file's own key too (other
+         * logical files are not checked on the host). */
+        RpgHostFile logical = host.h;
+        int r = rpg_host_open(logical.over, &host.h) ? 0 : host_checks(rec, self);
+        host.h = logical;
+        return r;
+    }
     return 0;
 }
 
@@ -1431,7 +1450,7 @@ static int sys_add(const char *name, const char *data, int length)
 {
     int r = host_load(name);
     if (r) return r;
-    if (length > host.rcdlen) return -90;
+    if (length > host.h.rcdlen) return -90;
     if (host.slots == HOST_SLOTS) return -28;
     char rec[RPG_RECORD_MAX];
     memset(rec, ' ', sizeof(rec));
@@ -1484,58 +1503,252 @@ static void file_error(RpgFile *f, const char *what, int code)
     rpg_error(id, text, detail);
 }
 
-/* Sequential and keyed reads; positions after the record read. */
-void rpg_f_read(RpgFile *f)
+/* ---- Embedded SQL (languages/sql/o4sql.h does the work) ---- */
+#include "../sql/o4sql.h"
+
+static O4SqlIn sql_in[O4SQL_OUT_MAX];
+static char sql_texts[O4SQL_OUT_MAX][O4SQL_VALUE_MAX];
+static int sql_nin;
+static O4SqlResult sql_result;
+
+void rpg_sql_begin(void)
 {
-    rpg_last_file = f;
-    int r;
-    if (f->keylen > 0) {
-        if (f->positioned) {
-            r = sys_read_key(0, f->name, f->key, f->keylen, f->rec, RPG_RECORD_MAX);
-            if (r == -61) r = sys_read_key(1, f->name, f->key, f->keylen, f->rec, RPG_RECORD_MAX);
+    sql_nin = 0;
+}
+
+void rpg_sql_num(long long value, int scale)
+{
+    if (sql_nin == O4SQL_OUT_MAX) return;
+    char *t = sql_texts[sql_nin];
+    unsigned long long m = value < 0 ? (unsigned long long)-value : (unsigned long long)value;
+    char digits[24];
+    int n = 0, len = 0;
+    do {
+        digits[n++] = (char)('0' + m % 10);
+        m /= 10;
+    } while (m || n <= scale);
+    if (value < 0) t[len++] = '-';
+    while (n > 0) {
+        if (n == scale) t[len++] = '.';
+        t[len++] = digits[--n];
+    }
+    sql_in[sql_nin].text = t;
+    sql_in[sql_nin].length = len;
+    sql_in[sql_nin++].quote = 0;
+}
+
+void rpg_sql_text(RpgStr value)
+{
+    if (sql_nin == O4SQL_OUT_MAX) return;
+    int n = value.len < O4SQL_VALUE_MAX ? value.len : O4SQL_VALUE_MAX;
+    memcpy(sql_texts[sql_nin], value.p, (size_t)n);
+    sql_in[sql_nin].text = sql_texts[sql_nin];
+    sql_in[sql_nin].length = n;
+    sql_in[sql_nin++].quote = 1;
+}
+
+void rpg_sql_run(const char *header)
+{
+    fflush(stdout);
+    o4sql_run(header, (int)strlen(header), sql_in, sql_nin, &sql_result);
+}
+
+long long rpg_sql_code(void) { return sql_result.code; }
+long long rpg_sql_rows(void) { return sql_result.rows; }
+RpgStr rpg_sql_state(void) { return rpg_s(sql_result.state, 5); }
+RpgStr rpg_sql_message(void) { return rpg_s(sql_result.message, (int)strlen(sql_result.message)); }
+int rpg_sql_has_row(void) { return sql_result.code == 0 && sql_result.nvalues > 0; }
+
+RpgStr rpg_sql_value(int i)
+{
+    if (i >= sql_result.nvalues || i >= O4SQL_OUT_MAX) return rpg_s("", 0);
+    return rpg_s(sql_result.values[i], sql_result.lengths[i]);
+}
+
+/* A value such as -12.50 as a number with `scale` decimals. */
+long long rpg_sql_number(RpgStr text, int scale)
+{
+    long long v = 0;
+    int negative = 0, point = 0, decimals = 0, digits = 0;
+    for (int i = 0; i < text.len; ++i) {
+        char c = text.p[i];
+        if (c == ' ') continue;
+        if (c == '-' && digits == 0 && !negative) {
+            negative = 1;
+        } else if (c == '.' && !point) {
+            point = 1;
+        } else if (c >= '0' && c <= '9') {
+            ++digits;
+            if (point) {
+                if (decimals >= scale) continue;
+                ++decimals;
+            }
+            v = v * 10 + (c - '0');
         } else {
-            r = sys_read_key(1, f->name, f->key, f->keyset ? f->keylen : 0, f->rec,
-                             RPG_RECORD_MAX);
+            char detail[64];
+            snprintf(detail, sizeof(detail), "'%.*s'", text.len < 40 ? text.len : 40, text.p);
+            rpg_error("RPG0105", "an SQL value is not a number", detail);
         }
-        f->positioned = 0;
-        if (r > 0) {
-            memcpy(f->key, f->rec, (size_t)f->keylen);
-            f->keyset = 1;
-        }
+    }
+    while (decimals++ < scale) v *= 10;
+    return negative ? -v : v;
+}
+
+enum { POS_FIRST = 1, POS_LAST, POS_EQ, POS_GE, POS_GT, POS_LE, POS_LT, POS_NEXT, POS_PREV };
+enum { PEND_NONE, PEND_SETLL, PEND_SETGT, PEND_START, PEND_END };
+
+static void key_of(const RpgFile *f, const char *rec, char *out)
+{
+    int at = 0;
+    for (int i = 0; i < f->nparts; ++i) {
+        memcpy(out + at, rec + f->keyoff[i], (size_t)f->keyplen[i]);
+        at += f->keyplen[i];
+    }
+}
+
+static int parts_length(const RpgFile *f, int parts)
+{
+    int n = 0;
+    for (int i = 0; i < (parts ? parts : f->nparts); ++i) n += f->keyplen[i];
+    return n;
+}
+
+/* Whether rec's key starts with `key` over `parts` key fields. */
+static int key_matches(const RpgFile *f, const char *rec, const char *key, int keylen, int parts)
+{
+    char have[RPG_RECORD_MAX], want[RPG_RECORD_MAX];
+    int n = parts_length(f, parts);
+    key_of(f, rec, have);
+    memset(want, ' ', (size_t)n);
+    memcpy(want, key, (size_t)(keylen < n ? keylen : n));
+    return memcmp(have, want, (size_t)n) == 0;
+}
+
+static int slot_count(RpgFile *f)
+{
+    unsigned char desc[8 + 16 * 16];
+    int d = sys_describe(f->name, desc, (int)sizeof(desc));
+    return d < 0 ? 0 : (desc[6] << 8) | desc[7];
+}
+
+/* A file without a key: the first live record from `rrn` on, in `step`
+ * direction (1 or -1); -61 when there is none. */
+static int read_rrn_from(RpgFile *f, int rrn, int step)
+{
+    int slots = -1;
+    for (; rrn >= 1; rrn += step) {
+        int r = sys_read(f->name, rrn, f->rec, RPG_RECORD_MAX);
+        if (r != -61) return r > 0 ? rrn : r;
+        if (step < 0) continue;
+        if (slots < 0) slots = slot_count(f); /* a deleted record or the end */
+        if (rrn >= slots) break;
+    }
+    return -61;
+}
+
+/* One READ (forward) or READP; returns 1 when a record was read. */
+static int read_one(RpgFile *f, int forward)
+{
+    int r, pending = f->pending;
+    f->pending = PEND_NONE;
+    if (f->keylen == 0) {
+        int from;
+        if (pending == PEND_SETLL) from = forward ? f->prrn : f->prrn - 1;
+        else if (pending == PEND_SETGT) from = forward ? f->prrn + 1 : f->prrn;
+        else if (pending == PEND_START) from = forward ? 1 : 0;
+        else if (pending == PEND_END) from = forward ? 0 : slot_count(f);
+        else if (f->rrn == RPG_AT_END) from = forward ? 0 : slot_count(f);
+        else from = forward ? f->rrn + 1 : f->rrn - 1;
+        r = from >= 1 ? read_rrn_from(f, from, forward ? 1 : -1) : -61;
     } else {
-        unsigned char desc[8 + 16 * 8];
-        int slots = -1;
-        r = -61;
-        for (int rrn = f->rrn + 1;; ++rrn) {
-            r = sys_read(f->name, rrn, f->rec, RPG_RECORD_MAX);
-            if (r != -61) {
-                if (r > 0) r = rrn;
-                break;
-            }
-            /* A deleted record or the end: the description has the slot count. */
-            if (slots < 0) {
-                int d = sys_describe(f->name, desc, (int)sizeof(desc));
-                slots = d < 0 ? 0 : (desc[6] << 8) | desc[7];
-            }
-            if (rrn >= slots) break;
+        int op = 0;
+        const char *key = f->pkey;
+        int keylen = f->pkeylen, parts = f->pparts;
+        if (pending == PEND_SETLL) op = forward ? POS_GE : POS_LT;
+        else if (pending == PEND_SETGT) op = forward ? POS_GT : POS_LE;
+        else if (pending == PEND_START) op = forward ? POS_FIRST : 0;
+        else if (pending == PEND_END) op = forward ? 0 : POS_LAST;
+        else if (f->rrn == 0) op = forward ? POS_FIRST : 0;
+        else if (f->rrn == RPG_AT_END) op = forward ? 0 : POS_LAST;
+        else {
+            op = forward ? POS_NEXT : POS_PREV;
+            key = f->key;
+            keylen = f->keylen;
+            parts = 0;
         }
-        if (r == -61) f->rrn = 0x7fffffff;
+        r = op ? sys_position(f->name, op, key, keylen, parts, f->rrn == RPG_AT_END ? 0 : f->rrn,
+                              f->rec, RPG_RECORD_MAX)
+               : -61;
     }
     if (r == -61) {
         f->eof = 1;
         f->found = 0;
-        return;
+        f->rrn = forward ? RPG_AT_END : 0;
+        return 0;
     }
-    if (r < 0) file_error(f, "READ", r);
+    if (r < 0) file_error(f, forward ? "READ" : "READP", r);
     f->rrn = r;
+    if (f->keylen) key_of(f, f->rec, f->key);
     f->eof = 0;
     f->found = 1;
+    return 1;
 }
 
-void rpg_f_chain(RpgFile *f, const char *key)
+void rpg_f_read(RpgFile *f)
 {
     rpg_last_file = f;
-    int r = sys_read_key(0, f->name, key, f->keylen, f->rec, RPG_RECORD_MAX);
+    read_one(f, 1);
+}
+
+void rpg_f_readp(RpgFile *f)
+{
+    rpg_last_file = f;
+    read_one(f, 0);
+}
+
+/* READE / READPE: the next (previous) record only if its key starts with
+ * the key given, else end of file. Without a key: the key of the last
+ * SETLL/SETGT, or of the record read last. */
+static void read_equal(RpgFile *f, const char *key, int keylen, int parts, int forward)
+{
+    rpg_last_file = f;
+    char want[RPG_RECORD_MAX];
+    if (key) {
+        memcpy(want, key, (size_t)keylen);
+    } else if (f->pending == PEND_SETLL || f->pending == PEND_SETGT) {
+        keylen = f->pkeylen;
+        parts = f->pparts;
+        memcpy(want, f->pkey, (size_t)keylen);
+    } else if (f->rrn != 0 && f->rrn != RPG_AT_END) {
+        keylen = f->keylen;
+        parts = 0;
+        memcpy(want, f->key, (size_t)keylen);
+    } else {
+        f->eof = 1;
+        f->found = 0;
+        return;
+    }
+    if (read_one(f, forward) && !key_matches(f, f->rec, want, keylen, parts)) {
+        f->eof = 1;
+        f->found = 0;
+        f->rrn = forward ? RPG_AT_END : 0;
+    }
+}
+
+void rpg_f_reade(RpgFile *f, const char *key, int keylen, int parts)
+{
+    read_equal(f, key, keylen, parts, 1);
+}
+
+void rpg_f_readpe(RpgFile *f, const char *key, int keylen, int parts)
+{
+    read_equal(f, key, keylen, parts, 0);
+}
+
+void rpg_f_chain(RpgFile *f, const char *key, int keylen, int parts)
+{
+    rpg_last_file = f;
+    int r = sys_position(f->name, POS_EQ, key, keylen, parts, 0, f->rec, RPG_RECORD_MAX);
     if (r == -61) {
         f->found = 0;
         return;
@@ -1544,32 +1757,68 @@ void rpg_f_chain(RpgFile *f, const char *key)
     f->rrn = r;
     f->found = 1;
     f->eof = 0;
-    f->positioned = 0;
-    memcpy(f->key, f->rec, (size_t)f->keylen);
-    f->keyset = 1;
+    f->pending = PEND_NONE;
+    key_of(f, f->rec, f->key);
 }
 
-void rpg_f_setll(RpgFile *f, const char *key, int mode)
+/* CHAIN by record number, for a file without a key. */
+void rpg_f_chain_rrn(RpgFile *f, long long rrn)
+{
+    rpg_last_file = f;
+    int r = rrn >= 1 && rrn < RPG_AT_END ? sys_read(f->name, (int)rrn, f->rec, RPG_RECORD_MAX) : -61;
+    if (r == -61) {
+        f->found = 0;
+        return;
+    }
+    if (r < 0) file_error(f, "CHAIN", r);
+    f->rrn = (int)rrn;
+    f->found = 1;
+    f->eof = 0;
+    f->pending = PEND_NONE;
+}
+
+static void set_position(RpgFile *f, const char *key, int keylen, int parts, int mode, int greater)
 {
     rpg_last_file = f;
     f->eof = 0;
-    if (f->keylen == 0) {
-        f->rrn = mode == RPG_SETLL_END ? 0x7fffffff : 0;
+    if (mode != RPG_SETLL_KEY) {
+        f->pending = mode == RPG_SETLL_START ? PEND_START : PEND_END;
         return;
     }
-    f->positioned = 0;
-    f->keyset = 0;
-    if (mode == RPG_SETLL_START) return;
-    if (mode == RPG_SETLL_END) {
-        memset(f->key, 0xff, (size_t)f->keylen);
-        f->keyset = 1;
-        return;
-    }
-    memcpy(f->key, key, (size_t)f->keylen);
-    f->positioned = 1;
+    f->pending = greater ? PEND_SETGT : PEND_SETLL;
+    memcpy(f->pkey, key, (size_t)keylen);
+    f->pkeylen = keylen;
+    f->pparts = parts;
     char probe[RPG_RECORD_MAX];
-    int r = sys_read_key(0, f->name, key, f->keylen, probe, RPG_RECORD_MAX);
-    if (r == -61) r = sys_read_key(1, f->name, key, f->keylen, probe, RPG_RECORD_MAX);
+    int r = sys_position(f->name, greater ? POS_GT : POS_GE, key, keylen, parts, 0, probe,
+                         RPG_RECORD_MAX);
+    if (r < 0 && r != -61) file_error(f, greater ? "SETGT" : "SETLL", r);
+    f->found = r > 0;
+    if (!greater) f->equal = r > 0 && key_matches(f, probe, key, keylen, parts);
+}
+
+void rpg_f_setll(RpgFile *f, const char *key, int keylen, int parts, int mode)
+{
+    set_position(f, key, keylen, parts, mode, 0);
+}
+
+void rpg_f_setgt(RpgFile *f, const char *key, int keylen, int parts, int mode)
+{
+    set_position(f, key, keylen, parts, mode, 1);
+}
+
+/* SETLL / SETGT by record number, for a file without a key. */
+void rpg_f_set_rrn(RpgFile *f, long long rrn, int greater)
+{
+    rpg_last_file = f;
+    f->eof = 0;
+    if (rrn < 0) rrn = 0;
+    if (rrn > 0xffff) rrn = 0xffff;
+    f->pending = greater ? PEND_SETGT : PEND_SETLL;
+    f->prrn = (int)rrn;
+    char probe[RPG_RECORD_MAX];
+    int r = rrn >= 1 ? sys_read(f->name, (int)rrn, probe, RPG_RECORD_MAX) : -61;
+    if (!greater) f->equal = r > 0;
     f->found = r > 0;
 }
 
@@ -1583,18 +1832,18 @@ void rpg_f_write(RpgFile *f)
 void rpg_f_update(RpgFile *f)
 {
     rpg_last_file = f;
-    if (f->rrn <= 0 || f->rrn == 0x7fffffff)
+    if (f->rrn <= 0 || f->rrn == RPG_AT_END)
         rpg_error("RPG1221", "UPDATE without a record read first", f->rpgname);
     int r = sys_update(f->name, f->rrn, f->rec, f->rcdlen);
     if (r < 0) file_error(f, "UPDATE", r);
 }
 
-void rpg_f_delete(RpgFile *f, const char *key)
+void rpg_f_delete(RpgFile *f, const char *key, int keylen, int parts)
 {
     rpg_last_file = f;
     if (key) {
         char rec[RPG_RECORD_MAX];
-        int r = sys_read_key(0, f->name, key, f->keylen, rec, RPG_RECORD_MAX);
+        int r = sys_position(f->name, POS_EQ, key, keylen, parts, 0, rec, RPG_RECORD_MAX);
         f->found = r > 0;
         if (r == -61) return;
         if (r < 0) file_error(f, "DELETE", r);
@@ -1602,7 +1851,7 @@ void rpg_f_delete(RpgFile *f, const char *key)
         if (r < 0) file_error(f, "DELETE", r);
         return;
     }
-    if (f->rrn <= 0 || f->rrn == 0x7fffffff)
+    if (f->rrn <= 0 || f->rrn == RPG_AT_END)
         rpg_error("RPG1221", "DELETE without a record read first", f->rpgname);
     int r = sys_delete(f->name, f->rrn);
     if (r < 0) file_error(f, "DELETE", r);

@@ -62,10 +62,14 @@ DSPSYSSTS
 SIGNOFF
 ```
 
-4. For a 5250 terminal, start the release's `run.sh` (it forwards port
+4. To try the compilers (C, COBOL, RPG and embedded SQL) in a source
+   tree, run `make cobol rpg sql` once (it downloads GnuCOBOL and GMP),
+   then `make run-languages`. That disk has the compilers and examples;
+   sign on and type `DSPSTMF try.txt` for what to type next.
+5. For a 5250 terminal, start the release's `run.sh` (it forwards port
    5250) and connect an emulator such as tn5250 to `127.0.0.1:5250`. In a
    source tree, see the website for the QEMU network options.
-5. To leave QEMU, press **Ctrl-A**, release the keys, then press **X**. Your
+6. To leave QEMU, press **Ctrl-A**, release the keys, then press **X**. Your
    objects, files and programs stay on the disk image for the next start.
 
 Building, the automated checks and how Open400i is put together are in the

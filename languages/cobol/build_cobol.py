@@ -78,6 +78,156 @@ def fetch(work, tarballs):
     return sources
 
 
+CALL_MARK = "/* Open400i: CALL of other programs */"
+CALL_HOOK = CALL_MARK + """
+#ifdef __OPEN400I__
+	if (module_type == COB_MODULE_TYPE_PROGRAM) {
+		extern void *cob_open400i_program (const char *);
+		func = cob_open400i_program (name);
+		if (func != NULL) {
+			insert (name, func, NULL, NULL, NULL, 1);
+			resolve_error = NULL;
+			return func;
+		}
+	}
+#endif
+"""
+CALL_ANCHOR = """#endif
+	snprintf (resolve_error_buff, (size_t)CALL_BUFF_MAX,
+		  "module '%s' not found", name);
+	set_resolve_error (module_type);
+	return NULL;
+}"""
+
+
+FILEIO_MARK = "/* Open400i: record files */"
+FILEIO_ANCHOR = """static const struct cob_fileio_funcs	*fileio_funcs[COB_ORG_MAX] = {
+	&sequential_funcs,
+	&lineseq_funcs,
+	&relative_funcs,
+	&indexed_funcs,
+	NULL
+};"""
+FILEIO_HOOK = FILEIO_MARK + """
+#ifdef __OPEN400I__
+extern int cob_open400i_is_record_file (const char *);
+extern int cob_open400i_open (cob_file *, char *, const enum cob_open_mode, const int);
+extern int cob_open400i_close (cob_file *, const int);
+extern int cob_open400i_start (cob_file *, const int, cob_field *);
+extern int cob_open400i_read (cob_file *, cob_field *, const int);
+extern int cob_open400i_read_next (cob_file *, const int);
+extern int cob_open400i_write (cob_file *, const int);
+extern int cob_open400i_rewrite (cob_file *, const int);
+extern int cob_open400i_delete (cob_file *);
+
+static const struct cob_fileio_funcs open400i_funcs = {
+	cob_open400i_open,
+	cob_open400i_close,
+	cob_open400i_start,
+	cob_open400i_read,
+	cob_open400i_read_next,
+	cob_open400i_write,
+	cob_open400i_rewrite,
+	cob_open400i_delete
+};
+
+/* SEQUENTIAL: a record file when the name is one, else a stream file. */
+static int
+open400i_seq_open (cob_file *f, char *filename, const enum cob_open_mode mode, const int sharing)
+{
+	if (cob_open400i_is_record_file (filename)) {
+		return cob_open400i_open (f, filename, mode, sharing);
+	}
+	return cob_file_open (f, filename, mode, sharing);
+}
+static int
+open400i_seq_close (cob_file *f, const int opt)
+{
+	return f->extfh_ptr ? cob_open400i_close (f, opt) : cob_file_close (f, opt);
+}
+static int
+open400i_seq_read (cob_file *f, const int opt)
+{
+	return f->extfh_ptr ? cob_open400i_read_next (f, opt) : sequential_read (f, opt);
+}
+static int
+open400i_seq_write (cob_file *f, const int opt)
+{
+	return f->extfh_ptr ? cob_open400i_write (f, opt) : sequential_write (f, opt);
+}
+static int
+open400i_seq_rewrite (cob_file *f, const int opt)
+{
+	return f->extfh_ptr ? cob_open400i_rewrite (f, opt) : sequential_rewrite (f, opt);
+}
+
+static const struct cob_fileio_funcs open400i_sequential_funcs = {
+	open400i_seq_open,
+	open400i_seq_close,
+	dummy_start,
+	dummy_read,
+	open400i_seq_read,
+	open400i_seq_write,
+	open400i_seq_rewrite,
+	dummy_delete
+};
+
+static const struct cob_fileio_funcs	*fileio_funcs[COB_ORG_MAX] = {
+	&open400i_sequential_funcs,
+	&lineseq_funcs,
+	&open400i_funcs,
+	&open400i_funcs,
+	NULL
+};
+#else
+"""
+
+
+def patch_fileio(cob_src):
+    """Sends INDEXED and RELATIVE files, and SEQUENTIAL files named like a
+    record file (LIB/FILE), to open400i_fileio.c. Marked, so a second run
+    leaves the file as it is."""
+    path = os.path.join(cob_src, "libcob", "fileio.c")
+    s = open(path).read()
+    if FILEIO_MARK in s:
+        return
+    if s.count(FILEIO_ANCHOR) != 1:
+        sys.exit("build_cobol: libcob/fileio.c is not the expected GnuCOBOL 3.2 file")
+    s = s.replace(FILEIO_ANCHOR, FILEIO_HOOK + FILEIO_ANCHOR + "\n#endif")
+    open(path, "w").write(s)
+
+
+TREE_MARK = "/* Open400i: INDEXED files are record files */"
+TREE_ANCHOR = "#if\t!defined (WITH_INDEX_EXTFH) && \\\n"
+
+
+def patch_tree(cob_src):
+    """cobc refuses ORGANIZATION INDEXED when libcob has no ISAM library;
+    on Open400i the record-file handler serves it. Marked like the others."""
+    path = os.path.join(cob_src, "cobc", "tree.c")
+    s = open(path).read()
+    if TREE_MARK in s:
+        return
+    if s.count(TREE_ANCHOR) != 1:
+        sys.exit("build_cobol: cobc/tree.c is not the expected GnuCOBOL 3.2 file")
+    s = s.replace(TREE_ANCHOR, TREE_MARK + "\n#if\t!defined (__OPEN400I__) && !defined (WITH_INDEX_EXTFH) && \\\n")
+    open(path, "w").write(s)
+
+
+def patch_call(cob_src):
+    """Lets libcob's CALL find an Open400i program (NAME.PGM) when no COBOL
+    module of that name is linked in; open400i_call.c runs it. The edit is
+    marked, so a second run leaves the file as it is."""
+    path = os.path.join(cob_src, "libcob", "call.c")
+    s = open(path).read()
+    if CALL_MARK in s:
+        return
+    if s.count(CALL_ANCHOR) != 1:
+        sys.exit("build_cobol: libcob/call.c is not the expected GnuCOBOL 3.2 file")
+    s = s.replace(CALL_ANCHOR, CALL_ANCHOR.replace("#endif\n", "#endif\n" + CALL_HOOK, 1))
+    open(path, "w").write(s)
+
+
 def compile_commands(build):
     """(directory, arguments, source, object) for each compile in make.log."""
     jobs, seen, cwd = [], set(), build
@@ -138,6 +288,9 @@ def main():
         tarballs = os.path.abspath(sys.argv[sys.argv.index("--tarballs") + 1])
     sources = fetch(work, tarballs)
     gmp_src, cob_src = sources["gmp"], sources["gnucobol"]
+    patch_call(cob_src)
+    patch_fileio(cob_src)
+    patch_tree(cob_src)
 
     # 1. The cross build (configure checks, generated GMP tables, the commands).
     gmp_gcc = os.path.join(work, "gmp-gcc")
@@ -176,6 +329,17 @@ def main():
     os.makedirs(os.path.join(out, "cobol"))
     all_gmp = os.path.join(gmp_occ, "libgmp-all.a")
     subprocess.run([occ, "-a", "-o", all_gmp] + sorted(o for v in gmp_objects.values() for o in v), check=True)
+    # Open400i's additions to libcob (CALL of programs, record files),
+    # compiled like call.c.
+    call_job = [j for j in compile_commands(cob_gcc) if j[2].endswith("call.c")][0]
+    for source in ("open400i_call.c", "open400i_fileio.c", "open400i_sql.c"):
+        bridge = os.path.join(cob_occ, source[:-2] + ".o")
+        r = subprocess.run([occ, "-c", "-o", bridge, "-I" + os.path.join(cob_occ, "config")] + call_job[1]
+                           + ["-I" + cob_src, "-I" + os.path.join(cob_src, "libcob"), os.path.join(HERE, source)],
+                           cwd=call_job[0], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"build_cobol: occ failed on {source}:\n{r.stderr or r.stdout}")
+        cob_objects["libcob"].append(bridge)
     libcob_objects = sorted(cob_objects["libcob"])
     libcob = os.path.join(out, "cobol", "libcob.a")
     subprocess.run([occ, "-a", "-o", libcob] + libcob_objects, check=True)

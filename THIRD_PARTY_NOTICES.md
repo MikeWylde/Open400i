@@ -28,10 +28,19 @@ changed. The license texts come with the sources (`COPYING*` files under
 
 A disk image that holds these programs may be shared only together with
 their license texts and with their source code, or a written offer of it
-(the GPL's terms). The unchanged sources are
+(the GPL's terms). The original sources are
 `https://ftp.gnu.org/gnu/gnucobol/gnucobol-3.2.tar.xz` and
 `https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz`; Open400i's build scripts
-that turn them into Open400i programs are in `languages/cobol/`. A COBOL
+that turn them into Open400i programs are in `languages/cobol/`. GMP is
+used unchanged. GnuCOBOL is changed in three places, each a marked block
+that `build_cobol.py` adds: `libcob/call.c`, so that `CALL` of a name with
+no COBOL module asks `languages/cobol/open400i_call.c` to run the Open400i
+program of that name; `libcob/fileio.c`, whose table of file handlers sends
+indexed, relative and record-file sequential files to
+`languages/cobol/open400i_fileio.c`; and `cobc/tree.c`, so that cobc
+accepts indexed files without an ISAM library. The three `open400i_*.c`
+files (`open400i_sql.c` runs embedded SQL, with `languages/sql/o4sql.h`)
+are Open400i code (MIT license) added to libcob.a. A COBOL
 program compiled inside Open400i links libcob and libgmp, so the LGPL
 applies to the copies of those libraries that it contains.
 

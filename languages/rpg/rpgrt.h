@@ -21,19 +21,30 @@ typedef struct {
 
 #define RPG_RECORD_MAX 128
 
+#define RPG_KEY_PARTS 8
+
 typedef struct {
-    const char *name;      /* record file, LIB/FILE */
+    const char *name;      /* record file, LIB/FILE (physical or logical) */
     const char *rpgname;   /* the name the program uses */
     int rcdlen;
-    int keylen;
+    int keylen;            /* 0: no key, the file is read in RRN order */
+    int nparts;            /* key fields, in key order: */
+    short keyoff[RPG_KEY_PARTS]; /* where each is in the record */
+    short keyplen[RPG_KEY_PARTS]; /* and its length */
     char rec[RPG_RECORD_MAX];
-    int rrn;               /* record read last (0: none) */
+    int rrn;               /* record read last; 0 before the first, RPG_AT_END after the last */
     int eof;
     int found;
-    int positioned;        /* 1 after SETLL: next READ starts at key */
-    char key[RPG_RECORD_MAX];
-    int keyset;            /* key holds the last key read (keyed reads) */
+    int equal;             /* %EQUAL: SETLL found the very key */
+    int pending;           /* SETLL/SETGT done; the next read starts there */
+    char pkey[RPG_RECORD_MAX]; /* SETLL/SETGT key, parts and length */
+    int pkeylen;
+    int pparts;
+    int prrn;              /* SETLL/SETGT record number (file without a key) */
+    char key[RPG_RECORD_MAX]; /* the key of the record read last */
 } RpgFile;
+
+#define RPG_AT_END 0x7fffffff
 
 extern int rpg_line;
 extern char rpg_inlr;
@@ -143,12 +154,35 @@ long long rpg_parm_num(int index, int scale);
 long long rpg_get_snum(const char *p, int length);
 void rpg_put_snum(char *p, int length, long long value, const char *name);
 void rpg_put_text(char *p, int length, RpgStr value);
+/* Keys are the key fields one after another, in key order; `parts` of
+ * them (keylen bytes) take part, which allows partial keys. */
 void rpg_f_read(RpgFile *f);
-void rpg_f_chain(RpgFile *f, const char *key);
-void rpg_f_setll(RpgFile *f, const char *key, int mode);
+void rpg_f_readp(RpgFile *f);
+void rpg_f_reade(RpgFile *f, const char *key, int keylen, int parts);
+void rpg_f_readpe(RpgFile *f, const char *key, int keylen, int parts);
+void rpg_f_chain(RpgFile *f, const char *key, int keylen, int parts);
+void rpg_f_chain_rrn(RpgFile *f, long long rrn);
+void rpg_f_setll(RpgFile *f, const char *key, int keylen, int parts, int mode);
+void rpg_f_setgt(RpgFile *f, const char *key, int keylen, int parts, int mode);
+void rpg_f_set_rrn(RpgFile *f, long long rrn, int greater);
 void rpg_f_write(RpgFile *f);
 void rpg_f_update(RpgFile *f);
-void rpg_f_delete(RpgFile *f, const char *key);
+void rpg_f_delete(RpgFile *f, const char *key, int keylen, int parts);
+
+/* Embedded SQL (the O4SQL statement, languages/sql): the inputs, one
+ * per ? in the statement, then the run, then the status and the values
+ * of the row read. */
+void rpg_sql_begin(void);
+void rpg_sql_num(long long value, int scale);
+void rpg_sql_text(RpgStr value);
+void rpg_sql_run(const char *header);
+long long rpg_sql_code(void);
+long long rpg_sql_rows(void);
+RpgStr rpg_sql_state(void);
+RpgStr rpg_sql_message(void);
+int rpg_sql_has_row(void);
+RpgStr rpg_sql_value(int i);
+long long rpg_sql_number(RpgStr text, int scale);
 
 #define RPG_SETLL_KEY 0
 #define RPG_SETLL_START 1
