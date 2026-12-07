@@ -1,0 +1,20 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. HELLO.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT      PIC 9(3) VALUE 0.
+       01 WS-TOTAL      PIC 9(7)V99 VALUE 0.
+       01 WS-PRICE      PIC 9(5)V99 VALUE 12.25.
+       01 WS-SHOW       PIC Z,ZZZ,ZZ9.99.
+       01 WS-NAME       PIC X(20) VALUE "Open400i".
+       PROCEDURE DIVISION.
+           DISPLAY "Hello from COBOL on " WS-NAME
+           PERFORM VARYING WS-COUNT FROM 1 BY 1 UNTIL WS-COUNT > 5
+               COMPUTE WS-TOTAL = WS-TOTAL + WS-PRICE * WS-COUNT
+           END-PERFORM
+           MOVE WS-TOTAL TO WS-SHOW
+           DISPLAY "Total: " WS-SHOW
+           COMPUTE WS-TOTAL = WS-TOTAL / 7
+           MOVE WS-TOTAL TO WS-SHOW
+           DISPLAY "Divided by 7: " WS-SHOW
+           STOP RUN.

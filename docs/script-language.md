@@ -31,7 +31,7 @@ the end.
 `SNDMSG TOUSR(profile|*ALL) text`, `CRTLIB`, `CRTOBJ`, `ADDLINE`, `DSPOBJ`, `DLTOBJ`,
 `DLTLIB`, `CHGOBJOWN`, `WRKOBJ`, `WRKLIB`, `SBMJOB SCRIPT library/name`,
 `SBMJOB program` (catalog name only), either one optionally followed by
-`TIMLMT(seconds)` (see the README's time-limit notes), and the statements
+`TIMLMT(seconds)` (see the time-limit notes in the documentation on the website), and the statements
 below. A
 submitted job is queued for the same profile and runs at a later `RUNJOB`,
 never inside the current job; a failed submit can be caught with
@@ -46,12 +46,17 @@ with exit status 1. Object commands report their own errors (for example
 | --- | --- |
 | `DCL VAR(&n) [TYPE(*CHAR)] [LEN(1-32)] [VALUE(text)]` | Text variable, default length 32, default value empty. |
 | `DCL VAR(&n) TYPE(*DEC) [LEN(1-9)] [VALUE(v)]` | Integer of up to LEN digits, default 9 digits and value 0. |
+| `DCL VAR(&n) TYPE(*DEC) LEN(digits places) [VALUE(v)]` | Number of up to 15 digits with `places` of them after the point (2026-12-06); results are cut, not rounded, to that many places. |
 | `DCL VAR(&n) TYPE(*LGL) [VALUE(v)]` | Logical: `'0'` (default) or `'1'`. A `VALUE` (in `DCL` or `CHGVAR`) may also be a condition, such as `&A *EQ abc`, stored as `'1'` or `'0'`. |
 | `CHGVAR VAR(&n) VALUE(v)` | Set a variable. For `*DEC`, `v` is an integer or `a op b` with `op` one of `+ - * /` (division truncates toward zero; dividing by zero is status 4). |
 | `CHGVAR VAR(&n) VALUE(a *CAT b ...)` | `*CHAR` only: join values. `*BCAT` trims the left side's trailing blanks and adds one blank; `*TCAT` only trims. Quoted operands are literal; word operands have variables substituted. |
 | `&n` anywhere in a later step | Replaced by the value before the step runs. |
 | `%LEN(&n)` / `%TRIM(&n)` anywhere in a step or value | The number of characters in the current value / the value without leading and trailing blanks. |
+| `SQL statement` | Runs a statement of the SQL subset (website documentation, "SQL"). A transaction begun in a job belongs to it and is rolled back when the job ends without `SQL COMMIT`; while another job or the console has one open, statements fail with "Another job has an SQL transaction open". A failed statement is a command failure (`MONMSG` can monitor it). |
+| `SNDRCVF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]` / `SNDF DSPF(lib/name)` | Show a display file (see the documentation on the website, "Screens") and read its input fields into their variables, one at a time or, with `MODE(*BLOCK)`, all at once (Tab / Shift-Tab move, Enter submits); `&k` gets `ENTER`, `F3` or `F12`; F7/F8 page an `SFL` list. `SNDF` only draws. A bad display file stops the job (status 4). |
+| `CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL)` | Who answers this job's inquiries: the operator, the inquiry's `DFT()`, or the system reply list first. |
 | `%DAYS(d1 d2)` / `%ADDDAYS(d n)` anywhere in a step or value | Days from date `d1` to `d2` (negative if earlier) / the date `n` days after `d`. Dates are `YYYY-MM-DD`; each argument is a variable or a literal. A bad date stops the job (status 4). |
+| `%SECS(t1 t2)` / `%ADDSECS(t n)` anywhere in a step or value | Seconds from timestamp `t1` to `t2` / the timestamp `n` seconds after `t`. Timestamps are `YYYY-MM-DD-HH.MM.SS`; a bad one stops the job (status 4). |
 | `%SCAN('text' &n)` or `%SCAN(&p &n)` anywhere in a step or value | Position (from 1) of the first `text` (or `&p`'s value) in `&n`'s value, or 0. |
 | `%SST(&n start length)` anywhere in a step or value | Replaced by `length` characters of `&n` starting at `start` (counted from 1). Outside the value: exit status 4. |
 | `GOTO CMDLBL(label)` or `GOTO label` | Continue at the first step with that label. |
@@ -64,7 +69,7 @@ with exit status 1. Object commands report their own errors (for example
 | `LEAVE` / `ITERATE` | Inside a loop (also as `THEN(LEAVE)`): jump past its `ENDDO` / on to its next pass. |
 | `SELECT` ... `ENDSELECT` | Holds `WHEN COND(c) THEN(step\|DO)` steps and an optional `OTHERWISE CMD(step\|DO)`. The first `WHEN` that holds runs (later ones are not evaluated); `OTHERWISE` runs if none did. |
 | `RTVJOBA [USER(&u)] [NBR(&n)]` | Copy the job's profile name / job number (plain digits) into declared variables. |
-| `DLYJOB DLY(seconds)` | Wait 1-60 seconds before the next step; the console waits with it. |
+| `DLYJOB DLY(seconds)` | Wait 1-60 seconds before the next step; the console waits with it (under `RUNJOB *ALL MAXACT(n)` the other active jobs run meanwhile). |
 | `RTVTIME [DATE(&d)] [TIME(&t)]` | Copy the current UTC date (`YYYY-MM-DD`, 10 characters) and time (`HH:MM:SS`, 8) into declared variables; stops the job if the clock is missing or a variable is too short. |
 | `CALL program` then `MONMSG` | A failing CALL followed by `MONMSG` does not stop the job. |
 | `RETURN` | End this script now, normally (also as `THEN(RETURN)`). In a called script, control and any `PARM` values go back to the caller; at the top level the job ends with status 0. |
@@ -89,7 +94,7 @@ exist only while their job runs.
 ## Record files
 
 `RTVRCD FILE(library/file) RRN(n) VAR(&name)` copies record n of a record
-file (see the README), without trailing blanks, into a `*CHAR` variable.
+file (see the documentation on the website), without trailing blanks, into a `*CHAR` variable.
 For a keyed file, `KEY(value)` instead of `RRN(n)` finds the record with
 that key (blank-padded to the key length); "Key not found." is a command
 failure like a missing RRN. `KEYGT(value)` reads the record with the next
@@ -207,8 +212,11 @@ failures, and the console shows only the text, not the ID.
 ## Data queues
 
 `RCVDTAQ DTAQ(library/name) VAR(&name)` removes the oldest entry of a data
-queue (see the README) and stores it in a `*CHAR` variable. An empty queue
-is a command failure ("Data queue is empty."); nothing waits. `CRTDTAQ`,
+queue (see the documentation on the website) and stores it in a `*CHAR` variable. An empty queue
+is a command failure ("Data queue is empty."). `WAIT(seconds)` (1-60,
+2026-12-06) looks again every 50 ms first; under `RUNJOB *ALL MAXACT(n)`
+the other active jobs run while it waits, so a job started with it can
+send the entry. `CRTDTAQ`,
 `SNDDTAQ`, `DSPDTAQ` and `CLRDTAQ` work as script steps, so one job can
 leave work for a later one:
 
@@ -272,13 +280,15 @@ nothing here has been checked against a real IBM i system.
   continuation characters and a 95-character limit. Keywords such as `VAR(`,
   `VALUE(`, `COND(`, `THEN(`, `CMD(` and `CMDLBL(` are recognised, but
   positional parameters, prompting, and most other keywords are not.
-- **Data types.** Only text (`*CHAR`, up to 32) and integer (`*DEC`, up to 9
-  digits, no decimal positions) and `*LGL` (`'0'`/`'1'`). No `*INT`,
-  `*UINT`, packed decimal storage, or based/defined variables.
+- **Data types.** Only text (`*CHAR`, up to 32), `*DEC` (integers of up to
+  9 digits, or `LEN(digits places)` up to 15 digits with decimal places,
+  kept as decimal text) and `*LGL` (`'0'`/`'1'`). No `*INT`, `*UINT`,
+  packed BCD storage, or based/defined variables.
 - **Expressions.** `*CAT`, `*BCAT` and `*TCAT` exist only in a `*CHAR`
   `CHGVAR` (or `DCL`) value, and `+ - * /` only for one pair of `*DEC`
   operands. The only built-in functions are `%SST`, `%LEN`, `%TRIM`,
-  `%SCAN`, `%DAYS` and `%ADDDAYS` (dates as `YYYY-MM-DD` only); they take variables (`%SST` also two plain integers, `%SCAN` a
+  `%SCAN`, `%DAYS`, `%ADDDAYS`, `%SECS` and `%ADDSECS` (dates as
+  `YYYY-MM-DD` and timestamps as `YYYY-MM-DD-HH.MM.SS` only); they take variables (`%SST` also two plain integers, `%SCAN` a
   quoted pattern without `''`), not expressions, and `%SCAN` has no start
   position argument.
   `%SST` cannot be assigned to as `CHGVAR VAR(%SST(...))` can in CL,
@@ -305,13 +315,13 @@ nothing here has been checked against a real IBM i system.
   leading zeros, any type that holds them), and there is no `JOB`, `TYPE`,
   or other job attribute.
 - **DLYJOB** takes only `DLY`, from 1 to 60 seconds (no `RSMTIME`).
-  Open400i runs one job at a time, so a delay holds the whole console,
-  not just the job.
+  A delay holds the console; only jobs started together by
+  `RUNJOB *ALL MAXACT(n)` run meanwhile (one step at a time, in turn).
 - **RTVTIME** is Open400i's own step, not a CL command. CL reads the date
   and time through system values and job attributes, in job-defined
   formats and the local time zone. Here there is one fixed format, always
   UTC, and no system values.
-- **Commands.** The commands are Open400i's own (see the README); they only
+- **Commands.** The commands are Open400i's own (see the documentation on the website); they only
   share names with IBM i commands and do not accept their parameters or
   behave like them.
 - **Variables in messages.** `&name` is replaced everywhere in a step,

@@ -11,6 +11,7 @@
 
 #include "open400i.h"
 #include "open400i_abi.h"
+#include "open400i_qr.h"
 
 /* Write one big-endian packed word to the pSeries virtual terminal. */
 static void console_write_word(uint64_t packed_word, uint64_t length)
@@ -38,6 +39,11 @@ static uint8_t console_capture[CONSOLE_CAPTURE_BYTES];
 static uint32_t console_capture_length;
 static int console_capture_active;
 static int console_capture_truncated;
+/* Work-with lists catch a list command's output here (see work_parse). */
+#define WORK_CAPTURE_BYTES 8192U
+static char work_capture[WORK_CAPTURE_BYTES];
+static uint32_t work_capture_length;
+static int work_capture_on;
 
 /* Write an arbitrary byte string by packing up to eight bytes per hcall. */
 void console_write_bytes(const char *bytes, uint64_t length)
@@ -51,6 +57,14 @@ void console_write_bytes(const char *bytes, uint64_t length)
             console_capture[console_capture_length++] = (uint8_t)bytes[i];
         }
     }
+    if (work_capture_on) {
+        for (uint64_t i = 0; i < length && work_capture_length < WORK_CAPTURE_BYTES; ++i)
+            work_capture[work_capture_length++] = bytes[i];
+    }
+    /* A remote console (kernel/net.c, TCP port 23) sees the same output,
+     * and the screen model of 5250 sessions (kernel/tn5250.c) follows it. */
+    net_remote_write(bytes, length);
+    tn5250_output(bytes, length);
     while (length != 0) {
         uint64_t packed = 0;
         uint64_t count = length < 8 ? length : 8;
@@ -63,8 +77,72 @@ void console_write_bytes(const char *bytes, uint64_t length)
 }
 
 /* Poll one character from the pSeries virtual terminal. */
+static void console_remote_event(int event, const uint8_t ip[4]);
+
+/*
+ * Console lock (security review N1, 2026-12-06): the remote console and
+ * 5250 sessions share the one console session. When a connection arrives
+ * while a profile is signed on, the session is locked until someone (on
+ * either side) types that profile's password.
+ */
+static int console_session_profile = -1; /* signed-on profile index */
+static int console_lock_pending;
+static int console_locking;
+static void console_unlock(void);
+
+/* Sign-on display and menus (see menu_run below). */
+static int signon_waiting;   /* the profile prompt is waiting for input */
+static int signon_redraw;    /* a 5250 session arrived: show the sign-on display */
+static int menu_active;      /* the command loop shows menus */
+static void signon_screen(void);
+static uint32_t signon_displays; /* sign-on displays shown since the last sign-on */
+
+static void console_remote_events(void)
+{
+    uint8_t ip[4];
+    int events = net_remote_event(ip);
+    for (int bit = 2; bit >= 1; --bit) {
+        if ((events & bit) != 0) console_remote_event(bit, ip);
+    }
+}
+
+static void console_remote_event(int event, const uint8_t ip[4])
+{
+    char text[64];
+    static const char connected[] = "\nRemote console connected from ";
+    static const char closed[] = "\nRemote console closed by ";
+    const char *lead = event == 1 ? connected : closed;
+    uint32_t length = 0;
+    while (lead[length] != '\0') {
+        text[length] = lead[length];
+        ++length;
+    }
+    for (uint32_t i = 0; i < 4U; ++i) {
+        if (i != 0) text[length++] = '.';
+        uint32_t value = ip[i];
+        if (value >= 100U) text[length++] = (char)('0' + value / 100U);
+        if (value >= 10U) text[length++] = (char)('0' + value / 10U % 10U);
+        text[length++] = (char)('0' + value % 10U);
+    }
+    static const char shared[] = " (it shares this console).\n";
+    static const char ended[] = ".\n";
+    const char *tail = event == 1 ? shared : ended;
+    for (uint32_t i = 0; tail[i] != '\0'; ++i) text[length++] = tail[i];
+    console_write_bytes(text, length);
+    if (event == 1 && console_session_profile >= 0) console_lock_pending = 1;
+    if (event == 1 && console_session_profile < 0 && signon_waiting) signon_redraw = 1;
+}
+
 static int console_read_char(uint8_t *character)
 {
+    net_poll(); /* the network is polled, not interrupt driven */
+    console_remote_events();
+    if (console_lock_pending && !console_locking) console_unlock();
+    if (signon_redraw && signon_waiting && net_remote_mode() == 2) {
+        signon_redraw = 0;
+        *character = 0x12U; /* ends the profile prompt (see console_read_command) */
+        return 1;
+    }
     register uint64_t r3 __asm__("r3") = 0x54; /* H_GET_TERM_CHAR */
     register uint64_t r4 __asm__("r4") = OPEN400I_VTY_REG;
     register uint64_t r5 __asm__("r5") = 0;
@@ -75,7 +153,7 @@ static int console_read_char(uint8_t *character)
                      :
                      : "memory", "r0", "r8", "r9", "r10", "r11", "r12",
                        "cr0", "ctr", "xer", "lr");
-    if ((long)r3 != 0 || r4 == 0) return 0;
+    if ((long)r3 != 0 || r4 == 0) return net_remote_read(character);
     /* Read the first byte as the original one-key menu did. The host test
      * driver paces line input so the firmware exposes one byte per poll. */
     *character = (uint8_t)(r5 >> 56);
@@ -85,6 +163,7 @@ static int console_read_char(uint8_t *character)
 static uint32_t console_read_line(char *output, uint32_t capacity)
 {
     if (capacity < 2U) return 0;
+    tn5250_hint_masked(1); /* a 5250 session gets a non-display field */
     uint32_t length = 0;
     for (;;) {
         uint8_t character = 0;
@@ -116,12 +195,18 @@ static uint32_t console_read_line(char *output, uint32_t capacity)
 static uint32_t console_read_command(char *output, uint32_t capacity)
 {
     if (capacity < 2U) return 0;
+    tn5250_hint_masked(0);
     uint32_t length = 0;
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
             __asm__ volatile("or 27,27,27" ::: "memory");
             continue;
+        }
+        if (character == 0x12U && signon_waiting) {
+            output[0] = (char)0x12;
+            output[1] = '\0';
+            return 1;
         }
         if (character == '\r' || character == '\n') {
             if (length == 0) continue;
@@ -147,6 +232,7 @@ static uint32_t console_read_command(char *output, uint32_t capacity)
 static uint32_t console_read_reply(char *output, uint32_t capacity)
 {
     if (capacity < 2U) return 0;
+    tn5250_hint_masked(0);
     uint32_t length = 0;
     for (;;) {
         uint8_t character = 0;
@@ -188,6 +274,25 @@ static void console_clear_bytes(char *buffer, uint32_t length)
 static void console_write_hex32(uint32_t value);
 static void console_write_u32(uint32_t value);
 static void console_write_text(const char *text);
+
+/*
+ * Security review A1 (2026-12-06): administrators are never disabled by bad
+ * passwords, so each failure in a row waits 1, 2, 4, 8, 16, then 30 seconds
+ * before the next try. The network keeps being polled meanwhile.
+ */
+static void signon_failure_delay(uint32_t index)
+{
+    const struct open400i_user_profile *profile = profile_store_get(index);
+    if (profile == 0 || (profile->flags & OPEN400I_PROFILE_SECADM) == 0U) return;
+    uint32_t failures = profile->failed_signons;
+    if (failures == 0) return;
+    uint32_t seconds = failures > 5U ? 30U : 1U << (failures - 1U);
+    console_write_text("Next try allowed in ");
+    console_write_u32(seconds);
+    console_write_text(" s.\n");
+    uint64_t end = console_timebase() + (uint64_t)seconds * open400i_timebase_hz;
+    while (console_timebase() < end) net_poll();
+}
 
 /*
  * Message IDs for command failures (2026-12-06). Each failure message a
@@ -249,6 +354,23 @@ static void message_id_format(uint32_t id, char out[7])
     out[4] = (char)('0' + (id / 100U) % 10U);
     out[5] = (char)('0' + (id / 10U) % 10U);
     out[6] = (char)('0' + id % 10U);
+}
+
+/*
+ * Severity of a failure class (2026-12-06), shown by DSPMSGD and returned
+ * by RCVMSG SEV(&v): 20 a condition a script often expects (already
+ * exists, no such record), 30 a usage, lookup or CALL failure, 40
+ * authority, damage or a full table, 50 a storage error. Unlike IBM i the
+ * severity is fixed per class and nothing (no job LOG level, no SBMJOB
+ * end severity) acts on it yet.
+ */
+static uint32_t message_severity(uint32_t id)
+{
+    if (id == OPEN400I_MSG_EXISTS || id == OPEN400I_MSG_NODATA) return 20U;
+    if (id == OPEN400I_MSG_AUTH || id == OPEN400I_MSG_FULL || id == OPEN400I_MSG_DAMAGED)
+        return 40U;
+    if (id == OPEN400I_MSG_STORAGE) return 50U;
+    return 30U;
 }
 
 /* Security audit events (SYSTEM/AUDIT); the codes are stored on disk. */
@@ -324,6 +446,36 @@ static int clock_read(struct clock_time *now)
     now->minute = args[8];
     now->second = args[9];
     return 1;
+}
+
+/* Days since 1970-01-01 of a Gregorian date (month 1-12). */
+static int64_t clock_days_from_civil(int64_t year, int64_t month, int64_t day)
+{
+    year -= month <= 2 ? 1 : 0;
+    int64_t era = (year >= 0 ? year : year - 399) / 400;
+    int64_t year_of_era = year - era * 400;
+    int64_t day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    return era * 146097 + day_of_era - 719468;
+}
+
+/* The CLOCK system call's wall clock: seconds since 1970-01-01 UTC, or -19. */
+/*
+ * INPUT system call (2026-12-07): "Input> " and one line, empty allowed.
+ * The program's own prompt is ordinary output written before the call.
+ */
+uint32_t open400i_console_input(char *output, uint32_t capacity)
+{
+    console_write_text("Input> ");
+    return console_read_reply(output, capacity);
+}
+
+int64_t open400i_clock_unix_seconds(void)
+{
+    struct clock_time now;
+    if (!clock_read(&now)) return -19;
+    return clock_days_from_civil(now.year, now.month, now.day) * 86400 +
+           (int64_t)now.hour * 3600 + (int64_t)now.minute * 60 + (int64_t)now.second;
 }
 
 static void clock_two_digits(char *out, uint32_t value)
@@ -1580,6 +1732,7 @@ static const struct open400i_user_profile *boot_menu_select_profile(void)
     static const char heading[] =
         "Open400i training profiles\n";
     for (;;) {
+        if (tn5250_active()) signon_screen(); /* hands its fields over as typed lines */
         console_write_bytes(heading, sizeof(heading) - 1U);
         uint32_t count = profile_store_count();
         for (uint32_t i = 0; i < count; ++i) {
@@ -1604,7 +1757,10 @@ static const struct open400i_user_profile *boot_menu_select_profile(void)
              * shortcut stays for quick use and for the scripted checks.
              */
             char entry[12];
+            signon_waiting = 1;
             (void)console_read_command(entry, sizeof(entry));
+            signon_waiting = 0;
+            if (entry[0] == (char)0x12) break; /* a 5250 session: its display */
             int found = -1;
             if (entry[0] >= '1' && entry[0] < (char)('1' + count) &&
                 entry[1] == '\0')
@@ -1687,6 +1843,7 @@ static const struct open400i_user_profile *boot_menu_select_profile(void)
                         } else if (lock < 0) {
                             console_write_text("Could not record failed sign-on.\n");
                         }
+                        signon_failure_delay(index);
                         break;
                     }
                     if (profile_store_record_signon(index, 1) < 0)
@@ -1698,6 +1855,9 @@ static const struct open400i_user_profile *boot_menu_select_profile(void)
                 }
                 for (uint32_t i = 0; i < sizeof(password); ++i) password[i] = 0;
                 audit_record(AUDIT_EVENT_SIGNON, profile->user_id, 0, 0U);
+                console_session_profile = (int)index;
+                menu_active = tn5250_active();
+                signon_displays = 0;
                 /* Re-fetch: the table entry is stable, but be explicit. */
                 return profile_store_get(index);
             }
@@ -1705,6 +1865,44 @@ static const struct open400i_user_profile *boot_menu_select_profile(void)
             break;
         }
     }
+}
+
+/* Asks for the signed-on profile's password until it is given. */
+static void console_unlock(void)
+{
+    console_locking = 1;
+    uint32_t index = (uint32_t)console_session_profile;
+    const struct open400i_user_profile *profile = profile_store_get(index);
+    int previous = tn5250_hint_masked(1);
+    char password[65];
+    for (;;) {
+        console_lock_pending = 0;
+        console_write_text("Console locked: a remote connection arrived while ");
+        console_write_text(profile->name);
+        console_write_text(" is signed on.\nPassword: ");
+        uint32_t length = console_read_line(password, sizeof(password));
+        int good = profile_store_authenticate(index, password, length);
+        console_clear_bytes(password, sizeof(password));
+        if (good) break;
+        console_write_bytes("Invalid password.\n", 18);
+        audit_record(AUDIT_EVENT_SIGNON_FAILED, 0U, profile->name, profile->user_id);
+        int lock = profile_store_record_signon(index, 0);
+        if (lock > 0) {
+            /* A non-administrator is now disabled: end the session. */
+            console_write_text("Profile disabled after repeated invalid passwords.\n");
+            audit_record(AUDIT_EVENT_LOCKED, 0U, profile->name, profile->user_id);
+            vscsi_close();
+            console_write_text("Boot halted: the session ended.\n");
+            net_remote_close();
+            net_close();
+            for (;;) __asm__ volatile("" ::: "memory");
+        }
+        signon_failure_delay(index);
+    }
+    (void)profile_store_record_signon(index, 1);
+    console_write_text("Console unlocked.\n");
+    tn5250_hint_masked(previous);
+    console_locking = 0;
 }
 
 static int command_equals(const char *left, const char *right)
@@ -3535,6 +3733,7 @@ static char script_preset_value[4][33];
 static uint32_t script_preset_length[4];
 static uint32_t script_preset_limit[4];
 static uint8_t script_preset_decimal[4];
+static uint8_t script_preset_scale[4];
 static int script_call_script(uint32_t user_id, const char *arguments,
                               const struct open400i_program_entry *programs,
                               uint32_t program_count);
@@ -3567,6 +3766,7 @@ static int record_file_command(const char *command, const char **arguments)
     if ((*arguments = command_argument(command, "SAVLIB")) != 0) return 16;
     if ((*arguments = command_argument(command, "RSTLIB")) != 0) return 17;
     if ((*arguments = command_argument(command, "DSPSAVF")) != 0) return 18;
+    if ((*arguments = command_argument(command, "SQL")) != 0) return 19;
     return -1;
 }
 
@@ -3715,6 +3915,8 @@ static char script_var_values[SCRIPT_VAR_MAX][SCRIPT_VAR_VALUE_BYTES];
 static uint32_t script_var_lengths[SCRIPT_VAR_MAX];
 static uint32_t script_var_limits[SCRIPT_VAR_MAX];   /* LEN: characters or digits */
 static uint8_t script_var_decimal[SCRIPT_VAR_MAX];   /* 1 *DEC, 2 *LGL, 0 *CHAR */
+/* Decimal places of a *DEC declared LEN(digits places) (2026-12-06). */
+static uint8_t script_var_scale[SCRIPT_VAR_MAX];
 
 /*
  * Parses an optionally signed decimal integer of 1-9 digits (the whole text).
@@ -3808,6 +4010,74 @@ static int script_decimal_expression(const char *text, int32_t *result)
     if (wide >= 1000000000 || wide <= -1000000000) wide = 1000000000;
     *result = (int32_t)wide;
     return 1;
+}
+
+/*
+ * A *DEC value with decimal places (2026-12-06): "a" or "a op b" (op one of
+ * + - * /), operands with or without a decimal point, computed exactly and
+ * cut (not rounded) to `scale` places. Writes the text to out. Returns 1,
+ * 0 if malformed, or -1 after printing why (division by zero, too many
+ * digits for LEN).
+ */
+static int script_fixed_expression(const char *text, uint32_t digits, uint32_t scale,
+                                   char *out, uint32_t *out_length)
+{
+    char left[40], op[4], right[40];
+    uint32_t n = 0;
+    while (*text == ' ') ++text;
+    while (*text != ' ' && *text != '\0') {
+        if (n + 1U >= sizeof(left)) return 0;
+        left[n++] = *text++;
+    }
+    left[n] = '\0';
+    struct open400i_decimal a, b, result;
+    if (!open400i_decimal_parse(left, &a)) return 0;
+    while (*text == ' ') ++text;
+    if (*text == '\0') {
+        result.magnitude = a.magnitude; /* no struct copies in the kernel */
+        result.scale = a.scale;
+        result.negative = a.negative;
+    } else {
+        n = 0;
+        while (*text != ' ' && *text != '\0') {
+            if (n + 1U >= sizeof(op)) return 0;
+            op[n++] = *text++;
+        }
+        op[n] = '\0';
+        while (*text == ' ') ++text;
+        n = 0;
+        while (*text != ' ' && *text != '\0') {
+            if (n + 1U >= sizeof(right)) return 0;
+            right[n++] = *text++;
+        }
+        right[n] = '\0';
+        while (*text == ' ') ++text;
+        if (*text != '\0' || op[1] != '\0' || !open400i_decimal_parse(right, &b)) return 0;
+        int done = open400i_decimal_operate(&a, op[0], &b, scale, &result);
+        if (done < 0) {
+            console_write_text("Division by zero.\n");
+            return -1;
+        }
+        if (done == 0 && op[0] != '+' && op[0] != '-' && op[0] != '*' && op[0] != '/')
+            return 0;
+        if (done == 0) {
+            console_write_text("Result has more digits than LEN.\n");
+            return -1;
+        }
+    }
+    if (!open400i_decimal_fit(&result, digits, scale)) {
+        console_write_text("Result has more digits than LEN.\n");
+        return -1;
+    }
+    *out_length = open400i_decimal_format(&result, out);
+    return 1;
+}
+
+static int script_has_point(const char *text)
+{
+    for (; *text != '\0'; ++text)
+        if (*text == '.') return 1;
+    return 0;
 }
 static uint32_t script_var_count;
 
@@ -3988,14 +4258,23 @@ static int script_is_scan(const char *text)
 }
 
 /*
- * %DAYS( or %ADDDAYS( at text (any case)? Returns 1 or 2 and sets *prefix
- * to the length of the name and its parenthesis, else 0 (2026-12-06).
+ * %DAYS(, %ADDDAYS(, %SECS( or %ADDSECS( at text (any case)? Returns 1, 2,
+ * 3 or 4 and sets *prefix to the length of the name and its parenthesis,
+ * else 0 (2026-12-06).
  */
 static int script_is_date_function(const char *text, uint32_t *prefix)
 {
     static const char days[] = "%DAYS(";
     static const char add[] = "%ADDDAYS(";
+    static const char secs[] = "%SECS(";
+    static const char add_secs[] = "%ADDSECS(";
     uint32_t n = 0;
+    while (n < 6U && script_upper(text[n]) == secs[n]) ++n;
+    if (n == 6U) { *prefix = 6U; return 3; }
+    n = 0;
+    while (n < 9U && script_upper(text[n]) == add_secs[n]) ++n;
+    if (n == 9U) { *prefix = 9U; return 4; }
+    n = 0;
     while (n < 6U && script_upper(text[n]) == days[n]) ++n;
     if (n == 6U) { *prefix = 6U; return 1; }
     n = 0;
@@ -4004,7 +4283,8 @@ static int script_is_date_function(const char *text, uint32_t *prefix)
     return 0;
 }
 
-/* Any built-in function call (%SST, %LEN, %TRIM, %SCAN, %DAYS, %ADDDAYS)? */
+/* Any built-in function call (%SST, %LEN, %TRIM, %SCAN, %DAYS, %ADDDAYS,
+ * %SECS, %ADDSECS)? */
 static int script_is_function(const char *text)
 {
     uint32_t prefix = 0;
@@ -4118,10 +4398,10 @@ malformed:
 
 /*
  * One argument of a date function at text[*i]: a variable's value or a
- * word (up to a blank or ')'). Copies at most 15 characters; returns the
+ * word (up to a blank or ')'). Copies at most 19 characters; returns the
  * length, or -1 (reason printed) for an undeclared variable or nothing.
  */
-static int script_date_argument(const char *text, uint32_t *i, char out[16])
+static int script_date_argument(const char *text, uint32_t *i, char out[20])
 {
     while (text[*i] == ' ') ++*i;
     uint32_t length = 0;
@@ -4131,11 +4411,11 @@ static int script_date_argument(const char *text, uint32_t *i, char out[16])
         uint32_t from = 0, to = script_var_lengths[index];
         while (from < to && script_var_values[index][from] == ' ') ++from;
         while (to > from && script_var_values[index][to - 1U] == ' ') --to;
-        if (to - from > 15U) return -2;
+        if (to - from > 19U) return -2;
         for (uint32_t n = from; n < to; ++n) out[length++] = script_var_values[index][n];
     } else {
         while (text[*i] != ' ' && text[*i] != ')' && text[*i] != '\0') {
-            if (length == 15U) return -2;
+            if (length == 19U) return -2;
             out[length++] = text[(*i)++];
         }
     }
@@ -4149,11 +4429,14 @@ static int script_date_argument(const char *text, uint32_t *i, char out[16])
  * YYYY-MM-DD; each argument is a variable or a literal. Writes the result
  * to out (digits or a date) and returns the characters consumed, or 0
  * after printing why (2026-12-06).
+ * %SECS(a b): the seconds from timestamp a to timestamp b; %ADDSECS(t n):
+ * the timestamp n seconds after t. Timestamps are YYYY-MM-DD-HH.MM.SS
+ * (2026-12-06); results must fit in -2147483648..2147483647 seconds.
  */
 static uint32_t script_parse_date_function(const char *text, int which, uint32_t prefix,
-                                           char out[12], uint32_t *out_length)
+                                           char out[20], uint32_t *out_length)
 {
-    char first[16], second[16];
+    char first[20], second[20];
     uint32_t i = prefix;
     int a = script_date_argument(text, &i, first);
     if (a == -1) return 0;
@@ -4162,6 +4445,39 @@ static uint32_t script_parse_date_function(const char *text, int which, uint32_t
     if (b == -1) return 0;
     while (text[i] == ' ') ++i;
     if (b < 0 || text[i] != ')') goto malformed;
+    if (which >= 3) {
+        int64_t start = 0, end = 0;
+        if (a != 19 || !open400i_timestamp_parse(first, &start)) {
+            console_failure(OPEN400I_MSG_INPUT, "Not a timestamp (YYYY-MM-DD-HH.MM.SS): ");
+            console_write_text(first);
+            console_write_text("\n");
+            return 0;
+        }
+        if (which == 3) {
+            if (b != 19 || !open400i_timestamp_parse(second, &end)) {
+                console_failure(OPEN400I_MSG_INPUT, "Not a timestamp (YYYY-MM-DD-HH.MM.SS): ");
+                console_write_text(second);
+                console_write_text("\n");
+                return 0;
+            }
+            int64_t difference = end - start;
+            if (difference > 2147483647LL || difference < -2147483647LL - 1LL) {
+                console_failure(OPEN400I_MSG_INPUT, "%SECS: the timestamps are more than 68 years apart.\n");
+                return 0;
+            }
+            *out_length = script_format_integer((int32_t)difference, out);
+        } else {
+            int32_t count = 0;
+            if (!script_parse_integer(second, &count) ||
+                !open400i_timestamp_format(start + count, out)) {
+                console_failure(OPEN400I_MSG_INPUT,
+                                "%ADDSECS needs a whole number of seconds within 0001-01-01..9999-12-31.\n");
+                return 0;
+            }
+            *out_length = 19U;
+        }
+        return i + 1U;
+    }
     int32_t from = 0;
     if (a != 10 || !open400i_date_parse(first, &from)) {
         console_failure(OPEN400I_MSG_INPUT, "Not a date (YYYY-MM-DD): ");
@@ -4190,7 +4506,7 @@ static uint32_t script_parse_date_function(const char *text, int which, uint32_t
     }
     return i + 1U;
 malformed:
-    console_failure(OPEN400I_MSG_INPUT, "Usage: %DAYS(date date) or %ADDDAYS(date days)\n");
+    console_failure(OPEN400I_MSG_INPUT, "Usage: %DAYS(date date), %ADDDAYS(date days), %SECS(ts ts) or %ADDSECS(ts secs)\n");
     return 0;
 }
 
@@ -4201,7 +4517,7 @@ static int script_substitute(const char *text, char out[96])
         uint32_t date_prefix = 0;
         int date_function = script_is_date_function(text + i, &date_prefix);
         if (date_function != 0) {
-            char result[12];
+            char result[20];
             uint32_t result_length = 0;
             uint32_t used = script_parse_date_function(text + i, date_function, date_prefix,
                                                        result, &result_length);
@@ -4470,6 +4786,7 @@ static int script_variable_step(const char *line)
     while (value[value_length] != '\0') ++value_length;
     int index = script_var_find(name, name_length);
     uint32_t limit;
+    uint32_t places = 0;
     int decimal;
     if (declare) {
         char option[16];
@@ -4483,9 +4800,32 @@ static int script_variable_step(const char *line)
             console_failure(OPEN400I_MSG_INPUT, "TYPE must be *CHAR, *DEC or *LGL.\n");
             return -1;
         }
-        /* *CHAR: LEN 1-32 (default 32); *DEC: 1-9 digits (default 9); *LGL: 1. */
+        /* *CHAR: LEN 1-32 (default 32); *DEC: 1-9 digits (default 9), or
+         * LEN(digits places) with up to 15 digits; *LGL: 1. */
         limit = decimal == 1 ? 9U : decimal == 2 ? 1U : SCRIPT_VAR_VALUE_BYTES - 1U;
         option_length = script_keyword_value(arguments, "LEN", option, sizeof(option));
+        if (decimal == 1 && option_length > 0) {
+            uint32_t space = 0;
+            while (option[space] != '\0' && option[space] != ' ') ++space;
+            if (option[space] == ' ') {
+                option[space] = '\0';
+                const char *after = option + space + 1U;
+                while (*after == ' ') ++after;
+                uint32_t value = 0, count = 0;
+                while (after[count] >= '0' && after[count] <= '9' && count < 3U)
+                    value = value * 10U + (uint32_t)(after[count++] - '0');
+                uint32_t declared = 0;
+                if (count == 0 || after[count] != '\0' || !parse_job_id(option, &declared) ||
+                    declared == 0 || declared > OPEN400I_DECIMAL_MAX_DIGITS ||
+                    value > declared) {
+                    console_write_text("LEN(digits places) for *DEC: 1-15 digits, 0 to that many places.\n");
+                    return -1;
+                }
+                places = value;
+                option_length = -1;
+                limit = declared;
+            }
+        }
         if (option_length >= 0 || option_length == -2) {
             uint32_t declared = 0;
             if (option_length == -2 || !parse_job_id(option, &declared) ||
@@ -4519,6 +4859,7 @@ static int script_variable_step(const char *line)
         }
         limit = script_var_limits[index];
         decimal = script_var_decimal[index];
+        places = script_var_scale[index];
     }
     if (!decimal && raw_length > 0 && !value_quoted) {
         int joined = script_concatenate(raw, value);
@@ -4539,6 +4880,14 @@ static int script_variable_step(const char *line)
             value[0] = truth ? '1' : '0';
             value[1] = '\0';
             value_length = 1;
+        }
+    } else if (decimal && (places != 0 || script_has_point(value))) {
+        /* Decimal places (2026-12-06): exact, cut to the variable's places. */
+        int computed = script_fixed_expression(value, limit, places, value, &value_length);
+        if (computed <= 0) {
+            if (computed == 0)
+                console_failure(OPEN400I_MSG_INPUT, "A *DEC value must be a number or a + - * / b.\n");
+            return -1;
         }
     } else if (decimal) {
         int32_t number = 0;
@@ -4565,6 +4914,7 @@ static int script_variable_step(const char *line)
             script_var_names[index][n] = name[n];
         script_var_limits[index] = limit;
         script_var_decimal[index] = (uint8_t)decimal;
+        script_var_scale[index] = (uint8_t)places;
     }
     for (uint32_t n = 0; n < value_length; ++n)
         script_var_values[index][n] = value[n];
@@ -4607,6 +4957,8 @@ static int script_store_reference(const char *reference, const char *text,
  * Stores text in the variable named by keyword (as KEYWORD(&name)) in
  * arguments. Returns 1 if stored, 0 if the keyword is absent, -1 on error.
  */
+static int script_store_index(uint32_t index, const char *text, uint32_t text_length);
+
 static int script_store_keyword(const char *arguments, const char *keyword,
                                 const char *text, uint32_t text_length)
 {
@@ -4621,9 +4973,32 @@ static int script_store_keyword(const char *arguments, const char *keyword,
         console_failure(OPEN400I_MSG_INPUT, "() needs a declared variable.\n");
         return -1;
     }
+    return script_store_index((uint32_t)index, text, text_length);
+}
+
+/* Stores text in variable `index` with the type and length checks of
+ * script_store_keyword(): 1, or -1 after printing why. */
+static int script_store_index(uint32_t index, const char *text, uint32_t text_length)
+{
     /* A *DEC variable's LEN counts digits, so a leading '-' is extra. */
     uint32_t sign = script_var_decimal[index] == 1U && text_length != 0 && text[0] == '-';
-    if (script_var_decimal[index] != 0U) {
+    char scaled[48];
+    if (script_var_decimal[index] == 1U && script_var_scale[index] != 0U) {
+        /* LEN(digits places): any number that fits, cut to the places. */
+        char copy[SCRIPT_VAR_VALUE_BYTES];
+        uint32_t n = 0;
+        for (; n < text_length && n + 1U < sizeof(copy); ++n) copy[n] = text[n];
+        copy[n] = '\0';
+        struct open400i_decimal number;
+        if (n != text_length || !open400i_decimal_parse(copy, &number) ||
+            !open400i_decimal_fit(&number, script_var_limits[index], script_var_scale[index])) {
+            console_write_text("Value is not a number that fits the *DEC variable's LEN.\n");
+            return -1;
+        }
+        text_length = open400i_decimal_format(&number, scaled);
+        text = scaled;
+        sign = 0;
+    } else if (script_var_decimal[index] != 0U) {
         /* A *DEC (or *LGL) variable must keep a value of its type. */
         char copy[SCRIPT_VAR_VALUE_BYTES];
         int32_t number = 0;
@@ -4639,7 +5014,7 @@ static int script_store_keyword(const char *arguments, const char *keyword,
             return -1;
         }
     }
-    if (text_length - sign > script_var_limits[index]) {
+    if (text_length - sign > script_var_limits[index] && text != scaled) {
         console_failure(OPEN400I_MSG_TOOLONG, "Value is longer than the variable.\n");
         return -1;
     }
@@ -4647,6 +5022,1538 @@ static int script_store_keyword(const char *arguments, const char *keyword,
     script_var_values[index][text_length] = '\0';
     script_var_lengths[index] = text_length;
     return 1;
+}
+
+/*
+ * Display files (2026-12-06): a small, original take on 5250-style
+ * screens for a serial console with ANSI cursor control. A display file
+ * is an ordinary object (CRTOBJ / ADDLINE) holding lines separated by ';'
+ * or newlines:
+ *   TEXT row col 'text' [attr]      constant text
+ *   IN   name row col An|Sn [attr]  input field for script variable &name
+ *   OUT  name row col An|Sn [attr]  output field showing &name
+ *   SFL  row rows lib/file          a list of the file's records, one per
+ *                                   row, a page of `rows` at a time
+ * attr is HI (bright), RI (reverse image) or UL (underline). Rows are 1-24
+ * and columns 1-80; a field must end by column 80; a list needs rows
+ * row..row+rows (the last for "More..." / "Bottom") within 1-24, and a
+ * screen has at most one list. The script step SNDRCVF DSPF(lib/name)
+ * [FKEY(&k)] [MODE(*BLOCK)] clears the screen, draws the lines (an IN
+ * field shows its variable's value padded with '_'), then reads the IN
+ * fields. By default they are read one at a time in the order written: the
+ * operator types a value and presses Enter (an empty entry keeps the shown
+ * value). With MODE(*BLOCK) the cursor moves between fields with Tab or
+ * Down (next) and Shift-Tab or Up (previous), typing in a field replaces
+ * its value (Backspace edits it instead), and Enter submits every field at
+ * once. A number field must hold digits with an optional '-'; otherwise
+ * the message on row 24 says so and that field is read again. F7 / F8 (or
+ * Page Up / Page Down) show the previous / next page of the list. F3 or F12
+ * end the screen at once, leaving the variables as they were; FKEY(&k)
+ * receives ENTER, F3 or F12. SNDF DSPF(lib/name) only draws. Unlike IBM i
+ * there is no DDS, no record formats, indicators, colours, subfile
+ * selection options or input-capable subfiles, the list shows each record
+ * as stored (cut to 80 columns), and only the console running RUNJOB shows
+ * screens.
+ */
+#define SCREEN_MAX_ITEMS 24U
+#define SCREEN_SOURCE_BYTES 2048U
+static char screen_source[SCREEN_SOURCE_BYTES];
+static char screen_kind[SCREEN_MAX_ITEMS];       /* T, I, O or L (list) */
+static char screen_type[SCREEN_MAX_ITEMS];       /* A or S (fields) */
+static uint8_t screen_row[SCREEN_MAX_ITEMS];
+static uint8_t screen_col[SCREEN_MAX_ITEMS];
+static uint8_t screen_length[SCREEN_MAX_ITEMS];  /* list: rows per page */
+static uint8_t screen_attr[SCREEN_MAX_ITEMS];    /* SGR code: 0, 1, 4 or 7 */
+static int8_t screen_var[SCREEN_MAX_ITEMS];      /* variable index (fields) */
+static uint16_t screen_text_at[SCREEN_MAX_ITEMS]; /* TEXT, list: offset in source */
+static char screen_list_file[OPEN400I_OBJECT_NAME_BYTES];
+static uint32_t screen_list_length;
+static uint32_t screen_list_page;
+
+static int pf_load(uint32_t user_id, const char *name, uint32_t length);
+
+static void screen_cursor(uint32_t row, uint32_t col)
+{
+    char text[12];
+    uint32_t n = 0;
+    text[n++] = '\x1b';
+    text[n++] = '[';
+    if (row >= 10U) text[n++] = (char)('0' + row / 10U);
+    text[n++] = (char)('0' + row % 10U);
+    text[n++] = ';';
+    if (col >= 10U) text[n++] = (char)('0' + col / 10U);
+    text[n++] = (char)('0' + col % 10U);
+    text[n++] = 'H';
+    console_write_bytes(text, n);
+}
+
+/* Next space-separated word of a line (a 'quoted' word may hold spaces). */
+static uint32_t screen_word(const char **cursor, const char *end, char *out, uint32_t capacity,
+                            int *quoted)
+{
+    const char *p = *cursor;
+    while (p < end && *p == ' ') ++p;
+    uint32_t n = 0;
+    *quoted = p < end && *p == '\'';
+    if (*quoted) {
+        ++p;
+        while (p < end && *p != '\'') {
+            if (n + 1U < capacity) out[n] = *p;
+            ++n;
+            ++p;
+        }
+        if (p < end) ++p;
+    } else {
+        while (p < end && *p != ' ') {
+            if (n + 1U < capacity) out[n] = *p;
+            ++n;
+            ++p;
+        }
+    }
+    *cursor = p;
+    if (n >= capacity) return capacity; /* too long */
+    out[n] = '\0';
+    return n;
+}
+
+/* HI, RI or UL: the SGR code (1, 7, 4), else 0. */
+static uint8_t screen_attribute(const char *word)
+{
+    if (command_equals(word, "HI")) return 1U;
+    if (command_equals(word, "RI")) return 7U;
+    if (command_equals(word, "UL")) return 4U;
+    return 0;
+}
+
+/* Parses screen_source (length bytes); returns the item count or -1. */
+static int screen_parse(uint32_t length)
+{
+    uint32_t count = 0, line = 0, lists = 0;
+    for (uint32_t start = 0; start < length;) {
+        uint32_t end = start;
+        while (end < length && screen_source[end] != ';' && screen_source[end] != '\n') ++end;
+        if (end == start) { /* an empty line (ADDLINE ends lines with a newline) */
+            ++start;
+            continue;
+        }
+        ++line;
+        const char *p = screen_source + start;
+        const char *stop = screen_source + end;
+        char word[40];
+        int quoted = 0;
+        uint32_t got = screen_word(&p, stop, word, sizeof(word), &quoted);
+        int ok = got > 0 && got < sizeof(word) && count < SCREEN_MAX_ITEMS;
+        char kind = 0;
+        if (ok && command_equals(word, "TEXT")) kind = 'T';
+        else if (ok && command_equals(word, "IN")) kind = 'I';
+        else if (ok && command_equals(word, "OUT")) kind = 'O';
+        else if (ok && command_equals(word, "SFL")) kind = 'L';
+        ok = ok && kind != 0;
+        if (ok && kind == 'L') {
+            /* SFL row rows lib/file */
+            int32_t row = 0, rows = 0;
+            ok = screen_word(&p, stop, word, sizeof(word), &quoted) < sizeof(word) &&
+                 script_parse_integer(word, &row) && row >= 1 && row <= 23 &&
+                 screen_word(&p, stop, word, sizeof(word), &quoted) < sizeof(word) &&
+                 script_parse_integer(word, &rows) && rows >= 1 && row + rows <= 24;
+            const char *name_start = p;
+            while (name_start < stop && *name_start == ' ') ++name_start;
+            got = ok ? screen_word(&p, stop, word, sizeof(word), &quoted) : 0;
+            ok = ok && got > 0 && got < OPEN400I_OBJECT_NAME_BYTES && !quoted && lists == 0;
+            while (ok && p < stop && *p == ' ') ++p;
+            if (!ok || p != stop) {
+                console_write_text("Display file line ");
+                console_write_u32(line);
+                console_write_text(" is not SFL row rows lib/file (rows 1-23, row + rows at most 24, one list).\n");
+                return -1;
+            }
+            screen_kind[count] = 'L';
+            screen_type[count] = 'A';
+            screen_row[count] = (uint8_t)row;
+            screen_col[count] = 1U;
+            screen_length[count] = (uint8_t)rows;
+            screen_attr[count] = 0;
+            screen_var[count] = -1;
+            screen_text_at[count] = (uint16_t)(name_start - screen_source);
+            for (uint32_t n = 0; n < got; ++n) screen_list_file[n] = word[n];
+            screen_list_length = got;
+            ++lists;
+            ++count;
+            start = end + 1U;
+            continue;
+        }
+        int index = -1;
+        if (ok && kind != 'T') {
+            got = screen_word(&p, stop, word, sizeof(word), &quoted);
+            index = got > 0 && got < sizeof(word) && word[0] != '&'
+                ? script_var_find(word, got) : -1;
+            if (index < 0) {
+                console_write_text("Display file line ");
+                console_write_u32(line);
+                console_write_text(": field needs a declared variable (name without &).\n");
+                return -1;
+            }
+        }
+        int32_t row = 0, col = 0;
+        ok = ok && screen_word(&p, stop, word, sizeof(word), &quoted) < sizeof(word) &&
+             script_parse_integer(word, &row) && row >= 1 && row <= 24 &&
+             screen_word(&p, stop, word, sizeof(word), &quoted) < sizeof(word) &&
+             script_parse_integer(word, &col) && col >= 1 && col <= 80;
+        uint32_t width = 0;
+        char type = 'A';
+        if (ok && kind == 'T') {
+            const char *text_start = p;
+            while (text_start < stop && *text_start == ' ') ++text_start;
+            got = screen_word(&p, stop, word, sizeof(word), &quoted);
+            ok = got > 0 && got < sizeof(word);
+            screen_text_at[count] = (uint16_t)(text_start - screen_source + (quoted ? 1 : 0));
+            width = got;
+        } else if (ok) {
+            got = screen_word(&p, stop, word, sizeof(word), &quoted);
+            type = script_upper(word[0]);
+            int32_t size = 0;
+            ok = got >= 2U && got < sizeof(word) && (type == 'A' || type == 'S') &&
+                 script_parse_integer(word + 1, &size) && size >= 1 &&
+                 size <= (type == 'A' ? 32 : 9);
+            width = (uint32_t)size;
+        }
+        /* An optional display attribute ends the line. */
+        uint8_t attribute = 0;
+        while (ok && p < stop && *p == ' ') ++p;
+        if (ok && p < stop) {
+            got = screen_word(&p, stop, word, sizeof(word), &quoted);
+            attribute = got > 0 && got < sizeof(word) && !quoted ? screen_attribute(word) : 0U;
+            ok = attribute != 0;
+            while (ok && p < stop && *p == ' ') ++p;
+        }
+        ok = ok && p == stop && (uint32_t)col + width - 1U <= 80U;
+        if (!ok) {
+            console_write_text("Display file line ");
+            console_write_u32(line);
+            console_write_text(" is not TEXT row col 'text', IN name row col An|Sn, or OUT name row col An|Sn (row 1-24, col 1-80, A 1-32, S 1-9; then HI, RI or UL).\n");
+            return -1;
+        }
+        screen_kind[count] = kind;
+        screen_type[count] = type;
+        screen_row[count] = (uint8_t)row;
+        screen_col[count] = (uint8_t)col;
+        screen_length[count] = (uint8_t)width;
+        screen_attr[count] = attribute;
+        screen_var[count] = (int8_t)index;
+        ++count;
+        start = end + 1U;
+    }
+    return (int)count;
+}
+
+/* Live records of the loaded file, in RRN order: the n-th (from 0), or 0. */
+static const uint8_t *screen_list_record(uint32_t n)
+{
+    for (uint32_t rrn = 1; rrn <= record_file.slots; ++rrn) {
+        const uint8_t *slot = record_file_slot(rrn);
+        if (slot[0] != 1U) continue;
+        if (n == 0) return slot + 1;
+        --n;
+    }
+    return 0;
+}
+
+/* Draws list item i at page screen_list_page (the file is loaded). */
+static void screen_draw_list(uint32_t i)
+{
+    uint32_t rows = screen_length[i];
+    uint32_t first = screen_list_page * rows;
+    uint32_t width = record_file.rcdlen < 80U ? record_file.rcdlen : 80U;
+    for (uint32_t k = 0; k < rows; ++k) {
+        screen_cursor(screen_row[i] + k, 1U);
+        console_write_bytes("\x1b[2K", 4);
+        const uint8_t *record = screen_list_record(first + k);
+        if (record == 0) continue;
+        for (uint32_t n = 0; n < width; ++n) {
+            char c = (char)record[n];
+            if (c < 32 || c > 126) c = '.';
+            console_write_bytes(&c, 1);
+        }
+    }
+    screen_cursor(screen_row[i] + rows, 1U);
+    console_write_bytes("\x1b[2K", 4);
+    screen_cursor(screen_row[i] + rows, 71U);
+    console_write_text(screen_list_record(first + rows) != 0 ? "More..." : "Bottom");
+}
+
+/* Draws item i; IN fields are padded with '_', OUT fields with blanks. */
+static void screen_draw(uint32_t i)
+{
+    if (screen_kind[i] == 'L') {
+        screen_draw_list(i);
+        return;
+    }
+    screen_cursor(screen_row[i], screen_col[i]);
+    if (screen_attr[i] != 0) {
+        char sgr[4] = {'\x1b', '[', (char)('0' + screen_attr[i]), 'm'};
+        console_write_bytes(sgr, 4);
+    }
+    if (screen_kind[i] == 'T') {
+        console_write_bytes(screen_source + screen_text_at[i], screen_length[i]);
+    } else {
+        uint32_t index = (uint32_t)screen_var[i];
+        uint32_t shown = script_var_lengths[index] < screen_length[i]
+            ? script_var_lengths[index] : screen_length[i];
+        console_write_bytes(script_var_values[index], shown);
+        for (uint32_t n = shown; n < screen_length[i]; ++n)
+            console_write_bytes(screen_kind[i] == 'I' ? "_" : " ", 1);
+    }
+    if (screen_attr[i] != 0) console_write_bytes("\x1b[0m", 4);
+}
+
+/*
+ * Reads keys for one field with the cursor at its end. *length is the
+ * field's current text (out holds it); Enter, Tab, arrows and function keys
+ * end the read. In block mode the first typed character replaces the whole
+ * value. Returns SCREEN_ENTER or one of the other SCREEN_ codes.
+ */
+#define SCREEN_ENTER 0
+#define SCREEN_F3 (-3)
+#define SCREEN_F7 (-7)
+#define SCREEN_F8 (-8)
+#define SCREEN_F12 (-12)
+#define SCREEN_NEXT (-20)
+#define SCREEN_PREV (-21)
+#define SCREEN_F5 (-5)
+#define SCREEN_F6 (-6)
+#define SCREEN_F11 (-11)
+static int screen_extra_keys; /* F5, F6 and F11 end a read (work-with screens) */
+static int screen_read_field(char *out, uint32_t width, uint32_t *length, int block)
+{
+    uint32_t escape = 0; /* bytes of an escape sequence seen so far */
+    char sequence[6];
+    int fresh = block;
+    /* Show the cursor and reset underline: the test harness waits for this. */
+    console_write_bytes("\x1b[?25h\x1b[24m", 11);
+    for (;;) {
+        uint8_t character = 0;
+        if (!console_read_char(&character)) {
+            __asm__ volatile("or 27,27,27" ::: "memory");
+            continue;
+        }
+        if (escape != 0) {
+            sequence[escape - 1U] = (char)character;
+            ++escape;
+            if (escape == 3U && sequence[0] == 'O') {
+                if (sequence[1] == 'R') return SCREEN_F3;
+                escape = 0;
+            } else if (escape == 3U && sequence[0] == '[' &&
+                       (character == 'A' || character == 'B' || character == 'Z')) {
+                if (character == 'B') return SCREEN_NEXT;
+                return SCREEN_PREV;
+            } else if (escape >= 3U && sequence[0] == '[' && character == '~') {
+                uint32_t code = 0;
+                for (uint32_t n = 1; n + 2U < escape; ++n) {
+                    char d = sequence[n];
+                    if (d < '0' || d > '9') { code = 0; break; }
+                    code = code * 10U + (uint32_t)(d - '0');
+                }
+                escape = 0;
+                if (code == 13U) return SCREEN_F3;
+                if (code == 24U) return SCREEN_F12;
+                if (code == 18U || code == 5U) return SCREEN_F7;
+                if (code == 19U || code == 6U) return SCREEN_F8;
+                if (screen_extra_keys && code == 15U) return SCREEN_F5;
+                if (screen_extra_keys && code == 17U) return SCREEN_F6;
+                if (screen_extra_keys && code == 23U) return SCREEN_F11;
+            } else if (escape > 5U || (sequence[0] != 'O' && sequence[0] != '[')) {
+                escape = 0;
+            }
+            continue;
+        }
+        if (character == 27U) {
+            escape = 1;
+            continue;
+        }
+        if (character == '\r' || character == '\n') {
+            out[*length] = '\0';
+            return SCREEN_ENTER;
+        }
+        if (character == '\t') {
+            out[*length] = '\0';
+            return SCREEN_NEXT;
+        }
+        if (character == 8U || character == 127U) {
+            fresh = 0;
+            if (*length != 0) {
+                --*length;
+                console_write_bytes("\b_\b", 3);
+            }
+            continue;
+        }
+        if (character < 32U || character > 126U) continue;
+        if (fresh) {
+            /* Block mode: typing replaces the shown value. */
+            fresh = 0;
+            for (uint32_t n = 0; n < *length; ++n) console_write_bytes("\b", 1);
+            for (uint32_t n = 0; n < width; ++n) console_write_bytes("_", 1);
+            for (uint32_t n = 0; n < width; ++n) console_write_bytes("\b", 1);
+            *length = 0;
+        }
+        if (*length >= width) continue;
+        out[(*length)++] = (char)character;
+        console_write_bytes((const char *)&character, 1);
+    }
+}
+
+/*
+ * Menus (2026-12-06): full-screen, numbered menus in the style of a
+ * midrange terminal, with Open400i's own layout and wording. A 5250
+ * session gets them right after sign-on; MENU (or GO MAIN) shows them on
+ * any console. A selection runs a command, puts a command on the command
+ * line to finish, or opens another menu; anything else typed on the
+ * command line runs as a command. F3 leaves the menus, F12 goes back.
+ * The tables hold characters only: initialized pointers in kernel data
+ * are not relocated.
+ */
+#define MENU_RUN 0U
+#define MENU_PROMPT 1U   /* the command goes on the command line to complete */
+#define MENU_OPEN 2U     /* opens menus[target] */
+#define MENU_WORK 3U     /* a work-with list, work_kinds[target] */
+#define MENU_MESSAGES 4U /* the message screen */
+#define MENU_SEND 5U     /* the send-a-message screen */
+
+struct menu_item {
+    uint8_t number;
+    uint8_t kind;
+    uint8_t target;
+    char text[45];
+    char command[40];
+};
+
+struct menu {
+    char name[10];
+    char title[36];
+    uint32_t count;
+    struct menu_item items[10];
+};
+
+static const struct menu menus[7] = {
+    {"MAIN", "Open400i Main Menu", 10, {
+        {1, MENU_OPEN, 1, "Libraries and objects", ""},
+        {2, MENU_OPEN, 2, "Jobs and job logs", ""},
+        {3, MENU_OPEN, 3, "Messages", ""},
+        {4, MENU_OPEN, 4, "Database and SQL", ""},
+        {5, MENU_OPEN, 5, "User profiles and security", ""},
+        {6, MENU_OPEN, 6, "System status and network", ""},
+        {7, MENU_RUN, 0, "Show all commands", "HELP"},
+        {8, MENU_RUN, 0, "About Open400i", "ABOUT"},
+        {9, MENU_RUN, 0, "Support this project and donate", "SUPPORT"},
+        {90, MENU_RUN, 0, "Sign off", "SIGNOFF"}}},
+    {"LIBOBJ", "Libraries and Objects", 7, {
+        {1, MENU_WORK, 0, "Work with libraries", ""},
+        {2, MENU_WORK, 1, "Work with objects", ""},
+        {3, MENU_PROMPT, 0, "Create a library", "CRTLIB "},
+        {4, MENU_PROMPT, 0, "Display an object", "DSPOBJ "},
+        {5, MENU_PROMPT, 0, "Create an object", "CRTOBJ "},
+        {6, MENU_PROMPT, 0, "Save a library to a save file", "SAVLIB LIB() SAVF()"},
+        {7, MENU_PROMPT, 0, "Display object authority", "DSPOBJAUT "}}},
+    {"JOBS", "Jobs and Job Logs", 6, {
+        {1, MENU_WORK, 2, "Work with the job queue", ""},
+        {2, MENU_WORK, 3, "Work with job history and logs", ""},
+        {3, MENU_PROMPT, 0, "Display a job log", "DSPJOB "},
+        {4, MENU_PROMPT, 0, "Submit a job", "SBMJOB "},
+        {5, MENU_RUN, 0, "Run the next ready job", "RUNJOB"},
+        {6, MENU_RUN, 0, "Run all ready jobs", "RUNJOB *ALL"}}},
+    {"MSGS", "Messages", 4, {
+        {1, MENU_MESSAGES, 0, "Work with your messages", ""},
+        {2, MENU_SEND, 0, "Send a message", ""},
+        {3, MENU_RUN, 0, "Clear your messages", "CLRMSGQ"},
+        {4, MENU_RUN, 0, "Display message descriptions", "DSPMSGD"}}},
+    {"SQL", "Database and SQL", 6, {
+        {1, MENU_PROMPT, 0, "Run an SQL statement", "SQL "},
+        {2, MENU_PROMPT, 0, "Query a table", "SQL SELECT * FROM "},
+        {3, MENU_PROMPT, 0, "Create a table", "SQL CREATE TABLE "},
+        {4, MENU_PROMPT, 0, "Display a file's records", "DSPPFM "},
+        {5, MENU_PROMPT, 0, "Display a file's fields", "DSPFFD "},
+        {6, MENU_RUN, 0, "Show the SQL statements", "HELP SQL"}}},
+    {"SECURITY", "User Profiles and Security", 6, {
+        {1, MENU_WORK, 4, "Work with user profiles", ""},
+        {2, MENU_RUN, 0, "Display your profile", "DSPUSRPRF"},
+        {3, MENU_RUN, 0, "Change your password", "CHGPWD"},
+        {4, MENU_RUN, 0, "Display password rules", "DSPPWDRULE"},
+        {5, MENU_RUN, 0, "Display the security audit log", "DSPAUDLOG"},
+        {6, MENU_PROMPT, 0, "Create a user profile", "CRTUSRPRF "}}},
+    {"STATUS", "System Status and Network", 5, {
+        {1, MENU_RUN, 0, "Display system status", "DSPSYSSTS"},
+        {2, MENU_RUN, 0, "Display the date and time", "DSPTIME"},
+        {3, MENU_RUN, 0, "Display the network status", "NETSTAT"},
+        {4, MENU_PROMPT, 0, "Ping an address", "PING 10.0.2.2"},
+        {5, MENU_RUN, 0, "Display the time limit", "DSPTIMLMT"}}},
+};
+
+static uint32_t menu_stack[4];
+static uint32_t menu_depth;
+static int menu_pause;
+static char menu_line[80];
+static uint32_t menu_line_length;
+static char menu_note[80];
+
+static void menu_text_at(uint32_t row, uint32_t col, const char *text)
+{
+    screen_cursor(row, col);
+    console_write_text(text);
+}
+
+static void menu_number(uint32_t value)
+{
+    char digits[3];
+    digits[0] = value >= 10U ? (char)('0' + value / 10U) : ' ';
+    digits[1] = (char)('0' + value % 10U);
+    digits[2] = '\0';
+    console_write_text(digits);
+}
+
+static void menu_set_note(const char *text)
+{
+    uint32_t n = 0;
+    while (text[n] != '\0' && n + 1U < sizeof(menu_note)) {
+        menu_note[n] = text[n];
+        ++n;
+    }
+    menu_note[n] = '\0';
+}
+
+/*
+ * QR codes (2026-12-07): QRCODE text, and the link on the SUPPORT screen.
+ * kernel/qrcode.c makes the symbol. A console (serial or remote) gets it
+ * in Unicode half blocks, two module rows per line, light modules drawn
+ * as blocks so it scans on a dark terminal. A 5250 screen has no such
+ * characters: there a module is two reverse-image blanks, which fits
+ * version 1 (21 modules, up to 17 bytes) with a one-module border in 23
+ * rows. Larger codes are shown on the console only.
+ */
+/* Writes to the serial console alone (not to remote or 5250 sessions). */
+static void serial_write_bytes(const char *bytes, uint64_t length)
+{
+    while (length != 0) {
+        uint64_t packed = 0;
+        uint64_t count = length < 8 ? length : 8;
+        for (uint64_t i = 0; i < count; ++i)
+            packed |= (uint64_t)(uint8_t)bytes[i] << (56U - 8U * i);
+        console_write_word(packed, count);
+        bytes += count;
+        length -= count;
+    }
+}
+
+static void qr_console(const uint8_t modules[QR_MAX_MODULES][QR_MAX_MODULES], uint32_t size,
+                       int serial_only)
+{
+    void (*write)(const char *, uint64_t) = serial_only ? serial_write_bytes : console_write_bytes;
+    const int quiet = 2;
+    int n = (int)size + 2 * quiet;
+    for (int y = 0; y < n; y += 2) {
+        for (int x = 0; x < n; ++x) {
+            int top_light = 1, bottom_light = 1;
+            int mx = x - quiet, my = y - quiet;
+            if (mx >= 0 && mx < (int)size && my >= 0 && my < (int)size)
+                top_light = !modules[my][mx];
+            if (y + 1 >= n) bottom_light = 0;
+            else if (mx >= 0 && mx < (int)size && my + 1 >= 0 && my + 1 < (int)size)
+                bottom_light = !modules[my + 1][mx];
+            if (top_light && bottom_light) write("\xE2\x96\x88", 3);
+            else if (top_light) write("\xE2\x96\x80", 3);
+            else if (bottom_light) write("\xE2\x96\x84", 3);
+            else write(" ", 1);
+        }
+        write("\n", 1);
+    }
+}
+
+/* Returns 1 when the code was drawn on the 5250 screen (and Enter read). */
+static int qr_5250(const uint8_t modules[QR_MAX_MODULES][QR_MAX_MODULES], uint32_t size,
+                   const char *caption)
+{
+    if (!tn5250_active()) return 0;
+    if (size + 2U > 23U) {
+        /* Taller codes: a 27 x 132 screen, if the emulator has one. */
+        static uint8_t light[QR_MAX_MODULES + 2U][QR_MAX_MODULES + 2U];
+        uint32_t n = size + 2U;
+        if (n > 27U || !tn5250_wide()) return 0;
+        for (uint32_t y = 0; y < n; ++y)
+            for (uint32_t x = 0; x < n; ++x)
+                light[y][x] = (uint8_t)(x == 0 || y == 0 || x > size || y > size ||
+                                        !modules[y - 1U][x - 1U]);
+        const char *texts[3] = {"QR code", caption, "Press Enter to continue."};
+        if (tn5250_wide_blocks(&light[0][0], n, QR_MAX_MODULES + 2U, texts, 3U) != 0) return 0;
+        console_write_text("\x1b[2J\x1b[H");
+        return 1;
+    }
+    console_write_text("\x1b[2J\x1b[H");
+    for (uint32_t y = 0; y < size + 2U; ++y) {
+        screen_cursor(y + 1U, 2U);
+        int light_run = 0;
+        for (uint32_t x = 0; x < size + 2U; ++x) {
+            int light = 1;
+            if (x >= 1U && y >= 1U && x <= size && y <= size) light = !modules[y - 1U][x - 1U];
+            if (light && !light_run) console_write_text("\x1b[47m");
+            if (!light && light_run) console_write_text("\x1b[0m");
+            light_run = light;
+            console_write_text("  ");
+        }
+        console_write_text("\x1b[0m");
+    }
+    menu_text_at(2U, 52U, "QR code");
+    menu_text_at(4U, 52U, caption);
+    menu_text_at(22U, 52U, "Press Enter to continue.");
+    uint32_t none = 0;
+    char unused[1][40];
+    (void)tn5250_read_fields(&none, &none, &none, unused, &none, 0U);
+    console_write_text("\x1b[2J\x1b[H");
+    return 1;
+}
+
+static uint8_t qr_modules[QR_MAX_MODULES][QR_MAX_MODULES];
+
+/* Shows text as a QR code; caption (at most 28 characters) goes beside it
+ * on a 5250 screen. Returns 1 if a 5250 screen showed it. */
+static int qr_show(const char *text, uint32_t length, const char *caption)
+{
+    uint32_t size = 0;
+    int version = qr_encode(text, length, qr_modules, &size);
+    if (version == 0) {
+        console_write_text("Text too long for a QR code: at most 134 bytes.\n");
+        return 0;
+    }
+    if (qr_5250(qr_modules, size, caption)) return 1;
+    if (tn5250_active()) {
+        /* Too tall for this 5250 screen: the code goes to the serial
+         * console only, so the screen keeps the text above it. */
+        console_write_text("A 24 x 80 5250 screen has room for a QR code of up to 17 bytes;\n"
+                           "this one is drawn on the system console. Set the emulator to\n"
+                           "27 x 132 (terminal type IBM-3477-FC) to see codes of up to\n"
+                           "32 bytes, such as the donation link, on the 5250 screen.\n");
+        qr_console(qr_modules, size, 1);
+        return 0;
+    }
+    console_write_text("QR code, version ");
+    console_write_u32((uint32_t)version);
+    console_write_text(" (");
+    console_write_u32(size);
+    console_write_text(" x ");
+    console_write_u32(size);
+    console_write_text(" modules):\n");
+    qr_console(qr_modules, size, 0);
+    return 0;
+}
+
+
+/*
+ * Work-with lists (2026-12-06): a list command's output (WRKLIB, WRKOBJ,
+ * WRKJOBQ, WRKJOBH, WRKUSRPRF) is caught while it prints, its indented
+ * lines become the entries of a full-screen list with an option field
+ * each, and the options typed there become commands ("%" is the entry's
+ * first word) that the command loop runs one by one before the list is
+ * shown again. Messages have their own screens.
+ */
+#define WORK_MESSAGES 5
+#define WORK_ITEMS 64U
+#define WORK_PAGE 12U
+
+struct work_kind {
+    char name[10];
+    char title[30];
+    char list[12];
+    char header[8];   /* first word of a heading line in the output */
+    char column[64];  /* the column heading, if the output has none */
+    char legend[64];
+    char keys[6];
+    char commands[4][24];
+};
+
+static const struct work_kind work_kinds[5] = {
+    {"WRKLIB", "Work with Libraries", "WRKLIB", "", "Library",
+     "4=Delete   5=Work with its objects", "45", {"DLTLIB %", "@OBJ %", "", ""}},
+    {"WRKOBJ", "Work with Objects", "WRKOBJ", "OBJECT", "",
+     "4=Delete   5=Display   6=Authority", "456", {"DLTOBJ %", "DSPOBJ %", "DSPOBJAUT %", ""}},
+    {"WRKJOBQ", "Work with the Job Queue", "WRKJOBQ", "", "Job  Name and status",
+     "3=Hold   4=End   6=Release", "346", {"HLDJOB %", "ENDJOB %", "RLSJOB %", ""}},
+    {"WRKJOBH", "Work with Job History", "WRKJOBH", "", "Job  Name, exit status and finish time",
+     "5=Display the job log", "5", {"DSPJOB %", "", "", ""}},
+    {"WRKUSRPRF", "Work with User Profiles", "WRKUSRPRF", "NAME", "",
+     "5=Display   7=Disable   8=Enable   9=Reset password", "5789",
+     {"DSPUSRPRF %", "CHGUSRPRF % DISABLE", "CHGUSRPRF % ENABLE", "CHGUSRPRF % RESETPWD"}},
+};
+
+static int work_kind = -1;
+static char work_items[WORK_ITEMS][73];
+static uint32_t work_item_count;
+static char work_column[73];
+static char work_filter[12];
+static uint32_t work_filter_length;
+static uint32_t work_top;
+static char work_queue[WORK_PAGE][48];
+static uint32_t work_queue_count, work_queue_next;
+
+static void menu_copy(char *out, uint32_t capacity, const char *text)
+{
+    uint32_t n = 0;
+    while (text[n] != '\0' && n + 1U < capacity) {
+        out[n] = text[n];
+        ++n;
+    }
+    out[n] = '\0';
+}
+
+static char menu_upper(char c)
+{
+    return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+}
+
+/* The signed-on profile's user ID (0 before sign-on). */
+static uint32_t menu_user_id(void)
+{
+    if (console_session_profile < 0) return 0;
+    return profile_store_get((uint32_t)console_session_profile)->user_id;
+}
+
+/* Sets the 5250 message-waiting light; returns the unread count. */
+static uint32_t menu_messages_waiting(void)
+{
+    uint32_t user = menu_user_id();
+    uint32_t unread = user != 0 ? msgq_unread(user) : 0;
+    tn5250_set_message_light(unread != 0);
+    return unread;
+}
+
+static void menu_wait_enter(void)
+{
+    console_write_text("\nPress Enter to continue.\n");
+    if (tn5250_active()) {
+        /* Any key (Enter, F3, F12...) goes on. */
+        uint32_t none = 0;
+        char unused[1][40];
+        (void)tn5250_read_fields(&none, &none, &none, unused, &none, 0U);
+        return;
+    }
+    tn5250_hint_masked(0);
+    for (;;) {
+        uint8_t character = 0;
+        if (!console_read_char(&character)) {
+            __asm__ volatile("or 27,27,27" ::: "memory");
+            continue;
+        }
+        if (character == '\r' || character == '\n') break;
+    }
+}
+
+/* Reads a screen's input fields, on a 5250 session or an ANSI console. */
+static int work_read(const uint32_t *rows, const uint32_t *cols, const uint32_t *widths,
+                     char values[][40], uint32_t *lengths, uint32_t count)
+{
+    if (tn5250_active()) {
+        tn5250_extra_keys(1);
+        int read = tn5250_read_fields(rows, cols, widths, values, lengths, count);
+        tn5250_extra_keys(0);
+        return read;
+    }
+    screen_extra_keys = 1;
+    uint32_t f = 0;
+    int read;
+    for (;;) {
+        if (count == 0) {
+            char none[2];
+            uint32_t length = 0;
+            screen_cursor(24U, 79U);
+            read = screen_read_field(none, 0U, &length, 0);
+        } else {
+            screen_cursor(rows[f], cols[f]);
+            console_write_bytes(values[f], lengths[f]);
+            read = screen_read_field(values[f], widths[f], &lengths[f], 0);
+        }
+        if (count != 0 && read == SCREEN_NEXT) { f = (f + 1U) % count; continue; }
+        if (count != 0 && read == SCREEN_PREV) { f = (f + count - 1U) % count; continue; }
+        break;
+    }
+    screen_extra_keys = 0;
+    return read;
+}
+
+static void work_heading(const char *name, const char *title)
+{
+    console_write_text("\x1b[2J\x1b[H");
+    menu_text_at(1U, 2U, name);
+    uint32_t title_length = 0;
+    while (title[title_length] != '\0') ++title_length;
+    screen_cursor(1U, 41U - title_length / 2U);
+    console_write_text("\x1b[1m");
+    console_write_text(title);
+    console_write_text("\x1b[0m");
+    menu_text_at(1U, 63U, "System: OPEN400I");
+}
+
+/* Shows the caught output's command again with output catching on. */
+static int work_relist(char *command, uint32_t capacity)
+{
+    menu_copy(command, capacity, work_kinds[work_kind].list);
+    work_capture_length = 0;
+    work_capture_on = 1;
+    work_queue_count = work_queue_next = 0;
+    console_write_text("\x1b[2J\x1b[H");
+    return 1;
+}
+
+static void work_parse(void)
+{
+    const struct work_kind *kind = &work_kinds[work_kind];
+    work_item_count = 0;
+    menu_copy(work_column, sizeof(work_column), kind->column);
+    uint32_t i = 0;
+    while (i < work_capture_length) {
+        uint32_t start = i;
+        while (i < work_capture_length && work_capture[i] != '\n') ++i;
+        uint32_t end = i++;
+        if (end > start && work_capture[end - 1U] == '\r') --end;
+        if (end < start + 3U || work_capture[start] != ' ' || work_capture[start + 1U] != ' ' ||
+            work_capture[start + 2U] == ' ')
+            continue;
+        const char *text = work_capture + start + 2U;
+        uint32_t length = end - start - 2U;
+        if (length > 72U) length = 72U;
+        uint32_t word = 0;
+        while (word < length && text[word] != ' ') ++word;
+        int heading = kind->header[0] != '\0';
+        for (uint32_t n = 0; heading && n <= word; ++n)
+            if ((n < word ? text[n] : '\0') != kind->header[n]) heading = 0;
+        if (heading) {
+            for (uint32_t n = 0; n < length; ++n) work_column[n] = text[n];
+            work_column[length] = '\0';
+            continue;
+        }
+        int match = 1;
+        for (uint32_t n = 0; n < work_filter_length; ++n)
+            if (n >= length || menu_upper(text[n]) != menu_upper(work_filter[n])) match = 0;
+        if (!match || work_item_count >= WORK_ITEMS) continue;
+        for (uint32_t n = 0; n < length; ++n) work_items[work_item_count][n] = text[n];
+        work_items[work_item_count][length] = '\0';
+        ++work_item_count;
+    }
+    if (work_top >= work_item_count) work_top = 0;
+}
+
+/* The list screen; returns 1 with a command to run, 0 back to the menu. */
+static int work_screen(char *command, uint32_t capacity)
+{
+    const struct work_kind *kind = &work_kinds[work_kind];
+    static char options[WORK_PAGE][40];
+    uint32_t rows[WORK_PAGE], cols[WORK_PAGE], widths[WORK_PAGE], lengths[WORK_PAGE];
+    for (;;) {
+        uint32_t waiting = menu_messages_waiting();
+        work_heading(kind->name, kind->title);
+        menu_text_at(3U, 2U, "Type options, press Enter.");
+        menu_text_at(4U, 4U, kind->legend);
+        if (work_filter_length != 0) {
+            menu_text_at(3U, 50U, "Library: ");
+            console_write_bytes(work_filter, work_filter_length - 1U);
+        }
+        screen_cursor(6U, 2U);
+        console_write_text("\x1b[1mOpt  ");
+        console_write_text(work_column);
+        console_write_text("\x1b[0m");
+        uint32_t shown = work_item_count - work_top;
+        if (shown > WORK_PAGE) shown = WORK_PAGE;
+        for (uint32_t j = 0; j < shown; ++j) {
+            rows[j] = 7U + j;
+            cols[j] = 3U;
+            widths[j] = 1U;
+            lengths[j] = 0;
+            options[j][0] = '\0';
+            if (!tn5250_active()) menu_text_at(7U + j, 3U, "_");
+            menu_text_at(7U + j, 7U, work_items[work_top + j]);
+        }
+        if (work_item_count == 0) menu_text_at(7U, 7U, "(No entries)");
+        menu_text_at(20U, 72U, work_top + shown < work_item_count ? "More..." : "Bottom");
+        menu_text_at(22U, 2U, "F3=Exit   F5=Refresh   F7/F8=Page   F12=Cancel");
+        if (menu_note[0] != '\0') {
+            menu_text_at(24U, 2U, menu_note);
+            menu_note[0] = '\0';
+        } else if (waiting != 0) {
+            menu_text_at(24U, 2U, "New messages are waiting: Messages menu, option 1.");
+        }
+        int read = work_read(rows, cols, widths, options, lengths, shown);
+        if (read == SCREEN_F3 || read == SCREEN_F12) {
+            work_kind = -1;
+            return 0;
+        }
+        if (read == SCREEN_F5) return work_relist(command, capacity);
+        if (read == SCREEN_F7) {
+            work_top = work_top >= WORK_PAGE ? work_top - WORK_PAGE : 0;
+            continue;
+        }
+        if (read == SCREEN_F8) {
+            if (work_top + WORK_PAGE < work_item_count) work_top += WORK_PAGE;
+            continue;
+        }
+        if (read != SCREEN_ENTER) continue;
+        work_queue_count = work_queue_next = 0;
+        int bad = 0;
+        for (uint32_t j = 0; j < shown && !bad; ++j) {
+            if (lengths[j] == 0 || options[j][0] == ' ') continue;
+            uint32_t pick = 0;
+            while (kind->keys[pick] != '\0' && kind->keys[pick] != options[j][0]) ++pick;
+            if (kind->keys[pick] == '\0') {
+                bad = 1;
+                break;
+            }
+            const char *item = work_items[work_top + j];
+            uint32_t word = 0;
+            while (item[word] != '\0' && item[word] != ' ') ++word;
+            const char *pattern = kind->commands[pick];
+            if (pattern[0] == '@') {
+                /* 5 on a library: its objects. */
+                work_kind = 1;
+                work_filter_length = 0;
+                for (uint32_t n = 0; n < word && n + 2U < sizeof(work_filter); ++n)
+                    work_filter[work_filter_length++] = item[n];
+                work_filter[work_filter_length++] = '/';
+                work_top = 0;
+                return work_relist(command, capacity);
+            }
+            char *out = work_queue[work_queue_count];
+            uint32_t n = 0;
+            for (uint32_t p = 0; pattern[p] != '\0' && n + 1U < sizeof(work_queue[0]); ++p) {
+                if (pattern[p] != '%') {
+                    out[n++] = pattern[p];
+                    continue;
+                }
+                for (uint32_t w = 0; w < word && n + 1U < sizeof(work_queue[0]); ++w) out[n++] = item[w];
+            }
+            out[n] = '\0';
+            ++work_queue_count;
+        }
+        if (bad) {
+            menu_set_note("That option is not valid on this list.");
+            continue;
+        }
+        if (work_queue_count == 0) {
+            menu_set_note("Type an option number next to an entry, then press Enter.");
+            continue;
+        }
+        menu_copy(command, capacity, work_queue[0]);
+        work_queue_next = 1;
+        console_write_text("\x1b[2J\x1b[H> ");
+        console_write_text(command);
+        console_write_text("\n");
+        return 1;
+    }
+}
+
+/* Send a message: returns 1 with an SNDMSG command, 0 if cancelled. */
+static int send_message_screen(char *command, uint32_t capacity)
+{
+    static char values[3][40];
+    const uint32_t rows[3] = {6U, 8U, 9U}, cols[3] = {33U, 33U, 33U}, widths[3] = {10U, 40U, 39U};
+    uint32_t lengths[3] = {0U, 0U, 0U};
+    for (;;) {
+        (void)menu_messages_waiting();
+        work_heading("SNDMSG", "Send a Message");
+        menu_text_at(3U, 2U, "Type choices, press Enter.");
+        menu_text_at(6U, 4U, "To user profile or *ALL . :");
+        menu_text_at(8U, 4U, "Message text  . . . . . . :");
+        if (!tn5250_active()) {
+            menu_text_at(6U, 33U, "__________");
+            menu_text_at(8U, 33U, "________________________________________");
+            menu_text_at(9U, 33U, "_______________________________________");
+        }
+        menu_text_at(22U, 2U, "F3=Exit   F12=Cancel");
+        if (menu_note[0] != '\0') {
+            menu_text_at(24U, 2U, menu_note);
+            menu_note[0] = '\0';
+        }
+        int read = work_read(rows, cols, widths, values, lengths, 3U);
+        if (read == SCREEN_F3 || read == SCREEN_F12) return 0;
+        if (read != SCREEN_ENTER) continue;
+        if (lengths[0] == 0 || lengths[1] + lengths[2] == 0) {
+            menu_set_note("Type a user profile (or *ALL) and the message text.");
+            continue;
+        }
+        static const char lead[] = "SNDMSG TOUSR(";
+        uint32_t n = 0;
+        for (uint32_t i = 0; lead[i] != '\0' && n + 1U < capacity; ++i) command[n++] = lead[i];
+        for (uint32_t i = 0; i < lengths[0] && n + 1U < capacity; ++i) command[n++] = values[0][i];
+        if (n + 2U < capacity) {
+            command[n++] = ')';
+            command[n++] = ' ';
+        }
+        for (uint32_t i = 0; i < lengths[1] && n + 1U < capacity; ++i) command[n++] = values[1][i];
+        if (lengths[1] != 0 && lengths[2] != 0 && n + 1U < capacity && lengths[1] < 40U)
+            command[n++] = ' ';
+        for (uint32_t i = 0; i < lengths[2] && n + 1U < capacity; ++i) command[n++] = values[2][i];
+        command[n] = '\0';
+        lengths[0] = lengths[1] = lengths[2] = 0;
+        console_write_text("\x1b[2J\x1b[H> ");
+        console_write_text(command);
+        console_write_text("\n");
+        return 1;
+    }
+}
+
+/*
+ * Work with messages: the queue of the signed-on profile (at most 8). The
+ * messages shown are marked read. Returns 1 with a command to run (sending
+ * a message, clearing the queue), 0 back to the menu.
+ */
+static int message_screen(char *command, uint32_t capacity)
+{
+    static char options[MSGQ_MAX][40];
+    uint32_t rows[MSGQ_MAX], cols[MSGQ_MAX], widths[MSGQ_MAX], lengths[MSGQ_MAX];
+    uint32_t user = menu_user_id();
+    for (;;) {
+        if (msgq_load(user) != 0) {
+            menu_set_note("Message queue data is invalid.");
+            message_count = 0;
+        }
+        uint32_t count = message_count;
+        int unread = 0;
+        for (uint32_t i = 0; i < count; ++i)
+            if ((messages[i].flags & MSGQ_FLAG_READ) == 0U) unread = 1;
+        tn5250_set_message_light(0);
+        work_heading("WRKMSG", "Work with Messages");
+        menu_text_at(3U, 2U, "Type options, press Enter.");
+        menu_text_at(4U, 4U, "4=Remove   5=Display");
+        screen_cursor(6U, 2U);
+        console_write_text("\x1b[1mOpt  From      Message\x1b[0m");
+        for (uint32_t i = 0; i < count; ++i) {
+            rows[i] = 7U + i;
+            cols[i] = 3U;
+            widths[i] = 1U;
+            lengths[i] = 0;
+            options[i][0] = '\0';
+            if (!tn5250_active()) menu_text_at(7U + i, 3U, "_");
+            char sender[9];
+            for (uint32_t n = 0; n < 8U; ++n) sender[n] = messages[i].sender_name[n];
+            sender[8] = '\0';
+            menu_text_at(7U + i, 5U, (messages[i].flags & MSGQ_FLAG_READ) == 0U ? "*" : " ");
+            menu_text_at(7U + i, 7U, sender[0] != '\0' ? sender : "*RETIRED");
+            char text[59];
+            uint32_t n = 0;
+            while (n + 1U < sizeof(text) && messages[i].text[n] != '\0') {
+                text[n] = messages[i].text[n];
+                ++n;
+            }
+            text[n] = '\0';
+            menu_text_at(7U + i, 17U, text);
+        }
+        if (count == 0) menu_text_at(7U, 7U, "(No messages)");
+        menu_text_at(17U, 4U, "* = new. Messages shown here are marked as read.");
+        menu_text_at(22U, 2U, "F3=Exit   F5=Refresh   F6=Send a message   F11=Remove all   F12=Cancel");
+        if (menu_note[0] != '\0') {
+            menu_text_at(24U, 2U, menu_note);
+            menu_note[0] = '\0';
+        }
+        if (unread) {
+            for (uint32_t i = 0; i < count; ++i) messages[i].flags |= MSGQ_FLAG_READ;
+            if (msgq_save(user) != 0) menu_set_note("Could not mark messages as read.");
+        }
+        int read = work_read(rows, cols, widths, options, lengths, count);
+        if (read == SCREEN_F3 || read == SCREEN_F12) {
+            work_kind = -1;
+            return 0;
+        }
+        if (read == SCREEN_F5) continue;
+        if (read == SCREEN_F6) {
+            if (send_message_screen(command, capacity)) return 1;
+            continue;
+        }
+        if (read == SCREEN_F11) {
+            menu_copy(command, capacity, "CLRMSGQ");
+            console_write_text("\x1b[2J\x1b[H> CLRMSGQ\n");
+            return 1;
+        }
+        if (read != SCREEN_ENTER) continue;
+        if (msgq_load(user) != 0) continue;
+        int bad = 0, removed = 0, shown_one = 0;
+        for (uint32_t i = 0; i < count && i < message_count; ++i) {
+            if (lengths[i] == 0 || options[i][0] == ' ') continue;
+            if (options[i][0] == '5' && !shown_one) {
+                shown_one = 1;
+                work_heading("DSPMSG", "Message Details");
+                char sender[9];
+                for (uint32_t n = 0; n < 8U; ++n) sender[n] = messages[i].sender_name[n];
+                sender[8] = '\0';
+                menu_text_at(4U, 4U, "From  . . . . :   ");
+                console_write_text(sender[0] != '\0' ? sender : "*RETIRED");
+                menu_text_at(6U, 4U, "Message . . . :");
+                menu_text_at(7U, 4U, messages[i].text);
+                menu_text_at(22U, 2U, "Enter=Continue   F12=Cancel");
+                (void)work_read(rows, cols, widths, options, lengths, 0U);
+            } else if (options[i][0] == '4') {
+                messages[i].flags |= 0x80000000U; /* removed below */
+                removed = 1;
+            } else if (options[i][0] != '5') {
+                bad = 1;
+            }
+        }
+        if (removed) {
+            uint32_t kept = 0, gone = 0;
+            for (uint32_t i = 0; i < message_count; ++i) {
+                if ((messages[i].flags & 0x80000000U) != 0U) {
+                    ++gone;
+                    continue;
+                }
+                if (kept != i) {
+                    volatile uint8_t *to = (volatile uint8_t *)&messages[kept];
+                    const uint8_t *from = (const uint8_t *)&messages[i];
+                    for (uint32_t b = 0; b < sizeof(messages[0]); ++b) to[b] = from[b];
+                }
+                ++kept;
+            }
+            message_count = kept;
+            if (msgq_save(user) != 0) menu_set_note("Could not remove the messages.");
+            else menu_set_note(gone == 1U ? "1 message removed." : "Messages removed.");
+        }
+        if (bad) menu_set_note("That option is not valid on this list.");
+    }
+}
+
+/*
+ * Shows the current menu until a command is chosen: returns 1 with it in
+ * command, or 0 when F3 leaves the menus.
+ */
+static int menu_run(char *command, uint32_t capacity)
+{
+    if (work_capture_on) {
+        /* A list command just ran: show its entries. */
+        work_capture_on = 0;
+        work_parse();
+        if (work_screen(command, capacity)) return 1;
+        menu_pause = 0;
+    } else if (work_kind >= 0) {
+        /* Back from a command started on a work-with screen. */
+        menu_wait_enter();
+        menu_pause = 0;
+        if (work_kind != WORK_MESSAGES && work_queue_next < work_queue_count) {
+            menu_copy(command, capacity, work_queue[work_queue_next++]);
+            console_write_text("\x1b[2J\x1b[H> ");
+            console_write_text(command);
+            console_write_text("\n");
+            return 1;
+        }
+        if (work_kind == WORK_MESSAGES) {
+            if (message_screen(command, capacity)) return 1;
+        } else {
+            return work_relist(command, capacity);
+        }
+    }
+    if (menu_pause) {
+        menu_pause = 0;
+        menu_wait_enter();
+    }
+    for (;;) {
+        uint32_t waiting = menu_messages_waiting();
+        const struct menu *menu = &menus[menu_stack[menu_depth]];
+        console_write_text("\x1b[2J\x1b[H");
+        menu_text_at(1U, 2U, menu->name);
+        uint32_t title_length = 0;
+        while (menu->title[title_length] != '\0') ++title_length;
+        screen_cursor(1U, 41U - title_length / 2U);
+        console_write_text("\x1b[1m");
+        console_write_text(menu->title);
+        console_write_text("\x1b[0m");
+        menu_text_at(1U, 63U, "System: OPEN400I");
+        menu_text_at(3U, 2U, "Select one of the following:");
+        for (uint32_t i = 0; i < menu->count; ++i) {
+            const struct menu_item *item = &menu->items[i];
+            screen_cursor(5U + i + (item->number >= 90U ? 1U : 0U), 6U);
+            menu_number(item->number);
+            console_write_text(". ");
+            console_write_text(item->text);
+        }
+        menu_text_at(19U, 2U, "Selection or command");
+        menu_text_at(20U, 2U, "===>");
+        menu_text_at(22U, 2U, "F3=Exit   F12=Cancel   Enter=Run");
+        if (menu_note[0] != '\0') {
+            menu_text_at(24U, 2U, menu_note);
+            menu_note[0] = '\0';
+        } else if (waiting != 0) {
+            menu_text_at(24U, 2U, "New messages are waiting: Messages menu, option 1.");
+        }
+        int read;
+        if (tn5250_active()) {
+            read = tn5250_read_line(20U, 7U, 73U, menu_line, &menu_line_length);
+        } else {
+            screen_cursor(20U, 7U);
+            console_write_bytes(menu_line, menu_line_length);
+            read = screen_read_field(menu_line, 73U, &menu_line_length, 0);
+        }
+        if (read == SCREEN_F3 || (read == SCREEN_F12 && menu_depth == 0)) {
+            menu_active = 0;
+            menu_depth = 0;
+            menu_line_length = 0;
+            console_write_text("\x1b[2J\x1b[H");
+            return 0;
+        }
+        if (read == SCREEN_F12) {
+            --menu_depth;
+            menu_line_length = 0;
+            continue;
+        }
+        if (read != SCREEN_ENTER) continue;
+        uint32_t start = 0;
+        while (start < menu_line_length && menu_line[start] == ' ') ++start;
+        if (start == menu_line_length) continue;
+        uint32_t number = 0, digits = 0;
+        while (start + digits < menu_line_length && digits < 3U &&
+               menu_line[start + digits] >= '0' && menu_line[start + digits] <= '9') {
+            number = number * 10U + (uint32_t)(menu_line[start + digits] - '0');
+            ++digits;
+        }
+        if (digits != 0 && start + digits == menu_line_length) {
+            const struct menu_item *chosen = 0;
+            for (uint32_t i = 0; i < menu->count; ++i)
+                if (menu->items[i].number == number) chosen = &menu->items[i];
+            menu_line_length = 0;
+            if (chosen == 0) {
+                menu_set_note("That selection is not on this menu.");
+                continue;
+            }
+            if (chosen->kind == MENU_WORK) {
+                work_kind = (int)chosen->target;
+                work_filter_length = 0;
+                work_top = 0;
+                return work_relist(command, capacity);
+            }
+            if (chosen->kind == MENU_MESSAGES || chosen->kind == MENU_SEND) {
+                work_kind = WORK_MESSAGES;
+                int run = chosen->kind == MENU_MESSAGES ? message_screen(command, capacity)
+                                                        : send_message_screen(command, capacity);
+                if (run && chosen->kind == MENU_SEND) {
+                    work_kind = -1;
+                    menu_pause = 1;
+                }
+                if (run) return 1;
+                work_kind = -1;
+                continue;
+            }
+            if (chosen->kind == MENU_OPEN) {
+                if (menu_depth + 1U < sizeof(menu_stack) / sizeof(menu_stack[0]))
+                    menu_stack[++menu_depth] = chosen->target;
+                continue;
+            }
+            uint32_t n = 0;
+            while (chosen->command[n] != '\0' && n < 73U) {
+                menu_line[n] = chosen->command[n];
+                ++n;
+            }
+            menu_line_length = n;
+            if (chosen->kind == MENU_PROMPT) {
+                menu_set_note("Complete the command, then press Enter.");
+                continue;
+            }
+            start = 0;
+        }
+        uint32_t n = 0;
+        while (start + n < menu_line_length && n + 1U < capacity) {
+            command[n] = menu_line[start + n];
+            ++n;
+        }
+        while (n > 0 && command[n - 1U] == ' ') --n;
+        command[n] = '\0';
+        menu_line_length = 0;
+        console_write_text("\x1b[2J\x1b[H> ");
+        console_write_text(command);
+        console_write_text("\n");
+        menu_pause = 1;
+        return 1;
+    }
+}
+
+/*
+ * The sign-on display of a 5250 session. Its two fields are handed to the
+ * console's usual prompts as typed lines, so sign-on rules (disabled
+ * profiles, bad-password counts, setting a first password, expired
+ * passwords) stay in one place.
+ */
+static void signon_screen(void)
+{
+    static char values[2][40];
+    const uint32_t rows[2] = {12U, 13U}, cols[2] = {46U, 46U}, widths[2] = {10U, 32U};
+    for (;;) {
+        uint32_t lengths[2] = {0U, 0U};
+        console_write_text("\x1b[2J\x1b[H");
+        /* The logo: blocks of reverse color, white to red like the
+         * website's chrome-and-fire logo, with a horizon line under it.
+         * Gaps are two cells wide, since a 5250 attribute takes a cell. */
+        console_write_text(
+        "\x1b[2;10H\x1b[47m        \x1b[0m  \x1b[47m      \x1b[0m  \x1b[47m      \x1b[0m  \x1b[47m  \x1b[0m    \x1b[47m  \x1b[0m  \x1b[47m  \x1b[0m  \x1b[47m  \x1b[0m  \x1b[47m      \x1b[0m  \x1b[47m      \x1b[0m  \x1b[47m  \x1b[0m"
+        "\x1b[3;10H\x1b[46m  \x1b[0m    \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m      \x1b[46m    \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m  \x1b[46m  \x1b[0m    "
+        "\x1b[4;10H\x1b[44m  \x1b[0m    \x1b[44m  \x1b[0m  \x1b[44m      \x1b[0m  \x1b[44m    \x1b[0m    \x1b[44m  \x1b[0m  \x1b[44m    \x1b[0m  \x1b[44m      \x1b[0m  \x1b[44m  \x1b[0m  \x1b[44m  \x1b[0m  \x1b[44m  \x1b[0m  \x1b[44m  \x1b[0m  \x1b[44m  \x1b[0m"
+        "\x1b[5;10H\x1b[45m  \x1b[0m    \x1b[45m  \x1b[0m  \x1b[45m  \x1b[0m      \x1b[45m  \x1b[0m      \x1b[45m  \x1b[0m    \x1b[45m  \x1b[0m      \x1b[45m  \x1b[0m  \x1b[45m  \x1b[0m  \x1b[45m  \x1b[0m  \x1b[45m  \x1b[0m  \x1b[45m  \x1b[0m  \x1b[45m  \x1b[0m"
+        "\x1b[6;10H\x1b[41m        \x1b[0m  \x1b[41m  \x1b[0m      \x1b[41m      \x1b[0m  \x1b[41m  \x1b[0m    \x1b[41m  \x1b[0m      \x1b[41m  \x1b[0m  \x1b[41m      \x1b[0m  \x1b[41m      \x1b[0m  \x1b[41m  \x1b[0m");
+        console_write_text("\x1b[34m");
+        menu_text_at(7U, 10U, "______________________________________________________________");
+        console_write_text("\x1b[0m\x1b[36m");
+        menu_text_at(8U, 19U, "OPEN400I  -  5250 session  -  version " OPEN400I_VERSION "");
+        console_write_text("\x1b[0m");
+        screen_cursor(10U, 37U);
+        console_write_text("\x1b[1mSign On\x1b[0m");
+        menu_text_at(12U, 17U, "User  . . . . . . . . . :");
+        menu_text_at(13U, 17U, "Password  . . . . . . . :");
+        menu_text_at(15U, 17U, "Profiles:");
+        uint32_t count = profile_store_count();
+        for (uint32_t i = 0; i < count; ++i) {
+            const struct open400i_user_profile *profile = profile_store_get(i);
+            char name[12];
+            uint32_t n = 0;
+            while (n < sizeof(profile->name) && n + 1U < sizeof(name) && profile->name[n] != '\0') {
+                name[n] = profile->name[n];
+                ++n;
+            }
+            name[n] = '\0';
+            screen_cursor(15U, 27U + 11U * i);
+            console_write_text(name);
+        }
+        menu_text_at(16U, 17U, "A profile without a password chooses one next.");
+        menu_text_at(20U, 17U, "Open400i: an independent learning system, not IBM i.");
+        console_write_text("\x1b[33m");
+        menu_text_at(22U, 3U, "MIT License. Copyright (c) 2026 Mihai-Nicolae Popescu. See About, option 8.");
+        console_write_text("\x1b[0m");
+        if (signon_displays++ != 0)
+            menu_text_at(24U, 2U, "The last sign-on did not complete. Enter the user and password again.");
+        tn5250_hide_fields(2U);
+        int read = tn5250_read_fields(rows, cols, widths, values, lengths, 2U);
+        if (!tn5250_active()) return;
+        if (read != 0 || lengths[0] == 0) continue;
+        char keys[80];
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < lengths[0]; ++i) keys[k++] = values[0][i];
+        keys[k++] = '\r';
+        values[0][lengths[0]] = '\0';
+        int found = -1;
+        if (lengths[0] == 1U && values[0][0] >= '1' && values[0][0] <= '9' &&
+            (uint32_t)(values[0][0] - '1') < count)
+            found = values[0][0] - '1';
+        else
+            found = profile_store_find(values[0]);
+        if (found >= 0 && lengths[1] != 0 && profile_store_has_password((uint32_t)found)) {
+            for (uint32_t i = 0; i < lengths[1]; ++i) keys[k++] = values[1][i];
+            keys[k++] = '\r';
+        }
+        console_clear_bytes(values[1], sizeof(values[1]));
+        tn5250_push_keys(keys, k);
+        console_clear_bytes(keys, sizeof(keys));
+        console_write_text("\x1b[2J\x1b[H");
+        return;
+    }
+}
+
+/* Is text (length bytes) a whole number: digits with an optional '-'? */
+static int screen_number_ok(const char *text, uint32_t length)
+{
+    uint32_t start = length != 0 && text[0] == '-' ? 1U : 0U;
+    if (start == length) return 0;
+    for (uint32_t i = start; i < length; ++i)
+        if (text[i] < '0' || text[i] > '9') return 0;
+    return 1;
+}
+
+/* F7 / F8: moves the list a page if it can and redraws it; 1 if it moved. */
+static int screen_page(int key, int list)
+{
+    if (list < 0) return 0;
+    uint32_t rows = screen_length[list];
+    if (key == SCREEN_F7) {
+        if (screen_list_page == 0) return 0;
+        --screen_list_page;
+    } else {
+        if (screen_list_record((screen_list_page + 1U) * rows) == 0) return 0;
+        ++screen_list_page;
+    }
+    screen_draw_list((uint32_t)list);
+    return 1;
+}
+
+static void screen_message(const char *text)
+{
+    screen_cursor(24U, 1U);
+    console_write_text("\x1b[2K");
+    console_write_text(text);
+}
+
+/* SNDRCVF / SNDF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]: returns 0 or SCRIPT_ERROR. */
+static int script_screen(uint32_t user_id, const char *arguments, int read_input)
+{
+    char name[OPEN400I_OBJECT_NAME_BYTES];
+    int got = script_keyword_value(arguments, "DSPF", name, sizeof(name));
+    char mode[10];
+    int mode_got = script_keyword_value(arguments, "MODE", mode, sizeof(mode));
+    int block = mode_got > 0 && command_equals(mode, "*BLOCK");
+    if (got <= 0 || (mode_got != -1 && (!read_input || !block))) {
+        console_failure(OPEN400I_MSG_INPUT, read_input
+            ? "Usage: SNDRCVF DSPF(lib/name) [FKEY(&var)] [MODE(*BLOCK)]\n"
+            : "Usage: SNDF DSPF(lib/name)\n");
+        return SCRIPT_ERROR;
+    }
+    int length = object_store_get_as(user_id, name, (uint32_t)got, screen_source,
+                                     sizeof(screen_source));
+    if (length < 0) {
+        console_failure_result(length, length == -2 ? "Display file not found.\n"
+                                                    : "Display file could not be read.\n");
+        return SCRIPT_ERROR;
+    }
+    int count = screen_parse((uint32_t)length);
+    if (count < 0) {
+        failure_message_id = OPEN400I_MSG_INPUT;
+        return SCRIPT_ERROR;
+    }
+    int list = -1;
+    for (uint32_t i = 0; i < (uint32_t)count; ++i)
+        if (screen_kind[i] == 'L') list = (int)i;
+    screen_list_page = 0;
+    if (list >= 0 && !pf_load(user_id, screen_list_file, screen_list_length))
+        return SCRIPT_ERROR;
+    console_write_bytes("\x1b[2J", 4);
+    for (uint32_t i = 0; i < (uint32_t)count; ++i) screen_draw(i);
+    const char *key = "ENTER";
+    if (read_input && tn5250_active()) {
+        /* A 5250 session: all input fields on one screen, any mode. */
+        static char values[SCREEN_MAX_ITEMS][40];
+        uint32_t rows[SCREEN_MAX_ITEMS], cols[SCREEN_MAX_ITEMS], widths[SCREEN_MAX_ITEMS];
+        uint32_t lengths[SCREEN_MAX_ITEMS], item[SCREEN_MAX_ITEMS];
+        uint32_t fields = 0;
+        for (uint32_t i = 0; i < (uint32_t)count; ++i) {
+            if (screen_kind[i] != 'I') continue;
+            uint32_t index = (uint32_t)screen_var[i];
+            uint32_t n = script_var_lengths[index] < screen_length[i]
+                ? script_var_lengths[index] : screen_length[i];
+            for (uint32_t c = 0; c < n; ++c) values[fields][c] = script_var_values[index][c];
+            rows[fields] = screen_row[i];
+            cols[fields] = screen_col[i];
+            widths[fields] = screen_length[i];
+            lengths[fields] = n;
+            item[fields++] = i;
+        }
+        for (;;) {
+            int read = tn5250_read_fields(rows, cols, widths, values, lengths, fields);
+            if (read == SCREEN_F3 || read == SCREEN_F12) {
+                key = read == SCREEN_F3 ? "F3" : "F12";
+                break;
+            }
+            if (read == SCREEN_F7 || read == SCREEN_F8) {
+                (void)screen_page(read, list);
+                continue;
+            }
+            int bad = -1;
+            for (uint32_t f = 0; f < fields && bad < 0; ++f)
+                if (screen_type[item[f]] == 'S' && lengths[f] != 0 &&
+                    !screen_number_ok(values[f], lengths[f])) bad = (int)f;
+            if (bad >= 0) {
+                screen_message("Value must be a whole number (digits, optional -).");
+                continue;
+            }
+            for (uint32_t f = 0; f < fields; ++f) {
+                if (lengths[f] == 0) continue; /* an empty field keeps its value */
+                if (script_store_index((uint32_t)screen_var[item[f]], values[f], lengths[f]) != 1) {
+                    screen_cursor(24U, 1U);
+                    console_write_text("\n");
+                    return SCRIPT_ERROR;
+                }
+            }
+            break;
+        }
+        read_input = 2; /* done: skip the console readers below */
+    }
+    if (read_input == 1 && block) {
+        /* Block mode: edit any field, Enter submits them all. */
+        static char typed[SCREEN_MAX_ITEMS][40];
+        uint32_t typed_length[SCREEN_MAX_ITEMS];
+        int current = -1;
+        for (uint32_t i = 0; i < (uint32_t)count; ++i) {
+            if (screen_kind[i] != 'I') continue;
+            uint32_t index = (uint32_t)screen_var[i];
+            uint32_t n = script_var_lengths[index] < screen_length[i]
+                ? script_var_lengths[index] : screen_length[i];
+            for (uint32_t c = 0; c < n; ++c) typed[i][c] = script_var_values[index][c];
+            typed_length[i] = n;
+            if (current < 0) current = (int)i;
+        }
+        while (current >= 0) {
+            uint32_t i = (uint32_t)current;
+            screen_cursor(screen_row[i], screen_col[i] + typed_length[i]);
+            int read = screen_read_field(typed[i], screen_length[i], &typed_length[i], 1);
+            if (read == SCREEN_F3 || read == SCREEN_F12) {
+                key = read == SCREEN_F3 ? "F3" : "F12";
+                break;
+            }
+            if (read == SCREEN_F7 || read == SCREEN_F8) {
+                (void)screen_page(read, list);
+                continue;
+            }
+            if (read == SCREEN_NEXT || read == SCREEN_PREV) {
+                uint32_t step = read == SCREEN_NEXT ? 1U : (uint32_t)count - 1U;
+                uint32_t next = i;
+                do next = (next + step) % (uint32_t)count; while (screen_kind[next] != 'I');
+                current = (int)next;
+                continue;
+            }
+            /* Enter: every number field must hold a number. */
+            int bad = -1;
+            for (uint32_t f = 0; f < (uint32_t)count && bad < 0; ++f)
+                if (screen_kind[f] == 'I' && screen_type[f] == 'S' &&
+                    !screen_number_ok(typed[f], typed_length[f])) bad = (int)f;
+            if (bad >= 0) {
+                screen_message("Value must be a whole number (digits, optional -).");
+                current = bad;
+                continue;
+            }
+            for (uint32_t f = 0; f < (uint32_t)count; ++f) {
+                if (screen_kind[f] != 'I') continue;
+                if (script_store_index((uint32_t)screen_var[f], typed[f], typed_length[f]) != 1) {
+                    screen_cursor(24U, 1U);
+                    console_write_text("\n");
+                    return SCRIPT_ERROR;
+                }
+            }
+            break;
+        }
+    }
+    for (uint32_t i = 0; read_input == 1 && !block && i < (uint32_t)count; ++i) {
+        if (screen_kind[i] != 'I') continue;
+        char typed[40];
+        uint32_t typed_length = 0;
+        int read;
+        for (;;) {
+            screen_cursor(screen_row[i], screen_col[i]);
+            typed_length = 0;
+            read = screen_read_field(typed, screen_length[i], &typed_length, 0);
+            if (read == SCREEN_F7 || read == SCREEN_F8 || read == SCREEN_NEXT ||
+                read == SCREEN_PREV) {
+                if (read == SCREEN_F7 || read == SCREEN_F8) (void)screen_page(read, list);
+                screen_draw(i);
+                continue;
+            }
+            if (read != SCREEN_ENTER || typed_length == 0 || screen_type[i] != 'S' ||
+                screen_number_ok(typed, typed_length)) break;
+            screen_message("Value must be a whole number (digits, optional -).");
+        }
+        if (read == SCREEN_F3 || read == SCREEN_F12) {
+            key = read == SCREEN_F3 ? "F3" : "F12";
+            break;
+        }
+        if (typed_length == 0) continue; /* the shown value stays */
+        if (script_store_index((uint32_t)screen_var[i], typed, typed_length) != 1) {
+            screen_cursor(24U, 1U);
+            console_write_text("\n");
+            return SCRIPT_ERROR;
+        }
+    }
+    screen_cursor(24U, 1U);
+    console_write_text("\x1b[2K\n");
+    if (read_input) {
+        console_write_text("Screen ended with ");
+        console_write_text(key);
+        console_write_text(".\n");
+        uint32_t key_length = 0;
+        while (key[key_length] != '\0') ++key_length;
+        if (script_store_keyword(arguments, "FKEY", key, key_length) < 0) return SCRIPT_ERROR;
+    }
+    return 0;
 }
 
 /*
@@ -4715,6 +6622,10 @@ static int pf_check_numbers(const uint8_t *slot)
     console_write_bytes(field_name, used);
     if (type == 'L')
         console_failure(OPEN400I_MSG_INPUT, " must be a date: YYYY-MM-DD.\n");
+    else if (type == 'T')
+        console_failure(OPEN400I_MSG_INPUT, " must be a time: HH:MM:SS.\n");
+    else if (type == 'Z')
+        console_failure(OPEN400I_MSG_INPUT, " must be a timestamp: YYYY-MM-DD-HH.MM.SS.\n");
     else
         console_failure(OPEN400I_MSG_INPUT, " must be a number: digits, optionally starting with -.\n");
     return 0;
@@ -4776,20 +6687,28 @@ static int pf_values(uint8_t *slot, const char *text, int *matched)
         uint32_t length = 0, offset = 0;
         record_file_field(index, &field_name, &type, &length, &offset);
         uint8_t *target = slot + 1U + offset;
-        if (type == 'L' && used == 8U && script_upper(value[0]) == '*' &&
+        if ((type == 'L' || type == 'T' || type == 'Z') && used == 8U &&
+            script_upper(value[0]) == '*' &&
             script_upper(value[1]) == 'C' && script_upper(value[2]) == 'U' &&
             script_upper(value[3]) == 'R' && script_upper(value[4]) == 'R' &&
             script_upper(value[5]) == 'E' && script_upper(value[6]) == 'N' &&
             script_upper(value[7]) == 'T') {
-            /* *CURRENT: today's date from the firmware clock (UTC). */
+            /* *CURRENT: today's date or the time from the firmware clock (UTC). */
             struct clock_time now;
-            char time_text[8];
+            char date_text[10], time_text[8];
             if (!clock_read(&now)) {
                 console_failure(OPEN400I_MSG_FAILED, "Clock not available.\n");
                 return 0;
             }
-            clock_format(&now, value, time_text);
-            used = 10U;
+            clock_format(&now, date_text, time_text);
+            used = type == 'L' ? 10U : type == 'T' ? 8U : 19U;
+            for (uint32_t n = 0; n < 10U && type != 'T'; ++n) value[n] = date_text[n];
+            for (uint32_t n = 0; n < 8U && type == 'T'; ++n) value[n] = time_text[n];
+            if (type == 'Z') {
+                value[10] = '-';
+                for (uint32_t n = 0; n < 8U; ++n)
+                    value[11U + n] = n == 2U || n == 5U ? '.' : time_text[n];
+            }
         }
         int fits = used <= length;
         if (type == 'S') {
@@ -4862,7 +6781,7 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
                                 uint8_t lengths[8], uint32_t *key_fields)
 {
     static const char usage[] =
-        "Usage: CRTPF library/file FIELDS(name:An|Sn|L ...) [KEYFLD(name)]: up to 8 fields, A 1-128, S 1-9 digits, L a date, 128 in all\n";
+        "Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name)]: up to 8 fields, A 1-128, S 1-9 digits, L a date, T a time, Z a timestamp, 128 in all\n";
     char raw[176];
     int got = script_keyword_value(arguments, "FIELDS", raw, sizeof(raw));
     if (got <= 0) {
@@ -4886,7 +6805,8 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
         if (used == 0 || used > 10U || *p != ':') { bad = 1; break; }
         for (uint32_t n = used; n < 10U; ++n) names[count * 10U + n] = ' ';
         ++p;
-        char type = *p == 'a' ? 'A' : *p == 's' ? 'S' : *p == 'l' ? 'L' : *p;
+        char type = *p == 'a' ? 'A' : *p == 's' ? 'S' : *p == 'l' ? 'L' : *p == 't' ? 'T' :
+                    *p == 'z' ? 'Z' : *p;
         ++p;
         uint32_t length = 0, digits = 0;
         while (*p >= '0' && *p <= '9' && digits < 4U) {
@@ -4894,6 +6814,8 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
             ++digits;
         }
         if (type == 'L' && digits == 0) { length = 10U; digits = 1U; } /* a date */
+        if (type == 'T' && digits == 0) { length = 8U; digits = 1U; }  /* a time */
+        if (type == 'Z' && digits == 0) { length = 19U; digits = 1U; } /* a timestamp */
         if (digits == 0 || (*p != ' ' && *p != '\0') || length > 255U) { bad = 1; break; }
         types[count] = type;
         lengths[count] = (uint8_t)length;
@@ -5221,13 +7143,87 @@ static void command_authorization_list(uint32_t user_id, const char *arguments, 
  * zero bytes, value length (4), the name, the value; then FNV-1a over all
  * of it. The whole save file must fit in one object (16384 bytes).
  *
+ * Larger libraries (2026-12-06) are saved as the same image cut into parts:
+ * the save file object and lib/name.2 ... lib/name.8, each "O4SF0002": the
+ * library (16), part number and part count (2 each), the whole image's
+ * length and FNV (4 each), a slice of the image, and FNV over the part.
+ * Restoring checks every part against the image's length and FNV, so parts
+ * of two different saves never mix. A part name needs room for ".n", so a
+ * multi-part save file's name is at most 13 characters.
+ *
  * Differences from IBM i: the save file is an ordinary object (no CRTSAVF,
  * no tape or optical devices), there is no SAVOBJ, members, or change
  * dates; private authorities and authorization lists are not saved, and
  * restored objects belong to the profile that restores them.
  */
 #define SAVF_HEADER_BYTES 28U
-static uint8_t savf_buffer[OPEN400I_OBJECT_MAX_BYTES];
+#define SAVF_MAX_PARTS 8U
+#define SAVF_PART_HEADER 36U
+#define SAVF_PART_PAYLOAD (OPEN400I_OBJECT_MAX_BYTES - SAVF_PART_HEADER - 4U)
+#define SAVF_IMAGE_MAX (SAVF_MAX_PARTS * SAVF_PART_PAYLOAD)
+static uint8_t savf_buffer[SAVF_IMAGE_MAX];
+static uint8_t savf_part[OPEN400I_OBJECT_MAX_BYTES];
+static uint32_t savf_loaded_parts;
+
+/* lib/name.N for part N (2-8) of a save file; 0 if the name gets too long. */
+static int savf_part_name(const char *savf, uint32_t savf_length, uint32_t part,
+                          char out[OPEN400I_OBJECT_NAME_BYTES], uint32_t *length)
+{
+    uint32_t short_length = 0;
+    while (short_length < savf_length && savf[savf_length - 1U - short_length] != '/')
+        ++short_length;
+    if (short_length + 2U > 15U || savf_length + 2U >= OPEN400I_OBJECT_NAME_BYTES) return 0;
+    for (uint32_t i = 0; i < savf_length; ++i) out[i] = savf[i];
+    out[savf_length] = '.';
+    out[savf_length + 1U] = (char)('0' + part);
+    out[savf_length + 2U] = '\0';
+    *length = savf_length + 2U;
+    return 1;
+}
+
+/*
+ * Puts a multi-part save file (part 1 already in savf_part, got bytes) back
+ * together into savf_buffer. Returns the image length, or 0 (part number
+ * printed when one is missing or does not belong).
+ */
+static uint32_t savf_assemble(uint32_t user_id, const char *savf, uint32_t savf_length,
+                              uint32_t got)
+{
+    uint32_t parts = 0, image_length = 0, image_hash = 0, filled = 0;
+    for (uint32_t part = 1; ; ++part) {
+        if (part != 1U) {
+            char name[OPEN400I_OBJECT_NAME_BYTES];
+            uint32_t length = 0;
+            int read = savf_part_name(savf, savf_length, part, name, &length)
+                ? object_store_get_as(user_id, name, length, savf_part, sizeof(savf_part)) : -2;
+            got = read < 0 ? 0U : (uint32_t)read;
+        }
+        int ok = got >= SAVF_PART_HEADER + 5U &&
+                 job_queue_checksum(savf_part, got - 4U) == job_log_get_be32(savf_part, got - 4U) &&
+                 savf_part[7] == '2' && savf_part[24] == 0 && savf_part[25] == part &&
+                 savf_part[26] == 0;
+        if (ok && part == 1U) {
+            parts = savf_part[27];
+            image_length = job_log_get_be32(savf_part, 28);
+            image_hash = job_log_get_be32(savf_part, 32);
+            ok = parts >= 2U && parts <= SAVF_MAX_PARTS && image_length <= SAVF_IMAGE_MAX;
+        }
+        ok = ok && savf_part[27] == parts && job_log_get_be32(savf_part, 28) == image_length &&
+             job_log_get_be32(savf_part, 32) == image_hash &&
+             filled + (got - SAVF_PART_HEADER - 4U) <= image_length;
+        if (!ok) {
+            console_write_text("Save file part ");
+            console_write_u32(part);
+            console_write_text(" is missing, damaged, or from another save.\n");
+            return 0;
+        }
+        for (uint32_t i = SAVF_PART_HEADER; i < got - 4U; ++i) savf_buffer[filled++] = savf_part[i];
+        if (part == parts) break;
+    }
+    if (filled != image_length || job_queue_checksum(savf_buffer, filled) != image_hash) return 0;
+    savf_loaded_parts = parts;
+    return filled;
+}
 static uint8_t savf_objects[OPEN400I_OBJECT_LIST_MAX_BYTES];
 
 static int savf_keyword_name(const char *arguments, const char *keyword, char *out,
@@ -5255,7 +7251,7 @@ static int savf_keyword_name(const char *arguments, const char *keyword, char *o
 /* Loads and checks a save file into savf_buffer; returns its length or 0. */
 static uint32_t savf_load(uint32_t user_id, const char *name, uint32_t length)
 {
-    int got = object_store_get_as(user_id, name, length, savf_buffer, sizeof(savf_buffer));
+    int got = object_store_get_as(user_id, name, length, savf_part, sizeof(savf_part));
     if (got < 0) {
         console_write_text(got == -2 ? "Save file not found.\n"
                                      : "Save file read failed or access denied.\n");
@@ -5263,6 +7259,14 @@ static uint32_t savf_load(uint32_t user_id, const char *name, uint32_t length)
     }
     static const char magic[8] = {'O','4','S','F','0','0','0','1'};
     uint32_t size = (uint32_t)got;
+    savf_loaded_parts = 1;
+    int multi = size > 8U;
+    for (uint32_t i = 0; multi && i < 7U; ++i) multi = savf_part[i] == (uint8_t)magic[i];
+    if (multi && savf_part[7] == '2') {
+        size = savf_assemble(user_id, name, length, size);
+    } else {
+        for (uint32_t i = 0; i < size; ++i) savf_buffer[i] = savf_part[i];
+    }
     int ok = size >= SAVF_HEADER_BYTES + 4U;
     for (uint32_t i = 0; ok && i < 8U; ++i) ok = savf_buffer[i] == (uint8_t)magic[i];
     ok = ok && job_queue_checksum(savf_buffer, size - 4U) ==
@@ -5326,21 +7330,30 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             uint32_t n = 0;
             while (n < library_length && name[n] == library[n]) ++n;
             if (n != library_length) continue;
-            if (length == savf_length) {
+            if (length == savf_length || (length == savf_length + 2U &&
+                                          name[savf_length] == '.' &&
+                                          name[savf_length + 1U] >= '2' &&
+                                          name[savf_length + 1U] <= '8')) {
                 uint32_t same = 0;
-                while (same < length && name[same] == savf[same]) ++same;
-                if (same == length) continue; /* not the save file itself */
+                while (same < savf_length && name[same] == savf[same]) ++same;
+                if (same == savf_length) continue; /* not the save file or its parts */
             }
-            int value = object_store_get_as(user_id, name, length, object_display_buffer,
-                                            sizeof(object_display_buffer));
             uint32_t owner = 0, group = 0, flags = 0;
-            if (value < 0 || object_store_get_authority(name, length, &owner, &group, &flags) != 0)
+            if (object_store_get_authority(name, length, &owner, &group, &flags) != 0)
                 continue;
+            /* The value is read straight into its place in the image, so
+             * objects of up to 64 KiB (2026-12-06) need no second buffer. */
             uint32_t short_length = length - library_length - 1U;
-            if (at + 8U + short_length + (uint32_t)value + 4U > sizeof(savf_buffer)) {
-                console_failure(OPEN400I_MSG_FULL, "The library does not fit in one save file (16384 bytes); nothing saved.\n");
+            uint32_t value_at = at + 8U + short_length;
+            int value = value_at + 4U < sizeof(savf_buffer)
+                ? object_store_get_as(user_id, name, length, savf_buffer + value_at,
+                                      sizeof(savf_buffer) - value_at - 4U)
+                : -28;
+            if (value == -28) {
+                console_failure(OPEN400I_MSG_FULL, "The library does not fit in a save file (8 parts of 16384 bytes); nothing saved.\n");
                 return;
             }
+            if (value < 0) continue; /* not readable by you: not saved */
             savf_buffer[at] = (uint8_t)short_length;
             savf_buffer[at + 1U] = (uint8_t)flags;
             savf_buffer[at + 2U] = 0;
@@ -5349,7 +7362,7 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             at += 8U;
             for (uint32_t c = 0; c < short_length; ++c)
                 savf_buffer[at++] = (uint8_t)name[library_length + 1U + c];
-            for (int c = 0; c < value; ++c) savf_buffer[at++] = object_display_buffer[c];
+            at += (uint32_t)value;
             ++saved;
         }
         job_log_put_be32(savf_buffer, 24, saved);
@@ -5362,15 +7375,63 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             console_failure(OPEN400I_MSG_NOTFOUND, "Save file library not found or access denied.\n");
             return;
         }
-        if (object_store_put_as(user_id, savf, savf_length, savf_buffer, at + 4U) != 0) {
+        uint32_t image = at + 4U;
+        uint32_t parts = image <= OPEN400I_OBJECT_MAX_BYTES
+            ? 1U : (image + SAVF_PART_PAYLOAD - 1U) / SAVF_PART_PAYLOAD;
+        char part_name[OPEN400I_OBJECT_NAME_BYTES];
+        uint32_t part_length = 0;
+        if (parts > 1U && !savf_part_name(savf, savf_length, 2U, part_name, &part_length)) {
+            console_failure(OPEN400I_MSG_INPUT, "This library needs a save file in parts; its name may have at most 13 characters.\n");
+            return;
+        }
+        /* Parts 2..n first, then part 1, which names how many there are. */
+        uint32_t image_hash = job_queue_checksum(savf_buffer, image);
+        for (uint32_t part = parts; part >= 1U && parts > 1U; --part) {
+            uint32_t from = (part - 1U) * SAVF_PART_PAYLOAD;
+            uint32_t slice = image - from < SAVF_PART_PAYLOAD ? image - from : SAVF_PART_PAYLOAD;
+            for (uint32_t i = 0; i < SAVF_PART_HEADER; ++i) savf_part[i] = 0;
+            static const char magic2[8] = {'O','4','S','F','0','0','0','2'};
+            for (uint32_t i = 0; i < 8U; ++i) savf_part[i] = (uint8_t)magic2[i];
+            for (uint32_t i = 0; i < library_length; ++i) savf_part[8U + i] = (uint8_t)library[i];
+            savf_part[25] = (uint8_t)part;
+            savf_part[27] = (uint8_t)parts;
+            job_log_put_be32(savf_part, 28, image);
+            job_log_put_be32(savf_part, 32, image_hash);
+            for (uint32_t i = 0; i < slice; ++i) savf_part[SAVF_PART_HEADER + i] = savf_buffer[from + i];
+            uint32_t end = SAVF_PART_HEADER + slice;
+            job_log_put_be32(savf_part, end, job_queue_checksum(savf_part, end));
+            int written;
+            if (part == 1U) {
+                written = object_store_put_as(user_id, savf, savf_length, savf_part, end + 4U);
+            } else {
+                (void)savf_part_name(savf, savf_length, part, part_name, &part_length);
+                written = object_store_put_as(user_id, part_name, part_length, savf_part, end + 4U);
+            }
+            if (written != 0) {
+                console_failure(OPEN400I_MSG_AUTH, "Save file write failed or access denied.\n");
+                return;
+            }
+        }
+        if (parts == 1U &&
+            object_store_put_as(user_id, savf, savf_length, savf_buffer, image) != 0) {
             console_failure(OPEN400I_MSG_AUTH, "Save file write failed or access denied.\n");
             return;
         }
+        /* Parts an earlier, larger save left behind are no longer needed. */
+        for (uint32_t part = parts + 1U; part <= SAVF_MAX_PARTS; ++part)
+            if (savf_part_name(savf, savf_length, part, part_name, &part_length))
+                (void)object_store_delete_as(user_id, part_name, part_length);
         command_completed = 1;
         console_write_u32(saved);
         console_write_text(" object(s) saved, ");
-        console_write_u32(at + 4U);
-        console_write_text(" bytes.\n");
+        console_write_u32(image);
+        console_write_text(" bytes");
+        if (parts > 1U) {
+            console_write_text(" in ");
+            console_write_u32(parts);
+            console_write_text(" parts");
+        }
+        console_write_text(".\n");
         return;
     }
     uint32_t size = savf_load(user_id, savf, savf_length);
@@ -5390,7 +7451,13 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
         console_write_bytes(library, library_length);
         console_write_text(", ");
         console_write_u32(count);
-        console_write_text(" object(s)\n");
+        console_write_text(" object(s)");
+        if (savf_loaded_parts > 1U) {
+            console_write_text(", in ");
+            console_write_u32(savf_loaded_parts);
+            console_write_text(" parts");
+        }
+        console_write_text("\n");
         uint32_t at = SAVF_HEADER_BYTES;
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t name_length = savf_buffer[at];
@@ -5475,8 +7542,34 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
     console_write_text(".\n");
 }
 
+/* The SQL subset in kernel/sql.c, and what it needs from here. */
+void open400i_sql_failure(uint32_t message_id, const char *text)
+{
+    console_failure(message_id, text);
+}
+
+int open400i_sql_create_file(uint32_t user_id, const char *crtpf_arguments)
+{
+    command_completed = 0;
+    command_record_file(user_id, crtpf_arguments, 0);
+    return command_completed;
+}
+
+int open400i_sql_delete_object(uint32_t user_id, const char *name)
+{
+    command_completed = 0;
+    command_delete_object(user_id, name);
+    return command_completed;
+}
+
 static void command_record_file(uint32_t user_id, const char *arguments, int which)
 {
+    if (which == 19) {
+        /* A script job's statements belong to that job; the console's to 0. */
+        uint32_t session = console_capture_active ? script_job_number : 0U;
+        if (sql_execute(user_id, session, arguments)) command_completed = 1;
+        return;
+    }
     if (which >= 16) {
         command_save_restore(user_id, arguments, which - 16);
         return;
@@ -5806,13 +7899,18 @@ static int script_retrieve_record(uint32_t user_id, const char *arguments)
     return 0;
 }
 
+static void job_yield(void);
+
 /*
  * RCVDTAQ DTAQ(library/name) VAR(&name) [KEY(k) [ORDER(*EQ|*NE|*GT|*GE|*LT|
- * *LE)]] (scripts): removes the oldest entry (with KEY, the oldest whose key
- * compares to k as ORDER says, default *EQ) and stores it in a *CHAR
- * variable. An empty queue or no matching key is a command failure, so
- * MONMSG can catch it; nothing waits. An entry longer than the variable
- * stays on the queue.
+ * *LE)]] [WAIT(seconds)] (scripts): removes the oldest entry (with KEY, the
+ * oldest whose key compares to k as ORDER says, default *EQ) and stores it
+ * in a *CHAR variable. Without WAIT an empty queue or no matching key is a
+ * command failure at once, so MONMSG can catch it. WAIT(1-60) (2026-12-06)
+ * looks again every 50 ms until an entry comes or the time is up, then
+ * fails the same way; under RUNJOB *ALL MAXACT(n) the other active jobs run
+ * meanwhile, so one of them can send the entry. An entry longer than the
+ * variable stays on the queue.
  */
 static int script_receive_data_queue(uint32_t user_id, const char *arguments)
 {
@@ -5824,7 +7922,7 @@ static int script_receive_data_queue(uint32_t user_id, const char *arguments)
         ? script_var_find(variable + 1, (uint32_t)got - 1U) : -1;
     if (script_keyword_value(arguments, "DTAQ", raw, sizeof(raw)) <= 0 ||
         script_substitute(raw, queue) != 0 || index < 0) {
-        console_failure(OPEN400I_MSG_INPUT, "Usage: RCVDTAQ DTAQ(library/name) VAR(&name) [KEY(k) [ORDER(*EQ)]]\n");
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RCVDTAQ DTAQ(library/name) VAR(&name) [KEY(k) [ORDER(*EQ)]] [WAIT(s)]\n");
         return SCRIPT_ERROR;
     }
     char raw_key[40];
@@ -5859,13 +7957,32 @@ static int script_receive_data_queue(uint32_t user_id, const char *arguments)
         }
         order = found;
     }
+    char raw_wait[8];
+    int32_t wait_seconds = 0;
+    int got_wait = script_keyword_value(arguments, "WAIT", raw_wait, sizeof(raw_wait));
+    if (got_wait != -1 &&
+        (got_wait <= 0 || !script_parse_integer(raw_wait, &wait_seconds) ||
+         wait_seconds < 1 || wait_seconds > 60)) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RCVDTAQ ... WAIT(seconds), 1-60\n");
+        return SCRIPT_ERROR;
+    }
     const char *cursor = queue;
     char name[OPEN400I_OBJECT_NAME_BYTES];
     uint32_t length = command_object_name(&cursor, name);
     if (length == 0) return SCRIPT_ERROR;
     char text[OPEN400I_DATA_QUEUE_MAX_ENTRY];
-    int result = data_queue_receive_key_as(user_id, name, length, key, key_length,
+    uint64_t wait_start = console_timebase();
+    uint64_t wait_ticks = open400i_timebase_hz * (uint64_t)wait_seconds;
+    int result;
+    for (;;) {
+        result = data_queue_receive_key_as(user_id, name, length, key, key_length,
                                            order, text, script_var_limits[index]);
+        if ((result != -11 && result != -61) ||
+            console_timebase() - wait_start >= wait_ticks) break;
+        uint64_t poll_start = console_timebase();
+        while (console_timebase() - poll_start < open400i_timebase_hz / 20U)
+            job_yield();
+    }
     if (result < 0) {
         dq_report(result);
         return SCRIPT_COMMAND_FAILED;
@@ -5877,20 +7994,340 @@ static int script_receive_data_queue(uint32_t user_id, const char *arguments)
 }
 
 /*
+ * System reply list, SYSTEM/RPYLIST (2026-12-06; kernel-owned). Record:
+ * "O4RPL001", entry count (4), up to RPYL_MAX entries in ascending
+ * sequence order, then FNV-1a over everything before it. Entry (44 bytes):
+ * sequence number (4, 1-9999), message ID (8: "*ANY" or three letters and
+ * four digits, zero-filled), compare text (20, zero-filled; empty matches
+ * any message), reply (12: "*DFT" or up to 10 characters, zero-filled).
+ * Security administrators change it with ADDRPYLE / RMVRPYLE; WRKRPYLE
+ * shows it. A script job that ran CHGJOB INQMSGRPY(*SYSRPYL) gets each
+ * inquiry answered by the first entry whose ID and compare text match.
+ * Unlike IBM i: 16 entries, the compare text matches anywhere in the
+ * message text (no start position), no DUMP option, the list starts empty,
+ * and message IDs are not checked against any message file.
+ */
+#define RPYL_MAX 16U
+#define RPYL_HEADER 12U
+#define RPYL_ENTRY 44U
+static const char rpyl_name[] = "SYSTEM/RPYLIST";
+static uint8_t rpyl_buffer[RPYL_HEADER + RPYL_MAX * RPYL_ENTRY + 4U];
+
+/* Loads the reply list; returns its entry count (0 if none yet), or -1. */
+static int rpyl_load(void)
+{
+    int got = object_store_get_as(0U, rpyl_name, sizeof(rpyl_name) - 1U,
+                                  rpyl_buffer, sizeof(rpyl_buffer));
+    if (got == -2) return 0;
+    static const char magic[] = "O4RPL001";
+    if (got < (int)(RPYL_HEADER + 4U)) return -1;
+    for (uint32_t i = 0; i < 8U; ++i)
+        if (rpyl_buffer[i] != (uint8_t)magic[i]) return -1;
+    uint32_t count = job_log_get_be32(rpyl_buffer, 8);
+    uint32_t end = RPYL_HEADER + count * RPYL_ENTRY;
+    if (count > RPYL_MAX || (uint32_t)got != end + 4U ||
+        job_queue_checksum(rpyl_buffer, end) != job_log_get_be32(rpyl_buffer, end))
+        return -1;
+    return (int)count;
+}
+
+static int rpyl_save(uint32_t count)
+{
+    static const char magic[] = "O4RPL001";
+    for (uint32_t i = 0; i < 8U; ++i) rpyl_buffer[i] = (uint8_t)magic[i];
+    job_log_put_be32(rpyl_buffer, 8, count);
+    uint32_t end = RPYL_HEADER + count * RPYL_ENTRY;
+    job_log_put_be32(rpyl_buffer, end, job_queue_checksum(rpyl_buffer, end));
+    return object_store_put(rpyl_name, sizeof(rpyl_name) - 1U, rpyl_buffer, end + 4U);
+}
+
+/* Copies a zero-filled field of entry `entry` into out (NUL-terminated). */
+static void rpyl_field(uint32_t entry, uint32_t offset, uint32_t width, char *out)
+{
+    const uint8_t *field = rpyl_buffer + RPYL_HEADER + entry * RPYL_ENTRY + offset;
+    uint32_t n = 0;
+    while (n < width && field[n] != 0) {
+        out[n] = (char)field[n];
+        ++n;
+    }
+    out[n] = '\0';
+}
+
+static void rpyl_put_field(uint32_t entry, uint32_t offset, uint32_t width, const char *text)
+{
+    uint8_t *field = rpyl_buffer + RPYL_HEADER + entry * RPYL_ENTRY + offset;
+    uint32_t n = 0;
+    for (; n < width && text[n] != '\0'; ++n) field[n] = (uint8_t)text[n];
+    for (; n < width; ++n) field[n] = 0;
+}
+
+/* Folds text to uppercase; 1 if it is three letters and four digits. */
+static int message_id_valid(char *text)
+{
+    uint32_t n = 0;
+    for (; text[n] != '\0'; ++n) text[n] = script_upper(text[n]);
+    if (n != 7U) return 0;
+    for (uint32_t i = 0; i < 7U; ++i) {
+        if (i < 3U ? (text[i] < 'A' || text[i] > 'Z') : (text[i] < '0' || text[i] > '9'))
+            return 0;
+    }
+    return 1;
+}
+
+/* Loads the list for a change; prints why and returns -1 when damaged. */
+static int rpyl_load_for_change(void)
+{
+    int count = rpyl_load();
+    if (count < 0)
+        console_failure(OPEN400I_MSG_DAMAGED, "The reply list is damaged; nothing changed.\n");
+    return count;
+}
+
+/* ADDRPYLE SEQNBR(n) MSGID(id|*ANY) [CMPDTA(text)] RPY(reply|*DFT) */
+static void command_add_reply_entry(uint32_t user_id, const char *arguments)
+{
+    if (!command_require_admin(user_id)) return;
+    char sequence_text[8], id[12], compare[24], reply[16];
+    int32_t sequence = 0;
+    int got_sequence = script_keyword_value(arguments, "SEQNBR", sequence_text, sizeof(sequence_text));
+    int got_id = script_keyword_value(arguments, "MSGID", id, sizeof(id));
+    int got_compare = script_keyword_value(arguments, "CMPDTA", compare, sizeof(compare));
+    int got_reply = script_keyword_value(arguments, "RPY", reply, sizeof(reply));
+    if (got_id > 0 && command_equals(id, "*ANY")) {
+        id[1] = 'A'; id[2] = 'N'; id[3] = 'Y';
+    } else if (got_id > 0 && !message_id_valid(id)) {
+        got_id = 0;
+    }
+    if (got_compare == -1) compare[0] = '\0';
+    if (got_sequence <= 0 || !script_parse_integer(sequence_text, &sequence) ||
+        sequence < 1 || sequence > 9999 || got_id <= 0 || got_compare == 0 ||
+        got_compare == -2 || got_compare > 20 || got_reply <= 0 || got_reply > 10) {
+        console_failure(OPEN400I_MSG_INPUT,
+            "Usage: ADDRPYLE SEQNBR(1-9999) MSGID(abcnnnn|*ANY) [CMPDTA(text)] RPY(reply|*DFT)\n");
+        return;
+    }
+    for (int i = 0; i < got_reply; ++i) reply[i] = script_upper(reply[i]);
+    int loaded = rpyl_load_for_change();
+    if (loaded < 0) return;
+    uint32_t count = (uint32_t)loaded, at = 0;
+    while (at < count &&
+           job_log_get_be32(rpyl_buffer, RPYL_HEADER + at * RPYL_ENTRY) < (uint32_t)sequence)
+        ++at;
+    if (at < count &&
+        job_log_get_be32(rpyl_buffer, RPYL_HEADER + at * RPYL_ENTRY) == (uint32_t)sequence) {
+        console_failure(OPEN400I_MSG_EXISTS, "That sequence number is already in the reply list.\n");
+        return;
+    }
+    if (count >= RPYL_MAX) {
+        console_failure(OPEN400I_MSG_FULL, "The reply list is full (16 entries).\n");
+        return;
+    }
+    for (uint32_t i = RPYL_HEADER + count * RPYL_ENTRY;
+         i > RPYL_HEADER + at * RPYL_ENTRY; --i)
+        rpyl_buffer[i - 1U + RPYL_ENTRY] = rpyl_buffer[i - 1U];
+    job_log_put_be32(rpyl_buffer, RPYL_HEADER + at * RPYL_ENTRY, (uint32_t)sequence);
+    rpyl_put_field(at, 4U, 8U, id);
+    rpyl_put_field(at, 12U, 20U, compare);
+    rpyl_put_field(at, 32U, 12U, reply);
+    if (rpyl_save(count + 1U) != 0) {
+        console_failure(OPEN400I_MSG_STORAGE, "The reply list could not be saved.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Reply list entry ");
+    console_write_u32((uint32_t)sequence);
+    console_write_text(" added.\n");
+}
+
+/* RMVRPYLE SEQNBR(n) */
+static void command_remove_reply_entry(uint32_t user_id, const char *arguments)
+{
+    if (!command_require_admin(user_id)) return;
+    char sequence_text[8];
+    int32_t sequence = 0;
+    if (script_keyword_value(arguments, "SEQNBR", sequence_text, sizeof(sequence_text)) <= 0 ||
+        !script_parse_integer(sequence_text, &sequence) || sequence < 1 || sequence > 9999) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RMVRPYLE SEQNBR(1-9999)\n");
+        return;
+    }
+    int loaded = rpyl_load_for_change();
+    if (loaded < 0) return;
+    uint32_t count = (uint32_t)loaded, at = 0;
+    while (at < count &&
+           job_log_get_be32(rpyl_buffer, RPYL_HEADER + at * RPYL_ENTRY) != (uint32_t)sequence)
+        ++at;
+    if (at == count) {
+        console_failure(OPEN400I_MSG_NODATA, "No reply list entry has that sequence number.\n");
+        return;
+    }
+    for (uint32_t i = RPYL_HEADER + at * RPYL_ENTRY;
+         i < RPYL_HEADER + (count - 1U) * RPYL_ENTRY; ++i)
+        rpyl_buffer[i] = rpyl_buffer[i + RPYL_ENTRY];
+    if (rpyl_save(count - 1U) != 0) {
+        console_failure(OPEN400I_MSG_STORAGE, "The reply list could not be saved.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Reply list entry ");
+    console_write_u32((uint32_t)sequence);
+    console_write_text(" removed.\n");
+}
+
+/* WRKRPYLE: anyone signed on may look at the list. */
+static void command_display_reply_list(void)
+{
+    int count = rpyl_load();
+    if (count < 0) {
+        console_failure(OPEN400I_MSG_DAMAGED, "The reply list is damaged.\n");
+        return;
+    }
+    console_write_text("System reply list: ");
+    console_write_u32((uint32_t)count);
+    console_write_text(" of 16 entries\n");
+    if (count == 0) return;
+    console_write_text("  SEQ   MSGID    REPLY       COMPARE TEXT\n");
+    for (uint32_t i = 0; i < (uint32_t)count; ++i) {
+        char number[12], text[24];
+        uint32_t length = script_format_integer(
+            (int32_t)job_log_get_be32(rpyl_buffer, RPYL_HEADER + i * RPYL_ENTRY), number);
+        number[length] = '\0';
+        console_write_text("  ");
+        console_write_padded(number, 6U);
+        rpyl_field(i, 4U, 8U, text);
+        console_write_padded(text, 9U);
+        rpyl_field(i, 32U, 12U, text);
+        console_write_padded(text, 12U);
+        rpyl_field(i, 12U, 20U, text);
+        console_write_text(text);
+        console_write_text("\n");
+    }
+}
+
+/* Inquiry answering for this job: CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL). */
+#define INQUIRY_REQUIRED 0U
+#define INQUIRY_DEFAULT 1U
+#define INQUIRY_REPLY_LIST 2U
+static uint32_t script_inquiry_mode;
+
+/*
+ * CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL) (scripts, 2026-12-06): who answers
+ * this job's inquiries. *RQD (the start of every job) asks the operator;
+ * *DFT takes the inquiry's DFT() without asking; *SYSRPYL looks in the
+ * system reply list first. Either falls back to asking the operator when
+ * it has no answer. Unlike IBM i, CHGJOB changes nothing else and only the
+ * running job, and SBMJOB has no INQMSGRPY.
+ */
+static int script_change_job(const char *arguments)
+{
+    char raw[12];
+    int got = script_keyword_value(arguments, "INQMSGRPY", raw, sizeof(raw));
+    if (got > 0 && command_equals(raw, "*RQD")) script_inquiry_mode = INQUIRY_REQUIRED;
+    else if (got > 0 && command_equals(raw, "*DFT")) script_inquiry_mode = INQUIRY_DEFAULT;
+    else if (got > 0 && command_equals(raw, "*SYSRPYL")) script_inquiry_mode = INQUIRY_REPLY_LIST;
+    else {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL)\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* Is reply (length bytes, uppercase) one of the inquiry's VALUES words? */
+static int inquiry_reply_allowed(char words[8][11], uint32_t word_count,
+                                 const char *reply, uint32_t length)
+{
+    if (word_count == 0) return 1;
+    for (uint32_t w = 0; w < word_count; ++w) {
+        uint32_t n = 0;
+        while (n < length && words[w][n] == reply[n]) ++n;
+        if (n == length && words[w][n] == '\0') return 1;
+    }
+    return 0;
+}
+
+/* Does text contain part (any case)? An empty part is everywhere. */
+static int text_contains(const char *text, const char *part)
+{
+    for (uint32_t start = 0; ; ++start) {
+        uint32_t n = 0;
+        while (part[n] != '\0' && text[start + n] != '\0' &&
+               script_upper(text[start + n]) == script_upper(part[n]))
+            ++n;
+        if (part[n] == '\0') return 1;
+        if (text[start] == '\0') return 0;
+    }
+}
+
+/*
+ * Answers an inquiry without the operator if this job's INQMSGRPY allows:
+ * copies the reply into out (11 bytes) and returns its length, or 0.
+ */
+static uint32_t inquiry_automatic_reply(const char *id, const char *message,
+                                        char words[8][11], uint32_t word_count,
+                                        const char *fallback, char out[11])
+{
+    if (script_inquiry_mode == INQUIRY_DEFAULT && fallback[0] != '\0') {
+        uint32_t n = 0;
+        for (; fallback[n] != '\0' && n < 10U; ++n) out[n] = fallback[n];
+        out[n] = '\0';
+        if (fallback[n] != '\0') return 0; /* longer than any reply */
+        console_write_text("Reply (the default, INQMSGRPY(*DFT)): ");
+        console_write_text(out);
+        console_write_text("\n");
+        return n;
+    }
+    if (script_inquiry_mode != INQUIRY_REPLY_LIST) return 0;
+    int count = rpyl_load();
+    if (count < 0) {
+        console_write_text("The reply list is damaged; asking the operator.\n");
+        return 0;
+    }
+    for (uint32_t i = 0; i < (uint32_t)count; ++i) {
+        char entry_id[9], compare[21], reply[13];
+        rpyl_field(i, 4U, 8U, entry_id);
+        rpyl_field(i, 12U, 20U, compare);
+        rpyl_field(i, 32U, 12U, reply);
+        if (!command_equals(entry_id, "*ANY") && !command_equals(entry_id, id)) continue;
+        if (!text_contains(message, compare)) continue;
+        const char *answer = command_equals(reply, "*DFT") ? fallback : reply;
+        uint32_t n = 0;
+        for (; answer[n] != '\0' && n < 10U; ++n) out[n] = answer[n];
+        out[n] = '\0';
+        if (answer[n] != '\0') n = 0; /* longer than any reply */
+        uint32_t sequence = job_log_get_be32(rpyl_buffer, RPYL_HEADER + i * RPYL_ENTRY);
+        if (n == 0 || !inquiry_reply_allowed(words, word_count, out, n)) {
+            console_write_text("Reply list entry ");
+            console_write_u32(sequence);
+            console_write_text(n == 0 ? " says *DFT, but the inquiry has no default; skipped.\n"
+                                      : " gives a reply the inquiry does not allow; skipped.\n");
+            continue;
+        }
+        console_write_text("Reply (reply list entry ");
+        console_write_u32(sequence);
+        console_write_text("): ");
+        console_write_text(out);
+        console_write_text("\n");
+        return n;
+    }
+    return 0;
+}
+
+/*
  * SNDUSRMSG MSG(text) [VALUES(a b ...)] [DFT(v)] [MSGRPY(&var)] (scripts,
  * 2026-12-06). Without MSGRPY it shows an informational line. With MSGRPY
  * it is an inquiry: the job stops at the console until the operator types
  * a reply, which is folded to uppercase, checked against VALUES (up to 8,
  * each up to 10 characters) and stored in &var; an empty reply takes DFT.
- * The question and the reply are in the job log. Unlike IBM i the
- * question always goes to the console running RUNJOB (there is no TOMSGQ,
- * no message ID, and no system reply list), and nothing else runs while
- * the job waits.
+ * The question and the reply are in the job log. MSGID(abcnnnn) (since
+ * 2026-12-06) names the inquiry for the system reply list, which answers
+ * it when the job ran CHGJOB INQMSGRPY(*SYSRPYL); *DFT answers with DFT.
+ * Unlike IBM i the question always goes to the console running RUNJOB
+ * (there is no TOMSGQ), the ID is not looked up in a message file, and
+ * nothing else runs while the job waits.
  */
 static int script_send_user_message(const char *arguments)
 {
     static const char usage[] =
-        "Usage: SNDUSRMSG MSG(text) [VALUES(a b ...)] [DFT(v)] [MSGRPY(&var)]\n";
+        "Usage: SNDUSRMSG MSG(text) [MSGID(abcnnnn)] [VALUES(a b ...)] [DFT(v)] [MSGRPY(&var)]\n";
     char raw[96], message[96], values[96], fallback[96];
     if (script_keyword_value(arguments, "MSG", raw, sizeof(raw)) <= 0 ||
         script_substitute(raw, message) != 0) {
@@ -5906,6 +8343,13 @@ static int script_send_user_message(const char *arguments)
     }
     got = script_keyword_value(arguments, "DFT", raw, sizeof(raw));
     if (got == 0 || got == -2 || (got > 0 && script_substitute(raw, fallback) != 0)) {
+        console_write_text(usage);
+        return SCRIPT_ERROR;
+    }
+    char id[12];
+    got = script_keyword_value(arguments, "MSGID", id, sizeof(id));
+    if (got == -1) id[0] = '\0';
+    else if (got <= 0 || !message_id_valid(id)) {
         console_write_text(usage);
         return SCRIPT_ERROR;
     }
@@ -5950,7 +8394,12 @@ static int script_send_user_message(const char *arguments)
     }
     char number[12];
     uint32_t number_length = script_format_integer((int32_t)script_job_number, number);
-    console_write_text(got == -1 ? "Message from job " : "Inquiry from job ");
+    console_write_text(got == -1 ? "Message " : "Inquiry ");
+    if (id[0] != '\0') {
+        console_write_text(id);
+        console_write_text(" ");
+    }
+    console_write_text("from job ");
     console_write_bytes(number, number_length);
     console_write_text(": ");
     console_write_text(message);
@@ -5969,6 +8418,14 @@ static int script_send_user_message(const char *arguments)
         console_write_text(fallback);
         console_write_text("\n");
     }
+    char automatic[11];
+    uint32_t automatic_length = inquiry_automatic_reply(id, message, words, word_count,
+                                                        fallback, automatic);
+    /* script_store_keyword explains a reply that does not fit; then the
+     * operator is asked after all. */
+    if (automatic_length != 0 &&
+        script_store_keyword(arguments, "MSGRPY", automatic, automatic_length) == 1)
+        return 0;
     for (;;) {
         char reply[34];
         console_write_text("Reply: ");
@@ -5983,13 +8440,7 @@ static int script_send_user_message(const char *arguments)
             console_write_text("A reply is needed.\n");
             continue;
         }
-        int allowed = word_count == 0;
-        for (uint32_t w = 0; w < word_count && !allowed; ++w) {
-            uint32_t n = 0;
-            while (n < length && words[w][n] == reply[n]) ++n;
-            allowed = n == length && words[w][n] == '\0';
-        }
-        if (!allowed) {
+        if (!inquiry_reply_allowed(words, word_count, reply, length)) {
             console_write_text("Reply not valid; use one of the replies listed.\n");
             continue;
         }
@@ -6042,14 +8493,14 @@ static int script_monitor_match(const char *monitor, uint32_t message_id,
 }
 
 /*
- * RCVMSG MSGID(&name): the ID of the last failure a MONMSG monitored in
- * this script (OPNnnnn), or an empty value if none. A small cousin of CL's
- * RCVMSG: no message text, types or queues. Returns 1, or 0 after printing
- * why.
+ * RCVMSG [MSGID(&name)] [SEV(&name)]: the ID of the last failure a MONMSG
+ * monitored in this script (OPNnnnn, or an empty value if none) and its
+ * severity (0 if none). A small cousin of CL's RCVMSG: no message text,
+ * types or queues. Returns 1, or 0 after printing why.
  */
 static int script_receive_message(const char *arguments)
 {
-    char id_text[7];
+    char id_text[7] = {0};
     uint32_t id_length = 0;
     if (script_last_message_id != 0) {
         message_id_format(script_last_message_id, id_text);
@@ -6057,8 +8508,14 @@ static int script_receive_message(const char *arguments)
     }
     int stored = script_store_keyword(arguments, "MSGID", id_text, id_length);
     if (stored < 0) return 0;
-    if (stored == 0) {
-        console_write_text("Usage: RCVMSG MSGID(&name)\n");
+    char severity[12];
+    uint32_t severity_length = script_format_integer(
+        script_last_message_id != 0 ? (int32_t)message_severity(script_last_message_id) : 0,
+        severity);
+    int severity_stored = script_store_keyword(arguments, "SEV", severity, severity_length);
+    if (severity_stored < 0) return 0;
+    if (stored == 0 && severity_stored == 0) {
+        console_write_text("Usage: RCVMSG [MSGID(&name)] [SEV(&name)]\n");
         return 0;
     }
     return 1;
@@ -6124,8 +8581,8 @@ static int script_retrieve_time(const char *arguments)
 
 /*
  * DLYJOB DLY(seconds): waits 1-60 seconds of timebase before the next step.
- * The kernel runs one job at a time, so the console waits too. Returns 1,
- * or 0 after printing why.
+ * The console waits too; under RUNJOB *ALL MAXACT(n) the other active jobs
+ * run meanwhile. Returns 1, or 0 after printing why.
  */
 static int script_delay(const char *arguments)
 {
@@ -6139,8 +8596,8 @@ static int script_delay(const char *arguments)
     }
     uint64_t start = console_timebase();
     uint64_t ticks = open400i_timebase_hz * (uint64_t)seconds;
-    while (console_timebase() - start < ticks) {
-    }
+    /* Other active jobs (RUNJOB *ALL MAXACT) run while this one waits. */
+    while (console_timebase() - start < ticks) job_yield();
     return 1;
 }
 
@@ -6239,8 +8696,13 @@ static const char *script_comparison(const char *text, int *result)
         (rest = script_operand(rest, right, sizeof(right))) == 0) return 0;
     int order;
     int32_t a = 0, b = 0;
+    struct open400i_decimal x, y;
     if (script_parse_integer(left, &a) && script_parse_integer(right, &b)) {
         order = a < b ? -1 : a > b ? 1 : 0;
+    } else if ((script_has_point(left) || script_has_point(right)) &&
+               open400i_decimal_parse(left, &x) && open400i_decimal_parse(right, &y)) {
+        /* Numbers with decimal places compare by value (2026-12-06). */
+        order = open400i_decimal_compare(&x, &y);
     } else {
         uint32_t i = 0;
         while (left[i] != '\0' && left[i] == right[i]) ++i;
@@ -6580,6 +9042,12 @@ static int script_execute(uint32_t user_id, const char *command,
         return script_send_user_message(arguments);
     if ((arguments = command_argument(command, "RCVMSG")) != 0)
         return script_receive_message(arguments) ? 0 : SCRIPT_ERROR;
+    if ((arguments = command_argument(command, "CHGJOB")) != 0)
+        return script_change_job(arguments) ? 0 : SCRIPT_ERROR;
+    if ((arguments = command_argument(command, "SNDRCVF")) != 0)
+        return script_screen(user_id, arguments, 1);
+    if ((arguments = command_argument(command, "SNDF")) != 0)
+        return script_screen(user_id, arguments, 0);
     if ((arguments = command_argument(command, "GOTO")) != 0) {
         char raw[16];
         int raw_length = script_keyword_value(arguments, "CMDLBL", raw, sizeof(raw));
@@ -6634,7 +9102,8 @@ static int script_execute(uint32_t user_id, const char *command,
         int index = name_length != 0 ? script_var_find(name, name_length) : -1;
         int32_t numbers[3] = {0, 0, 1};
         static const char keywords[3][5] = {"FROM", "TO", "BY"};
-        int ok = index >= 0 && script_var_decimal[index] == 1;
+        int ok = index >= 0 && script_var_decimal[index] == 1 &&
+                 script_var_scale[index] == 0;
         for (uint32_t k = 0; ok && k < 3U; ++k) {
             char raw[24];
             char text[96];
@@ -6759,6 +9228,7 @@ static uint32_t script_run_body(uint32_t user_id, int length,
         script_var_lengths[i] = script_preset_length[i];
         script_var_limits[i] = script_preset_limit[i];
         script_var_decimal[i] = script_preset_decimal[i];
+        script_var_scale[i] = script_preset_scale[i];
         script_var_count = i + 1U;
     }
     char pending[96];
@@ -6769,6 +9239,9 @@ static uint32_t script_run_body(uint32_t user_id, int length,
         char label[SCRIPT_LABEL_BYTES];
         const char *command = line;
         uint32_t step_start = position;
+        /* Between steps, other active jobs (RUNJOB *ALL MAXACT) take a
+         * turn; nothing happens outside such a run or in a called script. */
+        job_yield();
         if (pending[0] != '\0') {
             /* The single step of a taken ELSE CMD(step). */
             uint32_t n = 0;
@@ -7077,6 +9550,7 @@ static int script_call_script(uint32_t user_id, const char *arguments,
             uint32_t text_length = 0;
             uint32_t index = parm_count;
             script_preset_decimal[index] = 0;
+            script_preset_scale[index] = 0;
             script_preset_limit[index] = SCRIPT_VAR_VALUE_BYTES - 1U;
             if (whole_quoted) {
                 while (*item != '\0') text[text_length++] = *item++;
@@ -7110,6 +9584,7 @@ static int script_call_script(uint32_t user_id, const char *arguments,
                 if (source >= 0) {
                     parm_source[index] = source;
                     script_preset_decimal[index] = script_var_decimal[source];
+                    script_preset_scale[index] = script_var_scale[source];
                     script_preset_limit[index] = script_var_limits[source];
                     for (; text_length < script_var_lengths[source]; ++text_length)
                         text[text_length] = script_var_values[source][text_length];
@@ -7148,6 +9623,7 @@ static int script_call_script(uint32_t user_id, const char *arguments,
     static uint32_t saved_lengths[SCRIPT_VAR_MAX];
     static uint32_t saved_limits[SCRIPT_VAR_MAX];
     static uint8_t saved_decimal[SCRIPT_VAR_MAX];
+    static uint8_t saved_scale[SCRIPT_VAR_MAX];
     static uint8_t saved_block_kind[SCRIPT_BLOCK_MAX];
     static uint32_t saved_block_start[SCRIPT_BLOCK_MAX];
     for (uint32_t i = 0; i < sizeof(saved_buffer); ++i) saved_buffer[i] = script_buffer[i];
@@ -7159,6 +9635,7 @@ static int script_call_script(uint32_t user_id, const char *arguments,
         saved_lengths[v] = script_var_lengths[v];
         saved_limits[v] = script_var_limits[v];
         saved_decimal[v] = script_var_decimal[v];
+        saved_scale[v] = script_var_scale[v];
     }
     for (uint32_t b = 0; b < SCRIPT_BLOCK_MAX; ++b) {
         saved_block_kind[b] = script_block_kind[b];
@@ -7218,6 +9695,7 @@ static int script_call_script(uint32_t user_id, const char *arguments,
         script_var_lengths[v] = saved_lengths[v];
         script_var_limits[v] = saved_limits[v];
         script_var_decimal[v] = saved_decimal[v];
+        script_var_scale[v] = saved_scale[v];
     }
     for (uint32_t b = 0; b < SCRIPT_BLOCK_MAX; ++b) {
         script_block_kind[b] = saved_block_kind[b];
@@ -7259,6 +9737,7 @@ static int script_job_run(uint32_t user_id, uint32_t job_id,
     uint32_t exit_status = 0;
     script_job_user_id = user_id;
     script_job_number = job_id;
+    script_inquiry_mode = INQUIRY_REQUIRED;
     uint64_t job_start = console_timebase();
     /* Read with the job's own authority: a script you cannot read won't run. */
     int length = object_store_get_as(user_id, script_name, name_length,
@@ -7276,6 +9755,7 @@ static int script_job_run(uint32_t user_id, uint32_t job_id,
     if (exit_status == 0)
         exit_status = script_run_body(user_id, length, programs, program_count,
                                       &commands, &monitored, &cleanup_failed);
+    sql_session_end(job_id); /* an open SQL transaction ends with the job */
     console_write_u32(commands);
     console_write_text(" command(s) run.\n");
     console_write_elapsed(job_start); /* captured, so DSPJOB shows it too */
@@ -7303,6 +9783,252 @@ static int script_job_run(uint32_t user_id, uint32_t job_id,
     console_write_u32(job_id);
     console_write_text("\n");
     return cleanup_failed ? -1 : 0;
+}
+
+/*
+ * Concurrent script jobs (2026-12-06): RUNJOB *ALL MAXACT(n) runs up to n
+ * (1-4) of the ready script jobs at the same time. Each active job has its
+ * own kernel stack (a job context, switched by open400i_fiber_switch in
+ * syscall.S) and its own copy of the script interpreter's state: the
+ * script, variables, block stack, inquiry mode, last message ID, time limit
+ * and job log capture, moved in and out of the globals by
+ * job_context_move() whenever the jobs change places. The scheduler is
+ * cooperative and runs on the console's own stack: each job runs one step
+ * and gives way to the next active job (round robin); a job waiting in
+ * DLYJOB or RCVDTAQ ... WAIT() gives way until its time is up or an entry
+ * arrives. A step that runs a program, asks the operator (inquiries,
+ * screens) or calls another script (CALL SCRIPT, to its end) holds the
+ * others until it finishes. Unlike IBM i there are no subsystems, no
+ * preemption of script steps, no priorities and no WRKACTJOB: the console
+ * waits for the whole run.
+ */
+#define JOB_SLOTS 4U
+#define JOB_STACK_BYTES 32768U
+#define JOB_CONTEXT_BYTES 5120U
+#define JOB_SLOT_FREE 0U
+#define JOB_SLOT_READY 1U
+#define JOB_SLOT_DONE 2U
+
+extern void open400i_fiber_switch(uint64_t *save_sp, uint64_t resume_sp);
+extern void open400i_fiber_start(void);
+void open400i_fiber_main(void);
+
+static uint8_t job_stacks[JOB_SLOTS][JOB_STACK_BYTES] __attribute__((aligned(16)));
+static uint8_t job_contexts[JOB_SLOTS][JOB_CONTEXT_BYTES];
+static uint64_t job_stack_pointer[JOB_SLOTS];
+static uint64_t scheduler_stack_pointer;
+static uint32_t job_slot_state[JOB_SLOTS];
+static uint32_t job_slot_id[JOB_SLOTS];
+static uint32_t job_slot_limit[JOB_SLOTS];
+static char job_slot_script[JOB_SLOTS][OPEN400I_PROGRAM_NAME_BYTES];
+static uint32_t job_current = JOB_SLOTS; /* JOB_SLOTS: the scheduler */
+static uint32_t jobs_user_id;
+static const struct open400i_program_entry *jobs_programs;
+static uint32_t jobs_program_count;
+static int jobs_cleanup_failed;
+static uint32_t jobs_switches;
+static uint32_t jobs_most_active;
+
+static void context_move(void *global, uint32_t size, uint32_t slot,
+                         uint32_t *offset, int save)
+{
+    uint8_t *bytes = (uint8_t *)global;
+    uint8_t *area = job_contexts[slot] + *offset;
+    if (*offset + size > JOB_CONTEXT_BYTES) return; /* checked at start */
+    for (uint32_t i = 0; i < size; ++i) {
+        if (save) area[i] = bytes[i];
+        else bytes[i] = area[i];
+    }
+    *offset += size;
+}
+
+/* Saves (save = 1) or restores the interpreter state of the job in slot;
+ * returns the bytes the state takes. */
+static uint32_t job_context_move(uint32_t slot, int save)
+{
+    uint32_t at = 0;
+    context_move(script_buffer, sizeof(script_buffer), slot, &at, save);
+    context_move(&script_call_depth, sizeof(script_call_depth), slot, &at, save);
+    context_move(&script_preset_count, sizeof(script_preset_count), slot, &at, save);
+    context_move(script_preset_value, sizeof(script_preset_value), slot, &at, save);
+    context_move(script_preset_length, sizeof(script_preset_length), slot, &at, save);
+    context_move(script_preset_limit, sizeof(script_preset_limit), slot, &at, save);
+    context_move(script_preset_decimal, sizeof(script_preset_decimal), slot, &at, save);
+    context_move(script_var_names, sizeof(script_var_names), slot, &at, save);
+    context_move(script_var_values, sizeof(script_var_values), slot, &at, save);
+    context_move(script_var_lengths, sizeof(script_var_lengths), slot, &at, save);
+    context_move(script_var_limits, sizeof(script_var_limits), slot, &at, save);
+    context_move(script_var_decimal, sizeof(script_var_decimal), slot, &at, save);
+    context_move(script_var_scale, sizeof(script_var_scale), slot, &at, save);
+    context_move(script_preset_scale, sizeof(script_preset_scale), slot, &at, save);
+    context_move(&script_var_count, sizeof(script_var_count), slot, &at, save);
+    context_move(&script_value_was_quoted, sizeof(script_value_was_quoted), slot, &at, save);
+    context_move(&script_job_user_id, sizeof(script_job_user_id), slot, &at, save);
+    context_move(&script_job_number, sizeof(script_job_number), slot, &at, save);
+    context_move(&script_inquiry_mode, sizeof(script_inquiry_mode), slot, &at, save);
+    context_move(&script_last_message_id, sizeof(script_last_message_id), slot, &at, save);
+    context_move(&unmatched_monitor, sizeof(unmatched_monitor), slot, &at, save);
+    context_move(&script_if_state, sizeof(script_if_state), slot, &at, save);
+    context_move(script_block_kind, sizeof(script_block_kind), slot, &at, save);
+    context_move(script_block_start, sizeof(script_block_start), slot, &at, save);
+    context_move(&script_block_depth, sizeof(script_block_depth), slot, &at, save);
+    context_move(&script_loop_continue, sizeof(script_loop_continue), slot, &at, save);
+    context_move(console_capture, sizeof(console_capture), slot, &at, save);
+    context_move(&console_capture_length, sizeof(console_capture_length), slot, &at, save);
+    context_move(&console_capture_active, sizeof(console_capture_active), slot, &at, save);
+    context_move(&console_capture_truncated, sizeof(console_capture_truncated), slot, &at, save);
+    context_move(&failure_message_id, sizeof(failure_message_id), slot, &at, save);
+    context_move(&command_completed, sizeof(command_completed), slot, &at, save);
+    context_move(&open400i_job_time_limit_seconds,
+                 sizeof(open400i_job_time_limit_seconds), slot, &at, save);
+    return at;
+}
+
+/* Gives the other active jobs a turn. Does nothing outside a MAXACT run,
+ * on the scheduler's stack, or inside CALL SCRIPT (whose saved caller state
+ * is not per job). */
+static void job_yield(void)
+{
+    if (job_current >= JOB_SLOTS || script_call_depth != 0) return;
+    ++jobs_switches;
+    open400i_fiber_switch(&job_stack_pointer[job_current],
+                          scheduler_stack_pointer);
+}
+
+void open400i_fiber_main(void)
+{
+    uint32_t slot = job_current;
+    open400i_job_time_limit_seconds = job_slot_limit[slot];
+    if (script_job_run(jobs_user_id, job_slot_id[slot], job_slot_script[slot],
+                       jobs_programs, jobs_program_count) < 0)
+        jobs_cleanup_failed = 1;
+    job_slot_state[slot] = JOB_SLOT_DONE;
+    open400i_fiber_switch(&job_stack_pointer[slot], scheduler_stack_pointer);
+    for (;;) {
+    }
+}
+
+/* Prepares slot's stack so the first switch to it enters
+ * open400i_fiber_start with the kernel TOC. */
+static void job_slot_prepare(uint32_t slot)
+{
+    register uint64_t toc __asm__("r2");
+    uint64_t top = ((uint64_t)(uintptr_t)(job_stacks[slot] + JOB_STACK_BYTES) - 256U) &
+                   ~(uint64_t)15U;
+    uint64_t frame = top - 224U;
+    uint64_t *words = (uint64_t *)(uintptr_t)frame;
+    for (uint32_t i = 0; i < 224U / 8U; ++i) words[i] = 0;
+    words[0] = top;                                         /* back chain */
+    words[192U / 8U] = toc;                                 /* r2 */
+    words[208U / 8U] = (uint64_t)(uintptr_t)open400i_fiber_start; /* LR */
+    *(uint64_t *)(uintptr_t)top = 0;
+    job_stack_pointer[slot] = frame;
+    for (uint32_t i = 0; i < JOB_CONTEXT_BYTES; ++i) job_contexts[slot][i] = 0;
+}
+
+/*
+ * RUNJOB *ALL MAXACT(n): the ready script jobs, oldest first, with up to n
+ * active at once. Program jobs stay queued for RUNJOB. Returns -1, or 0 when
+ * a program step failed to clean up (the caller halts).
+ */
+static int jobs_run_concurrent(uint32_t user_id, uint32_t maxact,
+                               const struct open400i_program_entry *programs,
+                               uint32_t program_count)
+{
+    if (job_context_move(0, 1) > JOB_CONTEXT_BYTES) {
+        console_write_text("Job context area too small.\n");
+        return -1;
+    }
+    if (job_queue_load(user_id) != 0) {
+        console_write_text("Job queue data is invalid.\n");
+        return -1;
+    }
+    uint32_t pending_ids[JOB_QUEUE_MAX];
+    uint32_t pending_count = 0, skipped_programs = 0;
+    for (uint32_t i = 0; i < queued_job_count; ++i) {
+        if ((queued_jobs[i].flags & JOB_FLAG_HELD) != 0U) continue;
+        if ((queued_jobs[i].flags & JOB_FLAG_SCRIPT) == 0U) {
+            ++skipped_programs;
+            continue;
+        }
+        pending_ids[pending_count++] = queued_jobs[i].id;
+    }
+    if (pending_count == 0) {
+        console_write_text("No ready script jobs.\n");
+        return -1;
+    }
+    console_write_text("Running ");
+    console_write_u32(pending_count);
+    console_write_text(" script job(s), up to ");
+    console_write_u32(maxact);
+    console_write_text(" at a time.\n");
+    if (skipped_programs != 0) {
+        console_write_u32(skipped_programs);
+        console_write_text(" program job(s) stay queued for RUNJOB.\n");
+    }
+    /* The console's own interpreter state (none is running now). */
+    jobs_user_id = user_id;
+    jobs_programs = programs;
+    jobs_program_count = program_count;
+    jobs_cleanup_failed = 0;
+    jobs_switches = 0;
+    jobs_most_active = 0;
+    for (uint32_t s = 0; s < JOB_SLOTS; ++s) job_slot_state[s] = JOB_SLOT_FREE;
+    uint32_t next_pending = 0, started = 0;
+    uint32_t turn = 0;
+    for (;;) {
+        /* Fill free slots with the next pending job that is still queued
+         * and not held (a job may have ended or held another meanwhile). */
+        for (uint32_t s = 0; s < maxact; ++s) {
+            if (job_slot_state[s] != JOB_SLOT_FREE) continue;
+            while (next_pending < pending_count) {
+                uint32_t id = pending_ids[next_pending++];
+                if (job_queue_load(user_id) != 0) break;
+                int index = job_queue_find(id);
+                if (index < 0 ||
+                    (queued_jobs[index].flags & JOB_FLAG_HELD) != 0U) continue;
+                job_slot_id[s] = id;
+                job_slot_limit[s] = (queued_jobs[index].flags & JOB_FLAG_LIMIT_MASK) >>
+                                    JOB_FLAG_LIMIT_SHIFT;
+                for (uint32_t n = 0; n < OPEN400I_PROGRAM_NAME_BYTES; ++n)
+                    job_slot_script[s][n] = queued_jobs[index].program_name[n];
+                job_slot_prepare(s);
+                job_slot_state[s] = JOB_SLOT_READY;
+                ++started;
+                break;
+            }
+        }
+        uint32_t active = 0;
+        for (uint32_t s = 0; s < maxact; ++s)
+            if (job_slot_state[s] == JOB_SLOT_READY) ++active;
+        if (active == 0) break;
+        if (active > jobs_most_active) jobs_most_active = active;
+        /* Next ready slot after the last one that ran. */
+        uint32_t s = turn;
+        for (uint32_t k = 0; k < maxact; ++k) {
+            s = (turn + k) % maxact;
+            if (job_slot_state[s] == JOB_SLOT_READY) break;
+        }
+        turn = (s + 1U) % maxact;
+        (void)job_context_move(s, 0);
+        job_current = s;
+        open400i_fiber_switch(&scheduler_stack_pointer, job_stack_pointer[s]);
+        job_current = JOB_SLOTS;
+        if (job_slot_state[s] == JOB_SLOT_DONE) job_slot_state[s] = JOB_SLOT_FREE;
+        else (void)job_context_move(s, 1);
+    }
+    console_capture_active = 0;
+    console_capture_length = 0;
+    open400i_job_time_limit_seconds = 0;
+    script_inquiry_mode = INQUIRY_REQUIRED;
+    console_write_text("RUNJOB *ALL MAXACT finished: ");
+    console_write_u32(started);
+    console_write_text(" job(s), at most ");
+    console_write_u32(jobs_most_active);
+    console_write_text(" active at once, ");
+    console_write_u32(jobs_switches);
+    console_write_text(" turn(s) given way.\n");
+    return jobs_cleanup_failed ? 0 : -1;
 }
 
 /* SBMJOB SCRIPT library/name: queue a command script as a batch job. */
@@ -7570,6 +10296,153 @@ static void command_display_audit_log(uint32_t user_id, const char *arguments)
 }
 
 /*
+ * Networking commands (2026-12-06). NETSTAT shows the interface (MAC and
+ * the fixed address) and its counters; PING a.b.c.d [COUNT(1-10)] sends
+ * echo requests and shows each round trip. See kernel/net.c.
+ */
+static void console_write_ip(const uint8_t ip[4])
+{
+    for (uint32_t i = 0; i < 4U; ++i) {
+        if (i != 0) console_write_text(".");
+        console_write_u32(ip[i]);
+    }
+}
+
+static void command_netstat(void)
+{
+    if (!net_ready()) {
+        console_write_text("No network interface (start QEMU with -nic user,model=spapr-vlan).\n");
+        return;
+    }
+    static const char hex[] = "0123456789abcdef";
+    uint8_t mac[6], ip[4];
+    net_mac(mac);
+    net_ip(ip);
+    console_write_text("Interface: virtual LAN, MAC ");
+    for (uint32_t i = 0; i < 6U; ++i) {
+        if (i != 0) console_write_text(":");
+        console_write_bytes(&hex[mac[i] >> 4], 1);
+        console_write_bytes(&hex[mac[i] & 0xFU], 1);
+    }
+    console_write_text("\n  Address: ");
+    console_write_ip(ip);
+    console_write_text("/24, gateway 10.0.2.2\n");
+    struct net_counts counts;
+    net_counts_get(&counts);
+    console_write_text("  Frames in: ");
+    console_write_u32(counts.frames_in);
+    console_write_text(", out: ");
+    console_write_u32(counts.frames_out);
+    console_write_text(", dropped: ");
+    console_write_u32(counts.dropped);
+    console_write_text("\n  ARP replies: ");
+    console_write_u32(counts.arp_replies);
+    console_write_text(", pings answered: ");
+    console_write_u32(counts.pings_answered);
+    console_write_text(", UDP echoed: ");
+    console_write_u32(counts.udp_echoed);
+    console_write_text("\n  Services: ICMP echo, UDP echo (port 7), remote console (TCP port 23),\n"
+                       "    5250 sessions (TCP port 5250)\n");
+    console_write_text("  Remote console: ");
+    int mode = net_remote_mode();
+    if (mode == 2) console_write_text("5250 session");
+    else if (mode == 1) console_write_text("connected");
+    else console_write_text("not connected");
+    console_write_text(", connections so far: ");
+    console_write_u32(net_remote_connections());
+    console_write_text("\n");
+}
+
+/* Parses a.b.c.d; returns the text after it, or 0. */
+static const char *parse_ip(const char *text, uint8_t ip[4])
+{
+    for (uint32_t part = 0; part < 4U; ++part) {
+        uint32_t value = 0, digits = 0;
+        while (*text >= '0' && *text <= '9' && digits < 4U) {
+            value = value * 10U + (uint32_t)(*text - '0');
+            ++text;
+            ++digits;
+        }
+        if (digits == 0 || digits > 3U || value > 255U) return 0;
+        ip[part] = (uint8_t)value;
+        if (part < 3U) {
+            if (*text != '.') return 0;
+            ++text;
+        }
+    }
+    return text;
+}
+
+static void command_ping(const char *arguments)
+{
+    uint8_t ip[4];
+    uint32_t count = 3;
+    const char *rest = parse_ip(arguments, ip);
+    if (rest != 0 && *rest == ' ') {
+        ++rest;
+        const char *open = rest;
+        static const char keyword[] = "COUNT(";
+        uint32_t k = 0;
+        while (keyword[k] != '\0') {
+            char c = open[k];
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            if (c != keyword[k]) break;
+            ++k;
+        }
+        count = 0;
+        if (keyword[k] == '\0' && open[k] >= '1' && open[k] <= '9') {
+            count = (uint32_t)(open[k] - '0');
+            ++k;
+            if (open[k] == '0' && count == 1U) {
+                count = 10;
+                ++k;
+            }
+            if (open[k] != ')' || open[k + 1U] != '\0') count = 0;
+        }
+        if (count == 0) rest = 0;
+    } else if (rest != 0 && *rest != '\0') {
+        rest = 0;
+    }
+    if (rest == 0) {
+        console_write_text("Usage: PING a.b.c.d [COUNT(1-10)]\n");
+        return;
+    }
+    if (!net_ready()) {
+        console_write_text("No network interface (start QEMU with -nic user,model=spapr-vlan).\n");
+        return;
+    }
+    uint32_t replies = 0;
+    for (uint32_t sequence = 1; sequence <= count; ++sequence) {
+        int64_t microseconds = net_ping(ip, sequence);
+        if (microseconds == -1) {
+            console_write_text("No ARP reply from ");
+            console_write_ip(ip);
+            console_write_text(" (or its gateway).\n");
+            break;
+        }
+        console_write_text("Echo ");
+        console_write_u32(sequence);
+        if (microseconds < 0) {
+            console_write_text(": no reply within 1 s\n");
+            continue;
+        }
+        ++replies;
+        console_write_text(": reply from ");
+        console_write_ip(ip);
+        console_write_text(" in ");
+        console_write_u32((uint32_t)microseconds);
+        console_write_text(" us\n");
+    }
+    console_write_text("PING ");
+    console_write_ip(ip);
+    console_write_text(": ");
+    console_write_u32(replies);
+    console_write_text(" of ");
+    console_write_u32(count);
+    console_write_text(" replies.\n");
+}
+
+/*
  * DSPSYSSTS: a one-screen summary of the running system, for anyone. Up
  * time counts from the start of the timebase (QEMU starts it at power-on).
  */
@@ -7604,8 +10477,8 @@ static void command_display_system_status(void)
         console_write_u32(object_store_recoveries());
         console_write_text("\n");
         /* Object-store disk commands since boot; one command moves up to
-         * 8 sectors (2026-12-06). */
-        uint32_t disk_counts[4];
+         * 8 sectors and up to 4 commands are in flight at once (2026-12-06). */
+        uint32_t disk_counts[7];
         vscsi_store_counts(disk_counts);
         console_write_text("  Disk reads: ");
         console_write_u32(disk_counts[0]);
@@ -7615,7 +10488,13 @@ static void command_display_system_status(void)
         console_write_u32(disk_counts[2]);
         console_write_text(" commands, ");
         console_write_u32(disk_counts[3]);
-        console_write_text(" sectors\n");
+        console_write_text(" sectors\n  Disk queue: ");
+        console_write_u32(disk_counts[4]);
+        console_write_text(" queued transfers, up to ");
+        console_write_u32(disk_counts[5]);
+        console_write_text(" commands in flight, ");
+        console_write_u32(disk_counts[6]);
+        console_write_text(" answered out of order\n");
     } else {
         console_write_text("  Objects: store not available\n");
     }
@@ -7644,6 +10523,621 @@ static uint32_t job_queue_ready_count(uint32_t user_id)
     return ready;
 }
 
+
+/*
+ * Stream files (2026-12-06; kernel/stream_file.c): WRKSTMF, DSPSTMF,
+ * DLTSTMF, EDTSTMF, and CRTBNDC, which runs the in-system C compiler (the
+ * catalog program OCC) on one. A compiled program is the stream file
+ * NAME.PGM; CALL NAME runs it when NAME is not a catalog program.
+ */
+#define STREAM_EDIT_BYTES 65536U
+#define STREAM_PROGRAM_SELECTION 0x10000
+static uint8_t stream_buffer[STREAM_EDIT_BYTES];
+/* The CALL name of the stream-file program kernel_main is to run. */
+static char stream_program_call_name[OPEN400I_PROGRAM_NAME_BYTES];
+
+/* The next word of `*cursor` as a stream-file name; 0 after a usage message. */
+static uint32_t stream_name_argument(const char **cursor, char name[STREAM_FILE_NAME_BYTES],
+                                     const char *usage)
+{
+    const char *p = *cursor;
+    while (*p == ' ') ++p;
+    uint32_t length = 0;
+    while (p[length] != '\0' && p[length] != ' ') {
+        if (length + 1U >= STREAM_FILE_NAME_BYTES) {
+            console_failure(OPEN400I_MSG_TOOLONG, "Stream file names have at most 63 characters.\n");
+            return 0;
+        }
+        name[length] = p[length];
+        ++length;
+    }
+    name[length] = '\0';
+    if (length == 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return 0;
+    }
+    if (!stream_file_name_valid(name, length)) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "Stream file names use A-Z a-z 0-9 . _ - and / between parts.\n");
+        return 0;
+    }
+    *cursor = p + length;
+    return length;
+}
+
+static void stream_failure(int result, const char *what)
+{
+    if (result == -19) {
+        console_failure(OPEN400I_MSG_STORAGE,
+                        "No stream-file area: the disk is smaller than 64 MiB.\n");
+        return;
+    }
+    console_failure_result(result, what);
+    switch (result) {
+    case -2: console_write_text("  (no such stream file)\n"); break;
+    case -13: console_write_text("  (it belongs to another profile)\n"); break;
+    case -27: console_write_text("  (larger than 32 MiB)\n"); break;
+    case -28: console_write_text("  (the stream-file area or its directory is full)\n"); break;
+    default: break;
+    }
+}
+
+static void command_work_stream_files(uint32_t user_id)
+{
+    static uint8_t list[STREAM_FILE_MAX_COUNT * STREAM_FILE_LIST_ENTRY_BYTES];
+    int count = stream_file_list(user_id, list, sizeof(list));
+    if (count < 0) {
+        stream_failure(count, "Stream files not available.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Stream files you can read:\n");
+    if (count == 0) console_write_text("  (none)\n");
+    for (int i = 0; i < count; ++i) {
+        const uint8_t *e = list + (uint32_t)i * STREAM_FILE_LIST_ENTRY_BYTES;
+        uint32_t length = 0;
+        while (length < STREAM_FILE_NAME_BYTES && e[length] != 0) ++length;
+        uint32_t size = ((uint32_t)e[64] << 24) | ((uint32_t)e[65] << 16) |
+                        ((uint32_t)e[66] << 8) | e[67];
+        uint32_t owner = ((uint32_t)e[68] << 24) | ((uint32_t)e[69] << 16) |
+                         ((uint32_t)e[70] << 8) | e[71];
+        console_write_text("  ");
+        console_write_bytes((const char *)e, length);
+        for (uint32_t pad = length; pad < 32U; ++pad) console_write_bytes(" ", 1);
+        console_write_text(" ");
+        console_write_u32(size);
+        console_write_text(" bytes  ");
+        if (owner == 0) console_write_text("*SYSTEM");
+        else console_write_owner(owner, 0);
+        console_write_text("\n");
+    }
+    uint32_t files = 0, bytes = 0, free_sectors = 0;
+    stream_file_usage(&files, &bytes, &free_sectors);
+    console_write_u32(files);
+    console_write_text(" stream file(s) on the system, ");
+    console_write_u32(free_sectors / 2U);
+    console_write_text(" KiB free.\n");
+}
+
+static void command_display_stream_file(uint32_t user_id, const char *arguments)
+{
+    char name[STREAM_FILE_NAME_BYTES];
+    uint32_t length = stream_name_argument(&arguments, name, "Usage: DSPSTMF name\n");
+    if (length == 0) return;
+    int size = stream_file_size(user_id, name, length);
+    if (size < 0) {
+        stream_failure(size, "Stream file not readable.\n");
+        return;
+    }
+    uint32_t offset = 0;
+    int last = '\n';
+    while (offset < (uint32_t)size) {
+        int got = stream_file_read(user_id, name, length, offset, stream_buffer,
+                                   sizeof(stream_buffer));
+        if (got <= 0) {
+            stream_failure(got < 0 ? got : -5, "Stream file read failed.\n");
+            return;
+        }
+        console_write_bytes((const char *)stream_buffer, (uint32_t)got);
+        last = stream_buffer[got - 1];
+        offset += (uint32_t)got;
+    }
+    if (last != '\n') console_write_bytes("\n", 1);
+    command_completed = 1;
+}
+
+static void command_delete_stream_file(uint32_t user_id, const char *arguments)
+{
+    char name[STREAM_FILE_NAME_BYTES];
+    uint32_t length = stream_name_argument(&arguments, name, "Usage: DLTSTMF name\n");
+    if (length == 0) return;
+    int result = stream_file_delete(user_id, name, length);
+    if (result < 0) {
+        stream_failure(result, "Stream file not deleted.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Stream file deleted.\n");
+}
+
+/* Lines of the editor text: line n (from 1) starts at the returned offset. */
+static uint32_t stream_edit_line_count(uint32_t size)
+{
+    uint32_t lines = 0;
+    for (uint32_t i = 0; i < size; ++i)
+        if (stream_buffer[i] == '\n') ++lines;
+    if (size != 0 && stream_buffer[size - 1U] != '\n') ++lines;
+    return lines;
+}
+
+static uint32_t stream_edit_line_offset(uint32_t size, uint32_t line)
+{
+    uint32_t offset = 0;
+    for (uint32_t n = 1; n < line && offset < size; ++offset)
+        if (stream_buffer[offset] == '\n') ++n;
+    return offset;
+}
+
+static uint32_t stream_edit_number(const char **cursor)
+{
+    const char *p = *cursor;
+    while (*p == ' ') ++p;
+    uint32_t value = 0;
+    while (*p >= '0' && *p <= '9' && value < 1000000U) value = value * 10U + (uint32_t)(*p++ - '0');
+    *cursor = p;
+    return value;
+}
+
+/* Inserts the line `text` before line `line` (lines + 1 appends). */
+static int stream_edit_insert(uint32_t *size, uint32_t line, const char *text, uint32_t length)
+{
+    if (*size != 0 && stream_buffer[*size - 1U] != '\n') {
+        if (*size + 1U > STREAM_EDIT_BYTES) return 0;
+        stream_buffer[(*size)++] = '\n';
+    }
+    if (*size + length + 1U > STREAM_EDIT_BYTES) return 0;
+    uint32_t at = stream_edit_line_offset(*size, line);
+    for (uint32_t i = *size; i > at; --i) stream_buffer[i - 1U + length + 1U] = stream_buffer[i - 1U];
+    for (uint32_t i = 0; i < length; ++i) stream_buffer[at + i] = (uint8_t)text[i];
+    stream_buffer[at + length] = '\n';
+    *size += length + 1U;
+    return 1;
+}
+
+static void stream_edit_delete(uint32_t *size, uint32_t first, uint32_t last)
+{
+    uint32_t from = stream_edit_line_offset(*size, first);
+    uint32_t to = stream_edit_line_offset(*size, last + 1U);
+    for (uint32_t i = to; i < *size; ++i) stream_buffer[from + i - to] = stream_buffer[i];
+    *size -= to - from;
+}
+
+static void stream_edit_list(uint32_t size, uint32_t first, uint32_t count)
+{
+    uint32_t lines = stream_edit_line_count(size);
+    if (lines == 0) {
+        console_write_text("(empty)\n");
+        return;
+    }
+    if (first == 0) first = 1;
+    for (uint32_t n = first; n <= lines && n < first + count; ++n) {
+        uint32_t start = stream_edit_line_offset(size, n);
+        uint32_t end = start;
+        while (end < size && stream_buffer[end] != '\n') ++end;
+        char number[8];
+        uint32_t digits = 0, value = n;
+        do {
+            number[digits++] = (char)('0' + value % 10U);
+            value /= 10U;
+        } while (value != 0 && digits < 7U);
+        for (uint32_t pad = digits; pad < 4U; ++pad) console_write_bytes(" ", 1);
+        while (digits != 0) console_write_bytes(&number[--digits], 1);
+        console_write_text("  ");
+        console_write_bytes((const char *)stream_buffer + start, end - start);
+        console_write_text("\n");
+    }
+}
+
+/* Reads lines until one holding only "." and inserts them before `line`. */
+static void stream_edit_input(uint32_t *size, uint32_t line, int *changed)
+{
+    static char text[192];
+    console_write_text("Enter lines; a line with only . ends.\n");
+    for (;;) {
+        console_write_text("Input> ");
+        uint32_t length = console_read_reply(text, sizeof(text));
+        if (length == 1U && text[0] == '.') return;
+        if (!stream_edit_insert(size, line, text, length)) {
+            console_failure(OPEN400I_MSG_FULL, "The editor holds at most 64 KiB.\n");
+            return;
+        }
+        ++line;
+        *changed = 1;
+    }
+}
+
+static void command_edit_stream_file(uint32_t user_id, const char *arguments)
+{
+    char name[STREAM_FILE_NAME_BYTES];
+    uint32_t length = stream_name_argument(&arguments, name, "Usage: EDTSTMF name\n");
+    if (length == 0) return;
+    uint32_t size = 0;
+    int existing = stream_file_size(user_id, name, length);
+    if (existing >= 0) {
+        if ((uint32_t)existing > STREAM_EDIT_BYTES) {
+            console_failure(OPEN400I_MSG_TOOLONG, "The editor holds at most 64 KiB.\n");
+            return;
+        }
+        int got = stream_file_read(user_id, name, length, 0, stream_buffer, STREAM_EDIT_BYTES);
+        if (got != existing) {
+            stream_failure(got < 0 ? got : -5, "Stream file read failed.\n");
+            return;
+        }
+        size = (uint32_t)got;
+    } else if (existing != -2) {
+        stream_failure(existing, "Stream file not readable.\n");
+        return;
+    }
+    console_write_text(existing >= 0 ? "Editing " : "New stream file ");
+    console_write_text(name);
+    console_write_text(": ");
+    console_write_u32(stream_edit_line_count(size));
+    console_write_text(" line(s). Enter H for the editor commands.\n");
+    int changed = 0;
+    static char line[192];
+    for (;;) {
+        console_write_text("EDTSTMF> ");
+        uint32_t used = console_read_command(line, sizeof(line));
+        if (used == 0) continue;
+        char op = line[0];
+        if (op >= 'a' && op <= 'z') op = (char)(op - 'a' + 'A');
+        const char *rest = line + 1;
+        uint32_t lines = stream_edit_line_count(size);
+        if (op == 'H' || op == '?') {
+            console_write_text(
+                "  L [n]      list 20 lines from line n (default 1)\n"
+                "  A          add lines at the end\n"
+                "  I n        insert lines before line n\n"
+                "  R n        replace line n with the next line you type\n"
+                "  D n [m]    delete line n, or lines n to m\n"
+                "  S          save; X save and leave; Q leave without saving\n");
+        } else if (op == 'L') {
+            stream_edit_list(size, stream_edit_number(&rest), 20U);
+        } else if (op == 'A') {
+            stream_edit_input(&size, lines + 1U, &changed);
+        } else if (op == 'I' || op == 'R' || op == 'D') {
+            uint32_t first = stream_edit_number(&rest);
+            uint32_t last = op == 'D' ? stream_edit_number(&rest) : 0;
+            if (last == 0) last = first;
+            if (first == 0 || first > lines + (op == 'I' ? 1U : 0U) || last < first || last > lines + (op == 'I' ? 1U : 0U)) {
+                console_failure(OPEN400I_MSG_INPUT, "No such line.\n");
+                continue;
+            }
+            if (op == 'I') {
+                stream_edit_input(&size, first, &changed);
+            } else if (op == 'D') {
+                stream_edit_delete(&size, first, last);
+                changed = 1;
+            } else {
+                static char text[192];
+                console_write_text("Input> ");
+                uint32_t text_length = console_read_reply(text, sizeof(text));
+                stream_edit_delete(&size, first, first);
+                if (!stream_edit_insert(&size, first, text, text_length))
+                    console_failure(OPEN400I_MSG_FULL, "The editor holds at most 64 KiB.\n");
+                changed = 1;
+            }
+        } else if (op == 'S' || op == 'X') {
+            int result = stream_file_write(user_id, name, length, stream_buffer, size);
+            if (result < 0) {
+                stream_failure(result, "Stream file not saved.\n");
+                continue;
+            }
+            changed = 0;
+            command_completed = 1;
+            console_write_text("Saved ");
+            console_write_u32(size);
+            console_write_text(" bytes.\n");
+            if (op == 'X') return;
+        } else if (op == 'Q') {
+            if (changed) console_write_text("Changes not saved.\n");
+            return;
+        } else {
+            console_failure(OPEN400I_MSG_INPUT, "Unknown editor command; H lists them.\n");
+        }
+    }
+}
+
+/* Copies the value of KEYWORD(value) from `arguments`; 0 if absent or too long. */
+static uint32_t keyword_value(const char *arguments, const char *keyword, char *out,
+                              uint32_t capacity)
+{
+    uint32_t key_length = 0;
+    while (keyword[key_length] != '\0') ++key_length;
+    for (const char *p = arguments; *p != '\0'; ++p) {
+        if (p != arguments && p[-1] != ' ') continue;
+        uint32_t i = 0;
+        while (i < key_length) {
+            char a = p[i];
+            if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+            if (a != keyword[i]) break;
+            ++i;
+        }
+        if (i != key_length || p[i] != '(') continue;
+        const char *v = p + i + 1;
+        uint32_t length = 0;
+        while (v[length] != '\0' && v[length] != ')') {
+            if (length + 1U >= capacity) return 0;
+            out[length] = v[length];
+            ++length;
+        }
+        if (v[length] != ')') return 0;
+        out[length] = '\0';
+        return length;
+    }
+    return 0;
+}
+
+/* NAME.PGM for a program name of 1-10 letters, digits or _; 0 if not valid. */
+static uint32_t stream_program_file(const char *program, char file[STREAM_FILE_NAME_BYTES])
+{
+    uint32_t length = 0;
+    while (program[length] != '\0') {
+        char c = program[length];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') || length >= 10U)
+            return 0;
+        file[length++] = c;
+    }
+    if (length == 0) return 0;
+    file[length++] = '.';
+    file[length++] = 'P';
+    file[length++] = 'G';
+    file[length++] = 'M';
+    file[length] = '\0';
+    return length;
+}
+
+/*
+ * CRTBNDC PGM(NAME) SRCSTMF(file): selects the catalog program OCC with the
+ * parameters -o NAME.PGM file and a 300-second limit. Returns the
+ * selection for boot_menu_select_program, or -1 after a message.
+ */
+static int command_create_c_program(const char *arguments,
+                                    const struct open400i_program_entry *programs,
+                                    uint32_t program_count)
+{
+    static const char usage[] = "Usage: CRTBNDC PGM(name) SRCSTMF(file)\n";
+    char program[16], source[STREAM_FILE_NAME_BYTES], output[STREAM_FILE_NAME_BYTES];
+    if (keyword_value(arguments, "PGM", program, sizeof(program)) == 0 ||
+        keyword_value(arguments, "SRCSTMF", source, sizeof(source)) == 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return -1;
+    }
+    uint32_t output_length = stream_program_file(program, output);
+    if (output_length == 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Program names have 1-10 of A-Z, 0-9 and _.\n");
+        return -1;
+    }
+    uint32_t source_length = 0;
+    while (source[source_length] != '\0') ++source_length;
+    if (source_length >= OPEN400I_PARAMETER_MAX_BYTES ||
+        !stream_file_name_valid(source, source_length)) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "SRCSTMF names a stream file of up to 31 characters.\n");
+        return -1;
+    }
+    uint32_t index = program_count;
+    for (uint32_t i = 0; i < program_count; ++i)
+        if (command_equals(programs[i].name, "OCC")) index = i;
+    if (index == program_count) {
+        console_failure(OPEN400I_MSG_NOTFOUND,
+                        "The C compiler (catalog program OCC) is not on this disk.\n");
+        return -1;
+    }
+    user_program_clear_parameters();
+    (void)user_program_add_parameter("-o", 2);
+    (void)user_program_add_parameter(output, output_length);
+    (void)user_program_add_parameter(source, source_length);
+    open400i_job_time_limit_seconds = 300;
+    console_write_text("Compiling ");
+    console_write_text(source);
+    console_write_text(" into program ");
+    console_write_bytes(output, output_length - 4U);
+    console_write_text(" (stream file ");
+    console_write_text(output);
+    console_write_text(").\n");
+    return (int)index + 1;
+}
+
+/*
+ * CRTBNDCBL PGM(NAME) SRCSTMF(file.cob) (2026-12-07): compiles COBOL in two
+ * jobs. Step 1 runs GnuCOBOL's cobc (stream file COBC.PGM) with -x -C, which
+ * writes NAME.c (and NAME.c.h, NAME.c.l.h). When it ends with status 0,
+ * step 2 starts by itself: the catalog program OCC with -o NAME.PGM NAME.c
+ * cobol/cobol.lst (the include path and the libcob and GMP libraries).
+ */
+static int cobol_step_pending;
+static int compile_language; /* 0 COBOL, 1 RPG (CRTBNDRPG) */
+static char cobol_program_file[STREAM_FILE_NAME_BYTES];
+static uint32_t cobol_program_file_length;
+static char cobol_c_file[STREAM_FILE_NAME_BYTES];
+static uint32_t cobol_c_file_length;
+
+static int command_create_cobol_program(const char *arguments, uint32_t user_id,
+                                        const struct open400i_program_entry *programs,
+                                        uint32_t program_count)
+{
+    static const char usage[] = "Usage: CRTBNDCBL PGM(name) SRCSTMF(file)\n";
+    char program[16], source[STREAM_FILE_NAME_BYTES];
+    if (keyword_value(arguments, "PGM", program, sizeof(program)) == 0 ||
+        keyword_value(arguments, "SRCSTMF", source, sizeof(source)) == 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return -1;
+    }
+    cobol_program_file_length = stream_program_file(program, cobol_program_file);
+    if (cobol_program_file_length == 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Program names have 1-10 of A-Z, 0-9 and _.\n");
+        return -1;
+    }
+    uint32_t source_length = 0;
+    while (source[source_length] != '\0') ++source_length;
+    if (source_length >= OPEN400I_PARAMETER_MAX_BYTES ||
+        !stream_file_name_valid(source, source_length)) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "SRCSTMF names a stream file of up to 31 characters.\n");
+        return -1;
+    }
+    uint32_t occ_index = program_count;
+    for (uint32_t i = 0; i < program_count; ++i)
+        if (command_equals(programs[i].name, "OCC")) occ_index = i;
+    if (occ_index == program_count || stream_file_size(user_id, "COBC.PGM", 8U) <= 0 ||
+        stream_file_size(user_id, "cobol/cobol.lst", 15U) <= 0) {
+        console_failure(OPEN400I_MSG_NOTFOUND,
+                        "COBOL is not installed on this disk (needs OCC, COBC.PGM and cobol/).\n");
+        return -1;
+    }
+    /* NAME.c: the program name, then .c (the C that cobc writes). */
+    uint32_t base = cobol_program_file_length - 4U;
+    for (uint32_t i = 0; i < base; ++i) cobol_c_file[i] = cobol_program_file[i];
+    cobol_c_file[base] = '.';
+    cobol_c_file[base + 1U] = 'c';
+    cobol_c_file[base + 2U] = '\0';
+    cobol_c_file_length = base + 2U;
+    char output_option[STREAM_FILE_NAME_BYTES];
+    output_option[0] = '-';
+    output_option[1] = 'o';
+    for (uint32_t i = 0; i <= cobol_c_file_length; ++i) output_option[2U + i] = cobol_c_file[i];
+    user_program_clear_parameters();
+    (void)user_program_add_parameter("-x", 2);
+    (void)user_program_add_parameter("-C", 2);
+    (void)user_program_add_parameter(output_option, cobol_c_file_length + 2U);
+    (void)user_program_add_parameter(source, source_length);
+    stream_program_call_name[0] = 'C';
+    stream_program_call_name[1] = 'O';
+    stream_program_call_name[2] = 'B';
+    stream_program_call_name[3] = 'C';
+    stream_program_call_name[4] = '\0';
+    open400i_job_time_limit_seconds = 300;
+    cobol_step_pending = 1;
+    compile_language = 0;
+    console_write_text("Compiling ");
+    console_write_text(source);
+    console_write_text(" into program ");
+    console_write_bytes(cobol_program_file, base);
+    console_write_text(", step 1 of 2: cobc translates the COBOL into ");
+    console_write_text(cobol_c_file);
+    console_write_text(".\n");
+    return STREAM_PROGRAM_SELECTION;
+}
+
+/*
+ * CRTBNDRPG PGM(NAME) SRCSTMF(file.rpgle) (2026-12-07): compiles Open400i
+ * RPG in two jobs, like CRTBNDCBL. Step 1 runs rpgc (stream file RPGC.PGM)
+ * with -oNAME.c (the program name comes from it); step 2 is OCC with -o NAME.PGM NAME.c rpg/rpg.lst
+ * (the include path and rpg/librpg.a). compile_language says which
+ * compiler step 1 ran.
+ */
+static int command_create_rpg_program(const char *arguments, uint32_t user_id,
+                                      const struct open400i_program_entry *programs,
+                                      uint32_t program_count)
+{
+    static const char usage[] = "Usage: CRTBNDRPG PGM(name) SRCSTMF(file)\n";
+    char program[16], source[STREAM_FILE_NAME_BYTES];
+    if (keyword_value(arguments, "PGM", program, sizeof(program)) == 0 ||
+        keyword_value(arguments, "SRCSTMF", source, sizeof(source)) == 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return -1;
+    }
+    cobol_program_file_length = stream_program_file(program, cobol_program_file);
+    if (cobol_program_file_length == 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Program names have 1-10 of A-Z, 0-9 and _.\n");
+        return -1;
+    }
+    uint32_t source_length = 0;
+    while (source[source_length] != '\0') ++source_length;
+    if (source_length >= OPEN400I_PARAMETER_MAX_BYTES ||
+        !stream_file_name_valid(source, source_length)) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "SRCSTMF names a stream file of up to 31 characters.\n");
+        return -1;
+    }
+    uint32_t occ_index = program_count;
+    for (uint32_t i = 0; i < program_count; ++i)
+        if (command_equals(programs[i].name, "OCC")) occ_index = i;
+    if (occ_index == program_count || stream_file_size(user_id, "RPGC.PGM", 8U) <= 0 ||
+        stream_file_size(user_id, "rpg/rpg.lst", 11U) <= 0) {
+        console_failure(OPEN400I_MSG_NOTFOUND,
+                        "RPG is not installed on this disk (needs OCC, RPGC.PGM and rpg/).\n");
+        return -1;
+    }
+    uint32_t base = cobol_program_file_length - 4U;
+    for (uint32_t i = 0; i < base; ++i) cobol_c_file[i] = cobol_program_file[i];
+    cobol_c_file[base] = '.';
+    cobol_c_file[base + 1U] = 'c';
+    cobol_c_file[base + 2U] = '\0';
+    cobol_c_file_length = base + 2U;
+    /* -oNAME.c: rpgc takes the program name from the output file name. */
+    char output_option[STREAM_FILE_NAME_BYTES];
+    output_option[0] = '-';
+    output_option[1] = 'o';
+    for (uint32_t i = 0; i <= cobol_c_file_length; ++i) output_option[2U + i] = cobol_c_file[i];
+    user_program_clear_parameters();
+    (void)user_program_add_parameter(output_option, cobol_c_file_length + 2U);
+    (void)user_program_add_parameter(source, source_length);
+    stream_program_call_name[0] = 'R';
+    stream_program_call_name[1] = 'P';
+    stream_program_call_name[2] = 'G';
+    stream_program_call_name[3] = 'C';
+    stream_program_call_name[4] = '\0';
+    open400i_job_time_limit_seconds = 300;
+    cobol_step_pending = 1;
+    compile_language = 1;
+    console_write_text("Compiling ");
+    console_write_text(source);
+    console_write_text(" into program ");
+    console_write_bytes(cobol_program_file, base);
+    console_write_text(", step 1 of 2: rpgc translates the RPG into ");
+    console_write_text(cobol_c_file);
+    console_write_text(".\n");
+    return STREAM_PROGRAM_SELECTION;
+}
+
+/* Step 2 of CRTBNDCBL, after cobc ended: OCC, or a message when cobc failed. */
+static int cobol_next_step(const struct open400i_program_entry *programs,
+                           uint32_t program_count)
+{
+    cobol_step_pending = 0;
+    if (!open400i_user_exit_valid || open400i_user_exit_status != 0) {
+        if (compile_language == 1)
+            console_failure(OPEN400I_MSG_STORAGE,
+                            "RPG compile failed in rpgc: see its messages above.\n");
+        else
+            console_failure(OPEN400I_MSG_STORAGE,
+                            "COBOL compile failed in cobc: see its messages above.\n");
+        return -1;
+    }
+    for (uint32_t i = 0; i < program_count; ++i) {
+        if (!command_equals(programs[i].name, "OCC")) continue;
+        user_program_clear_parameters();
+        (void)user_program_add_parameter("-o", 2);
+        (void)user_program_add_parameter(cobol_program_file, cobol_program_file_length);
+        (void)user_program_add_parameter(cobol_c_file, cobol_c_file_length);
+        if (compile_language == 1)
+            (void)user_program_add_parameter("rpg/rpg.lst", 11);
+        else
+            (void)user_program_add_parameter("cobol/cobol.lst", 15);
+        open400i_job_time_limit_seconds = 300;
+        console_write_text("Step 2 of 2: occ compiles ");
+        console_write_text(cobol_c_file);
+        console_write_text(" into ");
+        console_write_text(cobol_program_file);
+        console_write_text(".\n");
+        return (int)i + 1;
+    }
+    return -1;
+}
+
 static int boot_menu_select_program(
     const struct open400i_program_entry *programs, uint32_t program_count,
     uint32_t user_id)
@@ -7658,6 +11152,10 @@ static int boot_menu_select_program(
         selected_queued_job_id = 0;
         selected_job_is_queued = 0;
         open400i_job_time_limit_seconds = 0;
+        if (cobol_step_pending) {
+            int selection = cobol_next_step(programs, program_count);
+            if (selection > 0) return selection;
+        }
         if (run_all_remaining != 0) {
             if (job_queue_ready_count(user_id) == 0) {
                 run_all_remaining = 0;
@@ -7676,6 +11174,8 @@ static int boot_menu_select_program(
             console_write_text(" job(s) started.\n");
             run_all_started = 0;
         }
+        int from_menu = menu_active ? menu_run(command, sizeof(command)) : 0;
+        if (!from_menu) {
         console_write_bytes(heading, sizeof(heading) - 1U);
         for (uint32_t i = 0; i < program_count; ++i) {
             console_write_bytes("  ", 2);
@@ -7687,10 +11187,18 @@ static int boot_menu_select_program(
             console_write_bytes("\n", 1);
         }
         static const char commands[] =
-            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, SIGNOFF\n";
+            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, CRTBNDC, CRTBNDCBL, CRTBNDRPG, SIGNOFF\n";
         console_write_bytes(commands, sizeof(commands) - 1U);
         console_write_bytes("Open400i> ", 10);
         (void)console_read_command(command, sizeof(command));
+        }
+        if (command_equals(command, "MENU") || command_equals(command, "GO MAIN")) {
+            work_kind = -1;
+            menu_active = 1;
+            menu_depth = 0;
+            menu_stack[0] = 0;
+            continue;
+        }
         if (command_equals(command, "HELP")) {
             static const char help[] =
                 "CRTLIB name creates an owned library; WRKLIB lists your libraries.\n"
@@ -7716,10 +11224,17 @@ static int boot_menu_select_program(
                 "  DSPDTAQ queue, CLRDTAQ queue (scripts take entries with RCVDTAQ).\n"
                 "WRKOBJ lists readable objects with owners; WRKJOBQ lists pending jobs.\n"
                 "CALL program [PARM(a 'b c')] runs a program now with up to 4 parameters.\n"
+                "  A program that is not in the catalog runs from its stream file NAME.PGM.\n"
+                "WRKSTMF lists stream files; DSPSTMF, DLTSTMF and EDTSTMF name display,\n"
+                "  delete or edit one (EDTSTMF is a line editor; H lists its commands).\n"
+                "CRTBNDC PGM(name) SRCSTMF(file.c) compiles C source into NAME.PGM.\n"
+                "CRTBNDCBL PGM(name) SRCSTMF(file.cob) compiles COBOL (GnuCOBOL) into NAME.PGM.\n"
+                "CRTBNDRPG PGM(name) SRCSTMF(file.rpgle) compiles Open400i RPG into NAME.PGM.\n"
                 "  In a script, RTNVAL(&v) after PARM takes the program's result text.\n"
                 "SBMJOB <name|number> queues a program; RUNJOB runs the next ready job;\n"
                 "  add TIMLMT(seconds) to give the job its own time limit;\n"
-                "  RUNJOB *ALL runs every ready job in order.\n"
+                "  RUNJOB *ALL runs every ready job in order; RUNJOB *ALL MAXACT(n)\n"
+                "  runs the ready script jobs with up to n (1-4) active at once.\n"
                 "HLDJOB id / RLSJOB id hold or release a pending job; ENDJOB id removes it.\n"
                 "SBMJOB SCRIPT library/name queues an object holding ';'-separated commands\n"
                 "  (HELP SCRIPT describes the script language).\n"
@@ -7728,8 +11243,16 @@ static int boot_menu_select_program(
                 "CHGPWD changes your password. WRKUSRPRF lists user profiles;\n"
                 "  DSPUSRPRF [name] shows one (others' only for administrators).\n"
                 "DSPTIME shows the date and time (UTC, from the firmware clock).\n"
+                "ABOUT tells what Open400i is and who wrote it (main menu option 8).\n"
+                "SUPPORT shows how to support the project and donate (option 9).\n"
+                "QRCODE text shows the text (up to 134 bytes) as a QR code.\n"
                 "DSPSYSSTS shows up time, memory, profile and object counts, and limits.\n"
-                "DSPMSGD lists the message IDs of command failures (for MONMSG MSGID).\n"
+                "SQL statement runs a statement of the SQL subset (HELP SQL).\n"
+                "NETSTAT shows the network interface; PING a.b.c.d [COUNT(1-10)] pings.\n"
+                "MENU (or GO MAIN) shows the numbered menus; F3 leaves them.\n"
+                "DSPMSGD lists the message IDs and severities of command failures.\n"
+                "WRKRPYLE shows the system reply list, which answers inquiries of jobs\n"
+                "  that ran CHGJOB INQMSGRPY(*SYSRPYL).\n"
                 "DSPAUDLOG [n] (administrators) lists sign-ons and security changes.\n"
                 "DSPTIMLMT shows how long a program may run before it is stopped.\n"
                 "DSPPWDRULE shows the rules new passwords must meet.\n"
@@ -7738,10 +11261,29 @@ static int boot_menu_select_program(
                 "  DLTUSRPRF name [DLTOBJ | CHGOWN profile],\n"
                 "  CHGTIMLMT seconds (1-3600, kept across boots),\n"
                 "  CHGPWDRULE [MINLEN(4-32)] [DIGIT(*YES|*NO)] [EXPDAYS(0-366)],\n"
+                "  ADDRPYLE SEQNBR(n) MSGID(id|*ANY) [CMPDTA(text)] RPY(r|*DFT), RMVRPYLE SEQNBR(n),\n"
                 "Security administrators may also DLTOBJ, DLTLIB, or CHGOBJOWN any object,\n"
                 "  and WRKOBJ *ALL lists every object, including orphans.\n"
                 "SIGNOFF halts.\n";
             console_write_bytes(help, sizeof(help) - 1U);
+            continue;
+        }
+        if (command_equals(command, "HELP SQL")) {
+            static const char sql_help[] =
+                "SQL statement: a small SQL subset over record files with fields.\n"
+                "  CREATE TABLE lib/t (col type [PRIMARY KEY], ... [, PRIMARY KEY (cols)])\n"
+                "    types CHAR(n), INT, SMALLINT, DECIMAL(p) (no places), DATE, TIME,\n"
+                "    TIMESTAMP; the key is the leading columns. DROP TABLE lib/t.\n"
+                "  INSERT INTO lib/t [(cols)] VALUES (v, ...) [, (v, ...)]\n"
+                "  SELECT * | cols | COUNT(*) | SUM/MIN/MAX/AVG(col) FROM lib/t [WHERE ...]\n"
+                "    [ORDER BY col [ASC|DESC]] [FETCH FIRST n ROWS ONLY]\n"
+                "  UPDATE lib/t SET col = value | col [+|-|* n] [, ...] [WHERE ...]\n"
+                "  DELETE FROM lib/t [WHERE ...]\n"
+                "  WHERE: col = <> < > <= >= value or col LIKE 'a%_', joined by AND / OR.\n"
+                "  BEGIN ... COMMIT | ROLLBACK: one table; SIGNOFF or job end rolls back.\n"
+                "  Text is 'quoted' ('' for a quote). Not IBM i Db2: no NULL, joins,\n"
+                "  GROUP BY, views or catalog.\n";
+            console_write_bytes(sql_help, sizeof(sql_help) - 1U);
             continue;
         }
         if (command_equals(command, "HELP SCRIPT")) {
@@ -7751,7 +11293,8 @@ static int boot_menu_select_program(
                 "  Allowed: CALL program, SNDMSG, CRTLIB, CRTOBJ, ADDLINE, DSPOBJ, DLTOBJ, DLTLIB,\n"
                 "    CHGOBJOWN, WRKOBJ, WRKLIB, SBMJOB (queues a later job), and the\n"
                 "    statements below.\n"
-                "  DCL VAR(&name) [TYPE(*CHAR|*DEC|*LGL)] [LEN(n)] [VALUE(v)]  (16 max)\n"
+                "  DCL VAR(&name) [TYPE(*CHAR|*DEC|*LGL)] [LEN(n)] [VALUE(v)]  (16 max);\n"
+                "    *DEC LEN(digits places), up to 15 digits, keeps decimal places\n"
                 "  CHGVAR VAR(&name) VALUE(v)      &name in later steps is replaced;\n"
                 "    for *DEC, v is an integer or a + - * / b; for *CHAR, values\n"
                 "    may be joined with *CAT, *BCAT (one blank) or *TCAT\n"
@@ -7767,8 +11310,15 @@ static int boot_menu_select_program(
                 "    (KEYGT: next higher key, KEYGT() the lowest; fails if none)\n"
                 "  RCVDTAQ DTAQ(lib/name) VAR(&v) [KEY(k) [ORDER(*GE)]]: take the oldest\n"
                 "    (matching) entry; fails if there is none\n"
-                "  SNDUSRMSG MSG(text) [VALUES(Y N)] [DFT(N)] [MSGRPY(&r)]: a line for\n"
-                "    the operator; with MSGRPY, wait for a reply at the console\n"
+                "  SNDUSRMSG MSG(text) [MSGID(USR0001)] [VALUES(Y N)] [DFT(N)] [MSGRPY(&r)]:\n"
+                "    a line for the operator; with MSGRPY, wait for a reply at the console\n"
+                "  CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL): ask the operator, take DFT, or\n"
+                "    look in the system reply list (WRKRPYLE) first\n"
+                "  SNDRCVF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]: show a display file\n"
+                "    and read its IN fields (lines TEXT r c 'text', IN var r c An|Sn,\n"
+                "    OUT var r c An|Sn, each with an optional HI/RI/UL, SFL row rows file);\n"
+                "    *BLOCK: Tab/arrows move, Enter submits all; F7/F8 page the list;\n"
+                "    F3/F12 end it; SNDF DSPF(lib/name) only shows it\n"
                 "  DLYJOB DLY(seconds): wait 1-60 seconds\n"
                 "  LABEL: step / GOTO CMDLBL(label)\n"
                 "  IF COND(a *EQ b) THEN(step)     *NE *GT *LT *GE *LE; numbers compare\n"
@@ -7787,7 +11337,7 @@ static int boot_menu_select_program(
                 "  MONMSG EXEC(step) after a CALL or object command: run step if\n"
                 "    it failed\n"
                 "  MONMSG MSGID(OPNnnnn ...) [EXEC(step)]: only those failures\n"
-                "    (DSPMSGD lists the IDs); RCVMSG MSGID(&v) gets the last one\n"
+                "    (DSPMSGD lists the IDs); RCVMSG MSGID(&v) SEV(&s) gets the last one\n"
                 "  Exit status: 0 ok, 1 command not allowed, 2 script unreadable,\n"
                 "    3 CALL failed, 4 variable/label/IF error, 5 over 256 steps.\n"
                 "  This is an Open400i learning language, not IBM i CL.\n";
@@ -7795,6 +11345,7 @@ static int boot_menu_select_program(
             continue;
         }
         if (command_equals(command, "SIGNOFF") || command_equals(command, "0")) {
+            sql_session_end(0);
             audit_record(AUDIT_EVENT_SIGNOFF, user_id, 0, 0U);
             console_write_bytes("Boot halted by selection\n", 25);
             return 0;
@@ -7817,6 +11368,39 @@ static int boot_menu_select_program(
         arguments = command_argument(command, "DSPOBJ");
         if (arguments != 0) {
             command_display_object(user_id, arguments);
+            continue;
+        }
+        if (command_equals(command, "WRKSTMF")) {
+            command_work_stream_files(user_id);
+            continue;
+        }
+        if ((arguments = command_argument(command, "DSPSTMF")) != 0) {
+            command_display_stream_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "DLTSTMF")) != 0) {
+            command_delete_stream_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "EDTSTMF")) != 0) {
+            command_edit_stream_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "CRTBNDRPG")) != 0) {
+            int selection = command_create_rpg_program(arguments, user_id, programs,
+                                                       program_count);
+            if (selection > 0) return selection;
+            continue;
+        }
+        if ((arguments = command_argument(command, "CRTBNDCBL")) != 0) {
+            int selection = command_create_cobol_program(arguments, user_id, programs,
+                                                         program_count);
+            if (selection > 0) return selection;
+            continue;
+        }
+        if ((arguments = command_argument(command, "CRTBNDC")) != 0) {
+            int selection = command_create_c_program(arguments, programs, program_count);
+            if (selection > 0) return selection;
             continue;
         }
         arguments = command_argument(command, "ADDLINE");
@@ -7872,6 +11456,15 @@ static int boot_menu_select_program(
             command_display_system_status();
             continue;
         }
+        if (command_equals(command, "NETSTAT")) {
+            command_netstat();
+            continue;
+        }
+        arguments = command_argument(command, "PING");
+        if (arguments != 0) {
+            command_ping(arguments);
+            continue;
+        }
 #ifdef OPEN400I_TEST_HOOKS
         /* Test kernels only (make check-exceptions): fault in the kernel. */
         if (command_equals(command, "TESTKEXC TRAP")) {
@@ -7885,26 +11478,90 @@ static int boot_menu_select_program(
             continue;
         }
 #endif
+        if (command_equals(command, "WRKRPYLE")) {
+            command_display_reply_list();
+            continue;
+        }
+        arguments = command_argument(command, "ADDRPYLE");
+        if (arguments != 0) {
+            command_add_reply_entry(user_id, arguments);
+            continue;
+        }
+        arguments = command_argument(command, "RMVRPYLE");
+        if (arguments != 0) {
+            command_remove_reply_entry(user_id, arguments);
+            continue;
+        }
         if (command_equals(command, "DSPMSGD")) {
             console_write_text(
                 "Message IDs for command failures (MONMSG MSGID):\n"
-                "  OPN0000  any failure (in MONMSG lists only)\n"
-                "  OPN0001  command failed (no closer class)\n"
-                "  OPN0002  object, library, file, queue, profile or program not found\n"
-                "  OPN0003  a called program or script failed\n"
-                "  OPN0005  storage error\n"
-                "  OPN0013  not authorized\n"
-                "  OPN0017  already exists\n"
-                "  OPN0022  command input not valid\n"
-                "  OPN0028  file, queue, table or list is full\n"
-                "  OPN0039  library is not empty\n"
-                "  OPN0061  no such record, entry, key or list member\n"
-                "  OPN0074  damaged, or not that kind of object\n"
-                "  OPN0090  value too long for its target\n");
+                "  ID       SEV  MEANING\n"
+                "  OPN0000       any failure (in MONMSG lists only)\n"
+                "  OPN0001  30   command failed (no closer class)\n"
+                "  OPN0002  30   object, library, file, queue, profile or program not found\n"
+                "  OPN0003  30   a called program or script failed\n"
+                "  OPN0005  50   storage error\n"
+                "  OPN0013  40   not authorized\n"
+                "  OPN0017  20   already exists\n"
+                "  OPN0022  30   command input not valid\n"
+                "  OPN0028  40   file, queue, table or list is full\n"
+                "  OPN0039  30   library is not empty\n"
+                "  OPN0061  20   no such record, entry, key or list member\n"
+                "  OPN0074  40   damaged, or not that kind of object\n"
+                "  OPN0090  30   value too long for its target\n");
             continue;
         }
         if (command_equals(command, "DSPTIME")) {
             clock_write_now("Date and time: ");
+            continue;
+        }
+        if (command_equals(command, "SUPPORT")) {
+            console_write_text(
+                "Support Open400i\n"
+                "  Open400i is free and is written in spare time. If it helps you\n"
+                "  learn, you can support this project and donate here:\n"
+                "    " OPEN400I_DONATE_URL "\n"
+                "  Thank you!\n");
+            /* The link as a QR code, to open it with a phone. */
+            if (qr_show(OPEN400I_DONATE_URL, sizeof(OPEN400I_DONATE_URL) - 1U, "Donate to Open400i"))
+                menu_pause = 0;
+            continue;
+        }
+        arguments = command_argument(command, "QRCODE");
+        if (arguments != 0) {
+            uint32_t length = 0;
+            while (arguments[length] != '\0') ++length;
+            while (length > 0 && arguments[length - 1U] == ' ') --length;
+            if (length == 0) {
+                console_write_text("QRCODE text: shows the text (up to 134 bytes) as a QR code.\n");
+            } else {
+                char caption[29];
+                uint32_t shown = length < 28U ? length : 28U;
+                for (uint32_t i = 0; i < shown; ++i) caption[i] = arguments[i];
+                caption[shown] = '\0';
+                if (qr_show(arguments, length, caption)) menu_pause = 0;
+            }
+            continue;
+        }
+        if (command_equals(command, "ABOUT")) {
+            console_write_text(
+                "About Open400i, version " OPEN400I_VERSION "\n"
+                "  An independent operating system for learning, written for the\n"
+                "  64-bit PowerPC pseries machine of QEMU and inspired by midrange\n"
+                "  business systems. It is not IBM i, contains no IBM code and claims\n"
+                "  no compatibility; its screens, messages and commands are its own.\n"
+                "  Inside: object storage with libraries, user profiles and authority,\n"
+                "  record files and an SQL subset, jobs, job logs and messages, a 5250\n"
+                "  terminal service, and C, COBOL and RPG compilers that run here.\n"
+                "  Source: " OPEN400I_SOURCE_URL " (MIT License)\n"
+                "\n"
+                "Author\n"
+                "  Mihai-Nicolae Popescu, an engineer in Bucharest, Romania, working as\n"
+                "  a mainframe system programmer, with experience in RISC-V CPU design\n"
+                "  verification, mainframe DevOps system engineering, technical support\n"
+                "  and telecom service engineering, and doctoral research at the\n"
+                "  Politehnica University of Bucharest.\n"
+                "  Profile: https://www.linkedin.com/in/popescumihai92/\n");
             continue;
         }
         if (command_equals(command, "DSPPWDRULE")) {
@@ -7975,6 +11632,21 @@ static int boot_menu_select_program(
         if (command_equals(command, "RUNJOB")) {
             int selection = job_queue_select(user_id, programs, program_count);
             if (selection >= 0) return selection;
+            continue;
+        }
+        arguments = command_argument(command, "RUNJOB");
+        const char *run_rest = arguments != 0 ? command_argument(arguments, "*ALL") : 0;
+        if (run_rest != 0 && *run_rest != '\0') {
+            char raw[4];
+            int32_t maxact = 0;
+            const char *rest = run_rest;
+            if (script_keyword_value(rest, "MAXACT", raw, sizeof(raw)) <= 0 ||
+                !script_parse_integer(raw, &maxact) || maxact < 1 || maxact > 4) {
+                console_failure(OPEN400I_MSG_INPUT, "Usage: RUNJOB *ALL [MAXACT(1-4)]\n");
+                continue;
+            }
+            if (jobs_run_concurrent(user_id, (uint32_t)maxact, programs,
+                                    program_count) == 0) return 0;
             continue;
         }
         if (command_equals(command, "RUNJOB *ALL")) {
@@ -8118,6 +11790,24 @@ static int boot_menu_select_program(
                 }
             }
             if (submitted) continue;
+            /* Not in the catalog: a program compiled into NAME.PGM. */
+            char file[STREAM_FILE_NAME_BYTES];
+            uint32_t file_length = stream_program_file(argument, file);
+            if (!is_submit && file_length != 0 &&
+                stream_file_size(user_id, file, file_length) > 0) {
+                uint32_t n = 0;
+                while (argument[n] != '\0' && n + 1U < OPEN400I_PROGRAM_NAME_BYTES) {
+                    stream_program_call_name[n] = file[n];
+                    ++n;
+                }
+                stream_program_call_name[n] = '\0';
+                console_write_text("Calling program: ");
+                console_write_text(stream_program_call_name);
+                console_write_text(" (stream file ");
+                console_write_text(file);
+                console_write_text(")\n");
+                return STREAM_PROGRAM_SELECTION;
+            }
         }
         static const char unknown[] = "Unknown command or program. Enter HELP.\n";
         user_program_clear_parameters(); /* from a CALL whose program was not found */
@@ -8589,6 +12279,21 @@ void *page_alloc(void)
         return 0;
     }
 
+    /*
+     * User programs are loaded at their own physical addresses in
+     * 0x10000000-0x14000000 (segments, heap and stack; 2026-12-06), so
+     * kernel pages never come from there.
+     */
+    if (next_free_page >= 0x10000000ULL && next_free_page < 0x14000000ULL) {
+        next_free_page = 0x14000000ULL;
+        if (next_free_page > ram_end - PAGE_SIZE) return 0;
+    }
+    /* Nor from the program staging area (2026-12-07). */
+    if (next_free_page >= OPEN400I_PROGRAM_STAGING &&
+        next_free_page < OPEN400I_PROGRAM_STAGING + OPEN400I_PROGRAM_MAX) {
+        next_free_page = OPEN400I_PROGRAM_STAGING + OPEN400I_PROGRAM_MAX;
+        if (next_free_page > ram_end - PAGE_SIZE) return 0;
+    }
     void *page = (void *)next_free_page;
     next_free_page += PAGE_SIZE;
     return page;
@@ -8694,7 +12399,7 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
     /* Make early boot observable before adding drivers and a shell. */
     /* These constants are packed in display order for the PAPR hcall ABI. */
     console_write_word(0x4F70656E34303069ULL, 8); /* "Open400i" */
-    console_write_word(0x20302E312E302062ULL, 8); /* " 0.1.0 b" */
+    console_write_word(0x20302E362E302062ULL, 8); /* " 0.6.0 b" (VERSION) */
     console_write_word(0x6F6F746564206F6EULL, 8); /* "ooted on" */
     console_write_word(0x2051454D55207073ULL, 8); /* " QEMU ps" */
     console_write_word(0x65726965730D0A00ULL, 7); /* "eries\r\n" */
@@ -8814,6 +12519,11 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
     uint32_t program_count = 0;
     uint64_t program_size = 0;
     uint8_t *program_image = (uint8_t *)OPEN400I_PROGRAM_STAGING;
+    int net_status = net_init(open400i_fdt_address);
+    if (net_status == 1)
+        console_write_text("Network: virtual LAN up, address 10.0.2.15\n");
+    else if (net_status < 0)
+        console_write_text("Network: virtual LAN setup failed\n");
     int storage_status = vscsi_block_smoke(open400i_fdt_address,
                                             programs,
                                             OPEN400I_MAX_PROGRAMS,
@@ -8828,6 +12538,13 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
             console_write_bytes("Object store mounted\n", 21);
             if (object_status > 0)
                 console_write_bytes("Incomplete object tail ignored\n", 31);
+            int stream_status = stream_file_init();
+            if (stream_status > 0)
+                console_write_text("Stream files mounted\n");
+            else if (stream_status == 0)
+                console_write_text("Stream files: new area ready\n");
+            else
+                console_write_text("Stream files: none (the disk is smaller than 64 MiB)\n");
             int profile_status = profile_store_init();
             if (profile_status < 0) {
                 console_write_bytes("Profile store mount failed\n", 27);
@@ -8896,18 +12613,41 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
             if (selection == 0) {
                 vscsi_close();
                 console_write_bytes("Boot halted by selection\n", 25);
+                net_remote_close();
+                net_close();
                 break;
             }
             if (selection < 0) continue;
 
-            int load_status = vscsi_load_program((uint32_t)selection - 1U,
-                                                 program_image,
-                                                 OPEN400I_PROGRAM_MAX,
-                                                 &program_size);
-            if (load_status != 0) {
-                console_write_bytes("Selected ELF load failed\n", 25);
-                vscsi_close();
-                break;
+            const char *job_program_name = 0;
+            if (selection == STREAM_PROGRAM_SELECTION) {
+                /* A compiled program: the stream file NAME.PGM. */
+                char file[STREAM_FILE_NAME_BYTES];
+                uint32_t file_length = stream_program_file(stream_program_call_name, file);
+                int read = file_length == 0 ? -22 :
+                    stream_file_read(active_user_id, file, file_length, 0,
+                                     program_image, (uint32_t)OPEN400I_PROGRAM_MAX);
+                int size = file_length == 0 ? -22 :
+                    stream_file_size(active_user_id, file, file_length);
+                if (read <= 0 || read != size) {
+                    console_failure(OPEN400I_MSG_STORAGE,
+                                    "Program stream file not loaded (larger than 32 MiB or unreadable).\n");
+                    user_program_clear_parameters();
+                    continue;
+                }
+                program_size = (uint64_t)read;
+                job_program_name = stream_program_call_name;
+            } else {
+                int load_status = vscsi_load_program((uint32_t)selection - 1U,
+                                                     program_image,
+                                                     OPEN400I_PROGRAM_MAX,
+                                                     &program_size);
+                if (load_status != 0) {
+                    console_write_bytes("Selected ELF load failed\n", 25);
+                    vscsi_close();
+                    break;
+                }
+                job_program_name = programs[selection - 1].name;
             }
 
             uint32_t current_job_number = selected_job_is_queued
@@ -8925,8 +12665,7 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
             int run_status = user_program_run(program_image, program_size);
             console_write_elapsed(program_start);
             int log_saved = job_log_save(active_user_id, current_job_number,
-                                         programs[selection - 1].name,
-                                         run_status) == 0;
+                                         job_program_name, run_status) == 0;
             if (!log_saved)
                 console_write_bytes("Job log save failed\n", 20);
             else

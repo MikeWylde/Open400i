@@ -30,6 +30,25 @@
 #define OBJECT_AUTH_GROUP_CHANGE 4U
 #define OBJECT_AUTH_V4_MASK \
     (OBJECT_AUTH_PUBLIC_READ | OBJECT_AUTH_GROUP_READ | OBJECT_AUTH_GROUP_CHANGE)
+/*
+ * Record groups and large values (2026-12-06, selector format 4). Header
+ * byte 10 bit 3 on a version 4 record means "more records of this group
+ * follow": replay holds such records back and applies the whole group only
+ * when its last record (bit clear) has committed. A group cut short by a
+ * crash is dropped, and the next append starts where it began.
+ *
+ * A value larger than one record (OBJECT_PART_BYTES) is stored as the
+ * object itself holding the first 16 KiB and hidden parts NAME#2..NAME#4
+ * holding the rest, all written as one group (with deletes of parts a
+ * smaller value no longer needs). '#' is not a name character for
+ * callers, so parts are reachable only through their object: reads, the
+ * authority checks, deletes and listings all go through the object. Parts
+ * belong to the kernel (owner 0) and carry no authority of their own.
+ */
+#define OBJECT_RECORD_GROUP_NEXT 8U
+#define OBJECT_PART_BYTES OPEN400I_OBJECT_MAX_BYTES
+#define OBJECT_PART_MAX (OPEN400I_OBJECT_LARGE_MAX_BYTES / OPEN400I_OBJECT_MAX_BYTES)
+#define OBJECT_GROUP_MAX (2U * OBJECT_PART_MAX)
 
 struct object_index_entry {
     char name[OPEN400I_OBJECT_NAME_BYTES];
@@ -223,6 +242,68 @@ static int free_entry(void)
     return -1;
 }
 
+/* NAME#n for part n (2-4) of a large value; 0 if the name is too long. */
+static int part_name(const char *canonical, uint32_t part,
+                     char out[OPEN400I_OBJECT_NAME_BYTES], uint32_t *length)
+{
+    uint32_t n = 0;
+    while (n < OPEN400I_OBJECT_NAME_BYTES && canonical[n] != '\0') ++n;
+    if (n + 2U >= OPEN400I_OBJECT_NAME_BYTES) return 0;
+    for (uint32_t i = 0; i < n; ++i) out[i] = canonical[i];
+    out[n] = '#';
+    out[n + 1U] = (char)('0' + part);
+    for (uint32_t i = n + 2U; i < OPEN400I_OBJECT_NAME_BYTES; ++i) out[i] = '\0';
+    *length = n + 2U;
+    return 1;
+}
+
+/* Is this a hidden part (name ends in #2..#4)? */
+static int is_part_name(const char *name)
+{
+    uint32_t n = 0;
+    while (n < OPEN400I_OBJECT_NAME_BYTES && name[n] != '\0') ++n;
+    return n > 2U && name[n - 2U] == '#' && name[n - 1U] >= '2' &&
+           name[n - 1U] <= (char)('0' + OBJECT_PART_MAX);
+}
+
+/* The index entry of part `part` of the object named canonical, or -1. */
+static int find_part(const char *canonical, uint32_t part)
+{
+    char name[OPEN400I_OBJECT_NAME_BYTES];
+    uint32_t length = 0;
+    if (!part_name(canonical, part, name, &length)) return -1;
+    return find_entry(name);
+}
+
+/* How many parts the object has, itself included (1 when none). */
+static uint32_t part_count(const char *canonical)
+{
+    uint32_t parts = 1;
+    while (parts < OBJECT_PART_MAX && find_part(canonical, parts + 1U) >= 0) ++parts;
+    return parts;
+}
+
+/* The object's whole size: itself plus its parts. */
+static uint32_t total_size(uint32_t entry)
+{
+    uint32_t size = object_index[entry].size;
+    uint32_t parts = part_count(object_index[entry].name);
+    for (uint32_t part = 2; part <= parts; ++part)
+        size += object_index[find_part(object_index[entry].name, part)].size;
+    return size;
+}
+
+/* A name replay accepts: canonical, or a canonical name followed by #2..#4. */
+static int stored_name_ok(const char *name, uint32_t length)
+{
+    char canonical[OPEN400I_OBJECT_NAME_BYTES] = {0};
+    uint32_t base = length > 2U && is_part_name(name) ? length - 2U : length;
+    if (!canonical_name(name, base, canonical)) return 0;
+    for (uint32_t i = 0; i < base; ++i)
+        if (canonical[i] != name[i]) return 0;
+    return 1;
+}
+
 static int sector_is_zero(const uint8_t *bytes)
 {
     for (uint32_t i = 0; i < SECTOR_BYTES; ++i)
@@ -285,8 +366,12 @@ static uint32_t bank_first(uint32_t bank)
  * instead of 4 KiB. A format-2 kernel would treat a larger record as a torn
  * tail, so it must refuse the store; older selectors are rewritten as 3 at
  * mount, the same way.
+ *
+ * Format 4 (2026-12-06): record groups and hidden value parts (see
+ * OBJECT_RECORD_GROUP_NEXT). A format-3 kernel would apply half a group
+ * or stop at a part's name, so it must refuse the store too.
  */
-#define SELECTOR_FORMAT 3U
+#define SELECTOR_FORMAT 4U
 
 static int selector_read(uint32_t slot, uint64_t *generation, uint32_t *bank,
                          uint8_t *flags, int *nonempty, uint8_t *format)
@@ -345,9 +430,19 @@ static void apply_record(uint8_t operation, const char *name, uint32_t size,
     object_index[index].sequence = sequence;
     object_index[index].owner_id = owner_id;
     object_index[index].group_id = group_id;
-    object_index[index].authority_flags = authority_flags;
+    object_index[index].authority_flags = authority_flags & OBJECT_AUTH_V4_MASK;
     object_index[index].active = 1;
 }
+
+/* Records of a group not yet complete during replay. */
+struct pending_record {
+    char name[OPEN400I_OBJECT_NAME_BYTES];
+    uint8_t operation;
+    uint8_t authority_flags;
+    uint32_t size, data_lba, owner_id, group_id;
+    uint64_t sequence;
+};
+static struct pending_record pending_records[OBJECT_GROUP_MAX];
 
 /* Mount by replaying complete, checksummed records up to the first bad tail. */
 int object_store_init(void)
@@ -421,6 +516,8 @@ int object_store_init(void)
 
     uint32_t cursor = bank_first_lba;
     int recovered_tail = 0;
+    uint32_t pending_count = 0, group_start_lba = 0, group_start_records = 0;
+    uint64_t group_start_sequence = 0;
     while (cursor + 1U < bank_end_lba && records_seen < OBJECT_MAX_RECORDS) {
         if (!read_sector(cursor)) return -1;
         if (sector_is_zero(sector)) break;
@@ -431,7 +528,7 @@ int object_store_init(void)
             (header_copy[11] == 3U &&
              (header_copy[10] & ~OBJECT_AUTH_PUBLIC_READ) != 0U) ||
             (header_copy[11] == 4U &&
-             (header_copy[10] & ~OBJECT_AUTH_V4_MASK) != 0U) ||
+             (header_copy[10] & ~(OBJECT_AUTH_V4_MASK | OBJECT_RECORD_GROUP_NEXT)) != 0U) ||
             header_copy[0] != object_magic[0] || header_copy[1] != object_magic[1] ||
             header_copy[2] != object_magic[2] || header_copy[3] != object_magic[3] ||
             header_copy[4] != object_magic[4] || header_copy[5] != object_magic[5] ||
@@ -467,8 +564,7 @@ int object_store_init(void)
         char name[OPEN400I_OBJECT_NAME_BYTES] = {0};
         for (uint32_t i = 0; i < name_length; ++i)
             name[i] = (char)header_copy[32U + i];
-        char canonical[OPEN400I_OBJECT_NAME_BYTES] = {0};
-        if (!canonical_name(name, name_length, canonical) || !same_name(name, canonical)) {
+        if (!stored_name_ok(name, name_length)) {
             recovered_tail = 1;
             break;
         }
@@ -497,14 +593,52 @@ int object_store_init(void)
             break;
         }
 
-        apply_record(operation, name, data_length, data_lba, sequence, owner_id,
-                     group_id, authority_flags);
+        if ((authority_flags & OBJECT_RECORD_GROUP_NEXT) != 0U) {
+            /* Held back until the group's last record commits. */
+            if (pending_count == OBJECT_GROUP_MAX) {
+                recovered_tail = 1;
+                break;
+            }
+            if (pending_count == 0) {
+                group_start_lba = cursor;
+                group_start_sequence = latest_sequence;
+                group_start_records = records_seen;
+            }
+            struct pending_record *held = &pending_records[pending_count++];
+            for (uint32_t i = 0; i < OPEN400I_OBJECT_NAME_BYTES; ++i) held->name[i] = name[i];
+            held->operation = operation;
+            held->authority_flags = authority_flags;
+            held->size = data_length;
+            held->data_lba = data_lba;
+            held->owner_id = owner_id;
+            held->group_id = group_id;
+            held->sequence = sequence;
+        } else {
+            for (uint32_t i = 0; i < pending_count; ++i) {
+                const struct pending_record *held = &pending_records[i];
+                apply_record(held->operation, held->name, held->size, held->data_lba,
+                             held->sequence, held->owner_id, held->group_id,
+                             held->authority_flags);
+            }
+            pending_count = 0;
+            apply_record(operation, name, data_length, data_lba, sequence, owner_id,
+                         group_id, authority_flags);
+        }
         latest_sequence = sequence;
         ++records_seen;
         cursor = commit_lba + 1U;
     }
+    /* Sectors up to here may hold records; leftovers of a crash may follow. */
+    uint32_t scan_end = cursor;
+    if (pending_count != 0) {
+        /* A group cut short: drop it, and write over it from its start. */
+        recovered_tail = 1;
+        cursor = group_start_lba;
+        latest_sequence = group_start_sequence;
+        records_seen = group_start_records;
+    }
     log_next_lba = cursor;
-    crash_leftover_end = cursor + OBJECT_RECORD_MAX_SECTORS + 1U;
+    crash_leftover_end = scan_end + OBJECT_RECORD_MAX_SECTORS + 1U;
     store_ready = 1;
     store_mounted_once = 1;
     autl_load();
@@ -599,6 +733,108 @@ static int append_record(uint8_t operation, const char *name, uint32_t name_leng
     ++records_seen;
     log_next_lba = commit_lba + 1U;
     return 0;
+}
+
+/* One record of a group for append_group(). */
+struct group_record {
+    const char *name;
+    uint32_t name_length;
+    const uint8_t *data;
+    uint32_t data_length;
+    uint8_t operation;
+    uint8_t authority_flags;
+    uint32_t owner_id, group_id;
+};
+
+static int compact_store(void);
+
+/*
+ * Appends records as one group: replay applies all of them or none. The
+ * group must fit in the bank as a whole (compacting first if it does not),
+ * so it is never split by a compaction. A failure part-way marks the store
+ * failed; the next call mounts it again, which drops the partial group.
+ */
+static int append_group(const struct group_record *records, uint32_t count)
+{
+    uint32_t needed = 1U; /* the end marker */
+    for (uint32_t i = 0; i < count; ++i)
+        needed += (records[i].data_length + SECTOR_BYTES - 1U) / SECTOR_BYTES + 2U;
+    for (uint32_t attempt = 0; ; ++attempt) {
+        if (records_seen + count <= OBJECT_MAX_RECORDS && log_next_lba <= bank_end_lba &&
+            needed <= bank_end_lba - log_next_lba) break;
+        if (attempt != 0) return -28;
+        int compacted = compact_store();
+        if (compacted != 0) return compacted;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t flags = records[i].authority_flags;
+        if (i + 1U < count) flags |= OBJECT_RECORD_GROUP_NEXT;
+        int result = append_record(records[i].operation, records[i].name,
+                                   records[i].name_length, records[i].data,
+                                   records[i].data_length, records[i].owner_id,
+                                   records[i].group_id, flags);
+        if (result != 0) {
+            store_failed = 1;
+            return result == -28 ? -5 : result;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Writes the object canonical with a value of any size up to
+ * OPEN400I_OBJECT_LARGE_MAX_BYTES as one group: the object with the first
+ * part, its hidden parts, and deletes of parts left from a larger value.
+ * (A delete is the same with data_length 0 and delete set.)
+ */
+static int put_parts(const char *canonical, uint32_t name_length, const uint8_t *data,
+                     uint32_t data_length, int delete, uint32_t owner_id,
+                     uint32_t group_id, uint8_t authority_flags)
+{
+    uint32_t parts = delete || data_length <= OBJECT_PART_BYTES
+        ? 1U : (data_length + OBJECT_PART_BYTES - 1U) / OBJECT_PART_BYTES;
+    uint32_t old_parts = part_count(canonical);
+    struct group_record records[OBJECT_GROUP_MAX];
+    char names[OBJECT_GROUP_MAX][OPEN400I_OBJECT_NAME_BYTES];
+    uint32_t count = 0, new_entries = find_entry(canonical) < 0 && !delete ? 1U : 0U;
+    for (uint32_t part = 2; part <= parts || part <= old_parts; ++part) {
+        uint32_t length = 0;
+        if (!part_name(canonical, part, names[count], &length)) return -7;
+        struct group_record *record = &records[count++];
+        record->name = names[count - 1U];
+        record->name_length = length;
+        record->owner_id = 0;
+        record->group_id = 0;
+        record->authority_flags = 0;
+        if (part <= parts) {
+            uint32_t from = (part - 1U) * OBJECT_PART_BYTES;
+            record->operation = OBJECT_RECORD_PUT;
+            record->data = data + from;
+            record->data_length = data_length - from < OBJECT_PART_BYTES
+                ? data_length - from : OBJECT_PART_BYTES;
+            if (part > old_parts) ++new_entries;
+        } else {
+            record->operation = OBJECT_RECORD_DELETE;
+            record->data = 0;
+            record->data_length = 0;
+        }
+    }
+    uint32_t free_entries = 0;
+    for (uint32_t i = 0; i < OBJECT_MAX_COUNT; ++i)
+        if (!object_index[i].active) ++free_entries;
+    if (new_entries > free_entries) return -28;
+    /* The object itself goes last: it is what callers see. */
+    struct group_record *record = &records[count++];
+    record->name = canonical;
+    record->name_length = name_length;
+    record->operation = delete ? OBJECT_RECORD_DELETE : OBJECT_RECORD_PUT;
+    record->data = delete ? 0 : data;
+    record->data_length = delete ? 0
+        : (data_length < OBJECT_PART_BYTES ? data_length : OBJECT_PART_BYTES);
+    record->owner_id = owner_id;
+    record->group_id = group_id;
+    record->authority_flags = delete ? 0U : authority_flags;
+    return append_group(records, count);
 }
 
 /* Rewrite only live values into the inactive bank, then switch its selector.
@@ -1313,7 +1549,7 @@ static int put_internal(uint32_t user_id, uint32_t new_owner_id,
     char canonical[OPEN400I_OBJECT_NAME_BYTES] = {0};
     if (!canonical_name(name, name_length, canonical) ||
         (data_length != 0 && data == 0)) return -22;
-    if (data_length > OPEN400I_OBJECT_MAX_BYTES) return -7;
+    if (data_length > OPEN400I_OBJECT_LARGE_MAX_BYTES) return -7;
     if (user_id != 0U && is_kernel_name(canonical)) return -13;
     int entry = find_entry(canonical);
     if (entry >= 0 && user_id != 0U &&
@@ -1333,6 +1569,9 @@ static int put_internal(uint32_t user_id, uint32_t new_owner_id,
                                    : active_job_group_id;
     uint8_t authority_flags = entry >= 0
         ? object_index[entry].authority_flags : 0U;
+    if (data_length > OBJECT_PART_BYTES || part_count(canonical) > 1U)
+        return put_parts(canonical, name_length, (const uint8_t *)data, data_length, 0,
+                         owner_id, group_id, authority_flags);
     int result = append_record(OBJECT_RECORD_PUT, canonical, name_length,
                                data, data_length, owner_id, group_id,
                                authority_flags);
@@ -1359,11 +1598,22 @@ int object_store_get_as(uint32_t user_id, const char *name,
         !((object_index[entry].authority_flags & OBJECT_AUTH_GROUP_READ) != 0U &&
           active_job_group_id != 0U &&
           object_index[entry].group_id == active_job_group_id)) return -13;
-    uint32_t size = object_index[entry].size;
+    uint32_t size = total_size((uint32_t)entry);
     if (size > capacity || (size != 0 && data == 0)) return -28;
-    if (!read_value(object_index[entry].data_lba, size, (uint8_t *)data)) {
+    if (!read_value(object_index[entry].data_lba, object_index[entry].size, (uint8_t *)data)) {
         store_failed = 1;
         return -5;
+    }
+    uint32_t done = object_index[entry].size;
+    uint32_t parts = part_count(canonical);
+    for (uint32_t part = 2; part <= parts; ++part) {
+        int piece = find_part(canonical, part);
+        if (!read_value(object_index[piece].data_lba, object_index[piece].size,
+                        (uint8_t *)data + done)) {
+            store_failed = 1;
+            return -5;
+        }
+        done += object_index[piece].size;
     }
     return (int)size;
 }
@@ -1387,6 +1637,8 @@ int object_store_delete_as(uint32_t user_id, const char *name,
     }
     uint32_t owner_id = object_index[entry].owner_id;
     uint32_t group_id = object_index[entry].group_id;
+    if (part_count(canonical) > 1U)
+        return put_parts(canonical, name_length, 0, 0, 1, owner_id, group_id, 0U);
     int result = append_record(OBJECT_RECORD_DELETE, canonical, name_length,
                                0, 0, owner_id, group_id, 0U);
     if (result != -28) return result;
@@ -1409,10 +1661,13 @@ static int set_authority_as(uint32_t user_id, const char *name,
     if (entry < 0) return -2;
     if (user_id != 0U && object_index[entry].owner_id != user_id) return -13;
 
+    /* Only the object's own record is rewritten; its parts (if any) keep
+     * theirs, since authority is checked on the object alone. */
     uint32_t size = object_index[entry].size;
-    int read_result = object_store_get_as(user_id, canonical, name_length,
-                                          rewrite_value, sizeof(rewrite_value));
-    if (read_result < 0) return read_result;
+    if (!read_value(object_index[entry].data_lba, size, rewrite_value)) {
+        store_failed = 1;
+        return -5;
+    }
     uint8_t flags = object_index[entry].authority_flags;
     if (enabled) flags |= authority;
     else flags &= (uint8_t)~authority;
@@ -1483,7 +1738,7 @@ int object_store_list_as(uint32_t user_id, void *buffer, uint32_t capacity)
     if (capacity != 0 && buffer == 0) return -22;
     uint32_t active = 0;
     for (uint32_t i = 0; i < OBJECT_MAX_COUNT; ++i)
-        if (object_index[i].active &&
+        if (object_index[i].active && !is_part_name(object_index[i].name) &&
             (user_id == 0U || !is_kernel_name(object_index[i].name)) &&
             (user_id == 0U || object_index[i].owner_id == user_id ||
              (object_index[i].authority_flags & OBJECT_AUTH_PUBLIC_READ) != 0U ||
@@ -1496,7 +1751,7 @@ int object_store_list_as(uint32_t user_id, void *buffer, uint32_t capacity)
     uint8_t *output = (uint8_t *)buffer;
     uint32_t output_index = 0;
     for (uint32_t i = 0; i < OBJECT_MAX_COUNT; ++i) {
-        if (!object_index[i].active ||
+        if (!object_index[i].active || is_part_name(object_index[i].name) ||
             (user_id != 0U && is_kernel_name(object_index[i].name)) ||
             (user_id != 0U && object_index[i].owner_id != user_id &&
              (object_index[i].authority_flags & OBJECT_AUTH_PUBLIC_READ) == 0U &&
@@ -1508,7 +1763,7 @@ int object_store_list_as(uint32_t user_id, void *buffer, uint32_t capacity)
         uint32_t offset = output_index * OPEN400I_OBJECT_LIST_ENTRY_BYTES;
         for (uint32_t n = 0; n < OPEN400I_OBJECT_NAME_BYTES; ++n)
             output[offset + n] = (uint8_t)object_index[i].name[n];
-        put_be32(output + offset + 32U, object_index[i].size);
+        put_be32(output + offset + 32U, total_size(i));
         put_be32(output + offset + 36U, 0);
         ++output_index;
     }
@@ -1605,10 +1860,12 @@ int object_store_reassign(const char *name, uint32_t name_length,
         const uint8_t *source = (const uint8_t *)replacement;
         for (uint32_t i = 0; i < size; ++i) rewrite_value[i] = source[i];
     } else {
-        int read_result = object_store_get_as(0U, canonical, name_length,
-                                              rewrite_value, sizeof(rewrite_value));
-        if (read_result < 0) return read_result;
-        size = (uint32_t)read_result;
+        /* The object's own record only; parts stay as they are. */
+        size = object_index[entry].size;
+        if (!read_value(object_index[entry].data_lba, size, rewrite_value)) {
+            store_failed = 1;
+            return -5;
+        }
     }
     uint32_t group_id = object_index[entry].group_id;
     uint8_t flags = object_index[entry].authority_flags;

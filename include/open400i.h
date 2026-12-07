@@ -4,7 +4,11 @@
 #include <stdint.h>
 
 #define OPEN400I_NAME       "Open400i"
-#define OPEN400I_VERSION    "0.1.0"
+#define OPEN400I_VERSION    "0.6.0"
+/* Shown by SUPPORT (main menu option 9); put the donation page here. */
+/* The project's source repository, shown by ABOUT. */
+#define OPEN400I_SOURCE_URL "https://github.com/MikeWylde/Open400i"
+#define OPEN400I_DONATE_URL "https://revolut.me/mihain2n2"
 
 #define OPEN400I_ARCH       "PPC64"
 #define OPEN400I_ENDIAN     "Big Endian"
@@ -18,8 +22,12 @@
 
 /* Device-tree node unit address; this is not a memory-mapped UART register. */
 #define OPEN400I_VTY_REG    0x71000000ULL
-#define OPEN400I_PROGRAM_STAGING 0x02000000ULL
-#define OPEN400I_PROGRAM_MAX (2ULL * 1024ULL * 1024ULL)
+/*
+ * Program files are read into this area before loading (2026-12-07: 32 MiB
+ * at 128 MiB; 2 MiB at 32 MiB before). page_alloc never hands it out.
+ */
+#define OPEN400I_PROGRAM_STAGING 0x08000000ULL
+#define OPEN400I_PROGRAM_MAX (32ULL * 1024ULL * 1024ULL)
 #define OPEN400I_MAX_PROGRAMS 4U
 #define OPEN400I_PROGRAM_NAME_BYTES 16U
 /* The sign-on menu selects profiles with one digit, so keep this <= 9. */
@@ -85,12 +93,100 @@ int vscsi_store_write(uint32_t lba, const void *buffer);
  * kernel-state fault then reports and stops the system (2026-12-06). */
 int open400i_exception_context_install(void);
 /* Multi-block object-store I/O (2026-12-06): 1 to VSCSI_STORE_MAX_BLOCKS
- * consecutive sectors in one disk command. */
-#define VSCSI_STORE_MAX_BLOCKS 8U
+ * consecutive sectors per call. Since the queued-I/O step one call issues up
+ * to 4 disk commands of 8 sectors and has them all in flight at once. */
+#define VSCSI_STORE_MAX_BLOCKS 32U
 int vscsi_store_read_blocks(uint32_t lba, uint32_t count, void *buffer);
 int vscsi_store_write_blocks(uint32_t lba, uint32_t count, const void *buffer);
-/* read commands, read sectors, write commands, write sectors since boot. */
-void vscsi_store_counts(uint32_t counts[4]);
+/* read commands, read sectors, write commands, write sectors, calls that
+ * had more than one command in flight, most commands in flight at once,
+ * responses that overtook a command sent before them. */
+void vscsi_store_counts(uint32_t counts[7]);
+
+/* Networking (kernel/net.c): pSeries virtual LAN and a small IPv4 stack. */
+struct net_counts {
+    uint32_t frames_in;
+    uint32_t frames_out;
+    uint32_t arp_replies;
+    uint32_t pings_answered;
+    uint32_t udp_echoed;
+    uint32_t dropped;
+};
+int net_init(uintptr_t fdt_address);
+int net_ready(void);
+void net_poll(void);
+void net_mac(uint8_t out[6]);
+void net_ip(uint8_t out[4]);
+void net_counts_get(struct net_counts *out);
+int64_t net_ping(const uint8_t ip[4], uint32_t sequence);
+void net_close(void);
+/* SQL subset (kernel/sql.c). A session is 0 for the console, else the job
+ * number of the script job that runs the statement. */
+int sql_execute(uint32_t user_id, uint32_t session, const char *text);
+void sql_session_end(uint32_t session);
+/* Provided by kernel.c for sql.c. */
+void open400i_sql_failure(uint32_t message_id, const char *text);
+int open400i_sql_create_file(uint32_t user_id, const char *crtpf_arguments);
+int open400i_sql_delete_object(uint32_t user_id, const char *name);
+int net_remote_connected(void);
+int net_remote_event(uint8_t peer_ip[4]);
+uint32_t net_remote_connections(void);
+void net_remote_write(const char *bytes, uint64_t length);
+int net_remote_read(uint8_t *byte);
+int net_remote_mode(void);
+void net_remote_send_raw(const char *bytes, uint64_t length);
+int net_remote_recv_raw(uint8_t *byte);
+/* 5250 terminal sessions (kernel/tn5250.c, TCP port 5250). */
+void tn5250_output(const char *bytes, uint64_t length);
+int tn5250_input_char(uint8_t *byte);
+int tn5250_hint_masked(int masked);
+void tn5250_hide_fields(uint32_t mask);
+void tn5250_push_keys(const char *text, uint32_t length);
+void tn5250_extra_keys(int on);
+void tn5250_set_message_light(int on);
+int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
+                     uint32_t *length);
+int tn5250_active(void);
+int tn5250_wide(void);
+int tn5250_wide_blocks(const uint8_t *light, uint32_t size, uint32_t stride,
+                       const char *const *texts, uint32_t text_count);
+int tn5250_read_fields(const uint32_t *rows, const uint32_t *cols, const uint32_t *widths,
+                       char texts[][40], uint32_t *lengths, uint32_t count);
+void tn5250_counts(uint32_t *screens, uint32_t *records, const char **type);
+void net_remote_close(void);
+extern uint64_t open400i_timebase_hz;
+/*
+ * Largest value the kernel can store under one name (2026-12-06): up to
+ * four 16 KiB records written as one group (see object_store.c). MI
+ * programs still see OPEN400I_OBJECT_MAX_BYTES.
+ */
+#define OPEN400I_OBJECT_LARGE_MAX_BYTES 65536U
+/*
+ * Largest disk the kernel uses (2026-12-07: 256 MiB; 64 MiB on 2026-12-06,
+ * 12 MiB before). The program catalog and the object banks keep their places
+ * in the first 12 MiB; stream files use the rest, up to the disk's end
+ * (kernel/stream_file.c finds whether the disk has 64 or 256 MiB).
+ */
+#define OPEN400I_DISK_SECTORS 524288U
+#define OPEN400I_SMALL_DISK_SECTORS 131072U
+#define STREAM_FILE_NAME_BYTES OPEN400I_STREAM_FILE_NAME_BYTES
+#define STREAM_FILE_MAX_BYTES OPEN400I_STREAM_FILE_MAX_BYTES
+#define STREAM_FILE_MAX_COUNT OPEN400I_STREAM_FILE_MAX_COUNT
+#define STREAM_FILE_LIST_ENTRY_BYTES OPEN400I_STREAM_FILE_LIST_ENTRY_BYTES
+/* The wall clock as seconds since 1970-01-01 UTC, or -19 without a clock. */
+int64_t open400i_clock_unix_seconds(void);
+/* One line typed on the console for a program (INPUT system call). */
+uint32_t open400i_console_input(char *output, uint32_t capacity);
+int stream_file_init(void);
+int stream_file_name_valid(const char *name, uint32_t length);
+int stream_file_size(uint32_t user_id, const char *name, uint32_t length);
+int stream_file_read(uint32_t user_id, const char *name, uint32_t length,
+                     uint32_t offset, void *buffer, uint32_t capacity);
+int stream_file_write(uint32_t user_id, const char *name, uint32_t length,
+                      const void *data, uint32_t size);
+int stream_file_delete(uint32_t user_id, const char *name, uint32_t length);
+int stream_file_list(uint32_t user_id, void *buffer, uint32_t capacity);
+void stream_file_usage(uint32_t *files, uint32_t *bytes, uint32_t *free_sectors);
 int object_store_init(void);
 void object_store_set_job_group(uint32_t group_id);
 /* The record file loaded by record_file_load_as (kernel/record_file.c). */
@@ -99,11 +195,12 @@ struct open400i_record_file {
     uint32_t slots;
     uint32_t keylen;   /* 0 for an unkeyed (O4PF0001) file */
     uint32_t header;   /* 16 (O4PF0001), 20 (O4PF0002), 24 + 12 x fields (O4PF0003) */
-    uint8_t *data;
+    uint8_t *data;     /* unused (always 0): see record_file_bytes() */
 };
 extern struct open400i_record_file record_file;
 uint32_t record_file_capacity(uint32_t rcdlen);
 uint8_t *record_file_slot(uint32_t rrn);
+uint8_t *record_file_bytes(void); /* the loaded file: header, slots */
 int record_file_key_compare(const uint8_t *left, const uint8_t *right);
 uint32_t record_file_find_key(const uint8_t *slot, uint32_t except);
 void record_file_start(uint32_t rcdlen, uint32_t keylen);
@@ -117,7 +214,29 @@ uint32_t record_file_check_fields(const uint8_t *slot);
 /* Dates as YYYY-MM-DD (0001-01-01 to 9999-12-31), counted as days since
  * 0001-01-01 (day 0) in the proleptic Gregorian calendar (2026-12-06). */
 int open400i_date_parse(const char *text, int32_t *days);
+int open400i_time_parse(const char *text, int32_t *seconds);
+int open400i_time_format(int32_t seconds, char out[8]);
 int open400i_date_format(int32_t days, char out[10]);
+/* Decimal values for script *DEC LEN(digits places) (2026-12-06; see
+ * kernel/decimal.c). */
+#define OPEN400I_DECIMAL_MAX_DIGITS 15U
+__extension__ typedef unsigned __int128 open400i_u128;
+struct open400i_decimal {
+    open400i_u128 magnitude;
+    uint32_t scale;
+    int negative;
+};
+int open400i_decimal_parse(const char *text, struct open400i_decimal *out);
+int open400i_decimal_fit(struct open400i_decimal *value, uint32_t digits, uint32_t scale);
+int open400i_decimal_operate(const struct open400i_decimal *a, char op,
+                             const struct open400i_decimal *b, uint32_t scale,
+                             struct open400i_decimal *result);
+uint32_t open400i_decimal_format(const struct open400i_decimal *value, char *out);
+int open400i_decimal_compare(const struct open400i_decimal *a, const struct open400i_decimal *b);
+/* Timestamps (2026-12-06) as YYYY-MM-DD-HH.MM.SS, counted as seconds since
+ * 0001-01-01-00.00.00. */
+int open400i_timestamp_parse(const char *text, int64_t *seconds);
+int open400i_timestamp_format(int64_t seconds, char out[19]);
 int record_file_fields_ok(uint32_t count, const char *names, const char *types,
                           const uint8_t *lengths, uint32_t key_fields);
 void record_file_start_fields(uint32_t count, const char *names, const char *types,

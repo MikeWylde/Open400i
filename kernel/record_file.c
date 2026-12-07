@@ -24,6 +24,10 @@
  * zeros, and may start with '-'; adding or changing a record checks this.
  * Type 'L' (2026-12-06) is a date: always 10 characters, YYYY-MM-DD, a
  * real calendar day from 0001-01-01 to 9999-12-31; also checked on writes.
+ * Type 'T' (2026-12-06) is a time of day: always 8 characters, HH:MM:SS
+ * from 00:00:00 to 23:59:59 (no leap second); also checked on writes.
+ * Type 'Z' (2026-12-06) is a timestamp: always 19 characters,
+ * YYYY-MM-DD-HH.MM.SS, a valid date and time; also checked on writes.
  *
  * On a failed write the stored file is unchanged; memory is reloaded by the
  * next call, so nothing here needs rolling back.
@@ -36,8 +40,16 @@
 #define HEADER_V3_BASE 24U
 #define FIELD_BYTES 12U
 
-static uint8_t file_buffer[OPEN400I_OBJECT_MAX_BYTES];
-struct open400i_record_file record_file = { 0, 0, 0, HEADER_V1_BYTES, file_buffer };
+static uint8_t file_buffer[OPEN400I_OBJECT_LARGE_MAX_BYTES];
+/* No pointer in the initializer: SLOF may load the kernel away from its link
+ * address and initialized data is not relocated (found 2026-12-06: `data`
+ * held the link-time address). Use record_file_bytes(). */
+struct open400i_record_file record_file = { 0, 0, 0, HEADER_V1_BYTES, 0 };
+
+uint8_t *record_file_bytes(void)
+{
+    return file_buffer;
+}
 
 static uint32_t get_be32(const uint8_t *p)
 {
@@ -65,7 +77,7 @@ static uint32_t fnv1a(const uint8_t *data, uint32_t length)
 
 uint32_t record_file_capacity(uint32_t rcdlen)
 {
-    return (OPEN400I_OBJECT_MAX_BYTES - record_file.header - 4U) / (1U + rcdlen);
+    return (OPEN400I_OBJECT_LARGE_MAX_BYTES - record_file.header - 4U) / (1U + rcdlen);
 }
 
 uint8_t *record_file_slot(uint32_t rrn)
@@ -142,6 +154,37 @@ static int32_t days_from_civil(int32_t year, uint32_t month, uint32_t day)
     return era * 146097 + (int32_t)day_of_era - 306;
 }
 
+/* HH:MM:SS (00:00:00-23:59:59) to seconds after midnight; 1 if valid. */
+int open400i_time_parse(const char *text, int32_t *seconds)
+{
+    uint32_t number[3] = {0, 0, 0};
+    for (uint32_t part = 0; part < 3U; ++part) {
+        for (uint32_t n = 0; n < 2U; ++n) {
+            char c = text[part * 3U + n];
+            if (c < '0' || c > '9') return 0;
+            number[part] = number[part] * 10U + (uint32_t)(c - '0');
+        }
+        if (part < 2U && text[part * 3U + 2U] != ':') return 0;
+    }
+    if (number[0] > 23U || number[1] > 59U || number[2] > 59U) return 0;
+    if (seconds != 0) *seconds = (int32_t)(number[0] * 3600U + number[1] * 60U + number[2]);
+    return 1;
+}
+
+/* Seconds after midnight (0-86399) to HH:MM:SS; 0 if out of range. */
+int open400i_time_format(int32_t seconds, char out[8])
+{
+    if (seconds < 0 || seconds > 86399) return 0;
+    uint32_t parts[3] = {(uint32_t)seconds / 3600U, (uint32_t)seconds / 60U % 60U,
+                         (uint32_t)seconds % 60U};
+    for (uint32_t part = 0; part < 3U; ++part) {
+        out[part * 3U] = (char)('0' + parts[part] / 10U);
+        out[part * 3U + 1U] = (char)('0' + parts[part] % 10U);
+        if (part < 2U) out[part * 3U + 2U] = ':';
+    }
+    return 1;
+}
+
 int open400i_date_parse(const char *text, int32_t *days)
 {
     static const uint8_t month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -163,6 +206,35 @@ int open400i_date_parse(const char *text, int32_t *days)
         limit = 29U;
     if (day > limit) return 0;
     if (days != 0) *days = days_from_civil((int32_t)year, month, day);
+    return 1;
+}
+
+/* YYYY-MM-DD-HH.MM.SS to seconds since 0001-01-01-00.00.00; 1 if valid. */
+int open400i_timestamp_parse(const char *text, int64_t *seconds)
+{
+    int32_t days = 0, time = 0;
+    char clock[8];
+    if (!open400i_date_parse(text, &days) || text[10] != '-' ||
+        text[13] != '.' || text[16] != '.') return 0;
+    for (uint32_t n = 0; n < 8U; ++n) clock[n] = text[11U + n];
+    clock[2] = ':';
+    clock[5] = ':';
+    if (!open400i_time_parse(clock, &time)) return 0;
+    if (seconds != 0) *seconds = (int64_t)days * 86400 + time;
+    return 1;
+}
+
+/* Seconds since 0001-01-01-00.00.00 to YYYY-MM-DD-HH.MM.SS; 0 if out of range. */
+int open400i_timestamp_format(int64_t seconds, char out[19])
+{
+    if (seconds < 0 || seconds / 86400 > 3652058) return 0;
+    char clock[8];
+    if (!open400i_date_format((int32_t)(seconds / 86400), out) ||
+        !open400i_time_format((int32_t)(seconds % 86400), clock)) return 0;
+    out[10] = '-';
+    for (uint32_t n = 0; n < 8U; ++n) out[11U + n] = clock[n];
+    out[13] = '.';
+    out[16] = '.';
     return 1;
 }
 
@@ -195,7 +267,8 @@ int open400i_date_format(int32_t days, char out[10])
 /*
  * Checks a record against the numeric and date fields: returns 0, or the
  * number (from 1) of the first S field that is not digits with an optional
- * leading '-', or L field that is not a valid date.
+ * leading '-', L field that is not a valid date, or T field that is not
+ * a valid time.
  */
 uint32_t record_file_check_fields(const uint8_t *slot)
 {
@@ -207,6 +280,14 @@ uint32_t record_file_check_fields(const uint8_t *slot)
         record_file_field(i, &name, &type, &length, &offset);
         if (type == 'L') {
             if (!open400i_date_parse((const char *)slot + 1U + offset, 0)) return i + 1U;
+            continue;
+        }
+        if (type == 'T') {
+            if (!open400i_time_parse((const char *)slot + 1U + offset, 0)) return i + 1U;
+            continue;
+        }
+        if (type == 'Z') {
+            if (!open400i_timestamp_parse((const char *)slot + 1U + offset, 0)) return i + 1U;
             continue;
         }
         if (type != 'S') continue;
@@ -275,7 +356,9 @@ int record_file_fields_ok(uint32_t count, const char *names, const char *types,
         }
         if (!(types[i] == 'A' && lengths[i] >= 1U && lengths[i] <= OPEN400I_RECORD_MAX_LENGTH) &&
             !(types[i] == 'S' && lengths[i] >= 1U && lengths[i] <= 9U) &&
-            !(types[i] == 'L' && lengths[i] == 10U)) return 0;
+            !(types[i] == 'L' && lengths[i] == 10U) &&
+            !(types[i] == 'T' && lengths[i] == 8U) &&
+            !(types[i] == 'Z' && lengths[i] == 19U)) return 0;
         total += lengths[i];
     }
     return total <= OPEN400I_RECORD_MAX_LENGTH;
@@ -391,8 +474,9 @@ int record_file_describe_as(uint32_t user_id, const char *name, uint32_t length,
     out[3] = (uint8_t)record_file.keylen;
     out[4] = 0;
     out[5] = (uint8_t)count;
-    out[6] = 0;
-    out[7] = 0;
+    /* slot count (2026-12-07): lets a program tell a deleted record from the end */
+    out[6] = (uint8_t)(record_file.slots >> 8);
+    out[7] = (uint8_t)record_file.slots;
     for (uint32_t i = 0; i < count; ++i) {
         const char *field_name = 0;
         char type = 0;

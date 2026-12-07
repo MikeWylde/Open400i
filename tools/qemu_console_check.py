@@ -18,6 +18,8 @@ parser.add_argument("--log", required=True, type=Path)
 parser.add_argument("--timeout", type=float, default=80.0)
 parser.add_argument("--choices", default="1",
                     help="comma-separated responses for profile/password/job prompts")
+# Another separator for responses that contain commas (SQL statements).
+parser.add_argument("--separator", default=",")
 # Ends the run when this text appears instead (a guest that stops itself).
 parser.add_argument("--stop-marker", default="")
 parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -25,7 +27,7 @@ args = parser.parse_args()
 command = args.command[1:] if args.command[:1] == ["--"] else args.command
 if not command:
     parser.error("a QEMU command is required after --")
-choices = args.choices.split(",")
+choices = args.choices.split(args.separator)
 # 191 matches the console command buffer (192 bytes including the terminator).
 if not choices or any(not choice or len(choice) > 191 or "\n" in choice
                       for choice in choices):
@@ -66,18 +68,34 @@ try:
             prompt_markers = (b"Open400i> ", b"Profile: ", b"Set password (4-64 chars): ",
                               b"Confirm password: ", b"Password: ",
                               b"Current password: ", b"New password (4-64 chars): ",
-                              b"Confirm new password: ", b"Reply: ")
+                              b"Confirm new password: ", b"Reply: ",
+                              # The stream-file line editor (EDTSTMF).
+                              b"EDTSTMF> ", b"Input> ",
+                              # A display-file input field (show-cursor sequence).
+                              b"\x1b[?25h\x1b[24m")
             prompts = sum(captured.count(marker) for marker in prompt_markers)
             if sent_choices < len(choices) and prompts > sent_choices:
                 choice = choices[sent_choices]
                 if profile_response_sent and len(choice) == 1 and choice in "1234":
                     program_choices_sent += choice != "0"
-                elif profile_response_sent and choice.upper().startswith(("CALL ", "SBMJOB ")):
+                elif profile_response_sent and choice.upper().startswith(("CRTBNDCBL ", "CRTBNDRPG ")):
+                    program_choices_sent += 2  # cobc or rpgc, then occ
+                elif profile_response_sent and choice.upper().startswith(("CALL ", "SBMJOB ", "CRTBNDC ")):
                     program_choices_sent += 1
                 profile_response_sent = True
-                # <ENTER> sends an empty line (an inquiry's default reply).
+                # <ENTER> sends an empty line (an inquiry's default reply);
+                # <F3>, <F7>, <F8>, <F12>, <TAB> and <BTAB> (Shift-Tab) send
+                # those keys alone, and text<TAB> sends the text then Tab.
+                keys = {"<F3>": "\x1bOR", "<F12>": "\x1b[24~", "<F7>": "\x1b[18~",
+                        "<F8>": "\x1b[19~", "<TAB>": "\t", "<BTAB>": "\x1b[Z"}
                 text = "" if choice == "<ENTER>" else choice
-                for character in text + "\r":
+                if choice in keys:
+                    text = keys[choice]
+                elif choice.endswith("<TAB>"):
+                    text = choice[:-5] + "\t"
+                else:
+                    text = text + "\r"
+                for character in text:
                     os.write(master_fd, character.encode("ascii"))
                     time.sleep(0.01)
                 sent_choices += 1

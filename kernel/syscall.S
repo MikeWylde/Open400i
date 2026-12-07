@@ -317,9 +317,11 @@ open400i_user_enter:
      * PR plus instruction/data relocation, and EE so the decrementer (armed
      * by user_program_run with the time limit) can stop a runaway program.
      * The kernel itself keeps EE clear: every interrupt clears it, and the
-     * resume path restores the supervisor MSR.
+     * resume path restores the supervisor MSR. FP (0x2000, 2026-12-06)
+     * lets programs use the floating-point unit; the kernel never does, and
+     * only one program runs at a time, so its registers need no saving.
      */
-    ori     0, 0, 0xC030
+    ori     0, 0, 0xE030
     mtspr   27, 0
     mtspr   26, 12
     rfid
@@ -353,3 +355,85 @@ open400i_user_resume:
     addi    1, 1, 208
     blr
     .size open400i_user_enter, .-open400i_user_enter
+
+/*
+ * Kernel job contexts (2026-12-06), used by RUNJOB *ALL MAXACT(n) to
+ * interleave script jobs. open400i_fiber_switch(r3 = where to keep this
+ * context's stack pointer, r4 = stack pointer of the context to resume)
+ * saves the ELFv2 nonvolatile state (r2, r14-r31, CR, LR) in a frame on the
+ * current stack and returns into the other context. Floating-point and
+ * vector registers are not saved: kernel C code does not use them.
+ */
+    .section ".text", "ax"
+    .align  4
+    .globl  open400i_fiber_switch
+    .type   open400i_fiber_switch, @function
+open400i_fiber_switch:
+    stdu    1, -224(1)
+    mflr    0
+    std     0, 208(1)
+    mfcr    0
+    std     0, 200(1)
+    std     2, 192(1)
+    std     14, 48(1)
+    std     15, 56(1)
+    std     16, 64(1)
+    std     17, 72(1)
+    std     18, 80(1)
+    std     19, 88(1)
+    std     20, 96(1)
+    std     21, 104(1)
+    std     22, 112(1)
+    std     23, 120(1)
+    std     24, 128(1)
+    std     25, 136(1)
+    std     26, 144(1)
+    std     27, 152(1)
+    std     28, 160(1)
+    std     29, 168(1)
+    std     30, 176(1)
+    std     31, 184(1)
+    std     1, 0(3)
+    mr      1, 4
+    ld      14, 48(1)
+    ld      15, 56(1)
+    ld      16, 64(1)
+    ld      17, 72(1)
+    ld      18, 80(1)
+    ld      19, 88(1)
+    ld      20, 96(1)
+    ld      21, 104(1)
+    ld      22, 112(1)
+    ld      23, 120(1)
+    ld      24, 128(1)
+    ld      25, 136(1)
+    ld      26, 144(1)
+    ld      27, 152(1)
+    ld      28, 160(1)
+    ld      29, 168(1)
+    ld      30, 176(1)
+    ld      31, 184(1)
+    ld      2, 192(1)
+    ld      0, 200(1)
+    mtcrf   0xFF, 0
+    ld      0, 208(1)
+    mtlr    0
+    addi    1, 1, 224
+    blr
+    .size open400i_fiber_switch, .-open400i_fiber_switch
+
+/*
+ * A new context's first switch returns here (its prepared frame holds this
+ * address as LR and the kernel TOC as r2). Start a fresh call frame with a
+ * null back chain and run the job; open400i_fiber_main never returns.
+ */
+    .align  4
+    .globl  open400i_fiber_start
+    .type   open400i_fiber_start, @function
+open400i_fiber_start:
+    li      0, 0
+    stdu    0, -112(1)
+    bl      open400i_fiber_main
+    nop
+1:  b       1b
+    .size open400i_fiber_start, .-open400i_fiber_start

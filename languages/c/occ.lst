@@ -1,0 +1,2 @@
+-DOCC_BASE="<builtin>"
+lex.c pp.c type.c parse.c gen.c main.c link.c builtin.c

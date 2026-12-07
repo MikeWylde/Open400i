@@ -9,7 +9,7 @@
 The backup is JSON: a format tag, then one entry per live object with its
 name, owner and group IDs, authority flags, and value (base64). Restore
 rebuilds the store from scratch as one fresh bank of version 4 records with a
-format 3 selector, so it also brings back profiles, passwords, settings, job
+format 4 selector, so it also brings back profiles, passwords, settings, job
 logs and the audit log (everything under SYSTEM/). The program catalog and
 everything below the object store are left alone. Run it only while QEMU is
 not using the image.
@@ -34,8 +34,9 @@ NAME_BYTES = 32
 OBJECT_MAGIC = b"O4OBJ001"
 COMMIT_MAGIC = b"O4COM001"
 SELECTOR_MAGIC = b"O4BANK01"
-SELECTOR_FORMATS = (1, 2, 3)
+SELECTOR_FORMATS = (1, 2, 3, 4)
 V4_FLAG_MASK = 1 | 2 | 4
+GROUP_NEXT = 8  # selector format 4: more records of this group follow
 BACKUP_FORMAT = "open400i-object-backup-1"
 
 
@@ -106,6 +107,8 @@ def replay_with_tail(disk: Disk):
     cursor = first
     latest = 0
     records = 0
+    pending: list = []  # records of a group whose last record is not yet seen
+    group_start = None
     while cursor + 1 < end and records < MAX_RECORDS:
         header = disk.read(cursor)
         if not any(header):
@@ -114,7 +117,7 @@ def replay_with_tail(disk: Disk):
         flags = header[10]
         if (struct.unpack(">I", header[28:32])[0] != 64 or not 1 <= version <= 4
                 or (version < 3 and flags != 0) or (version == 3 and flags & ~1)
-                or (version == 4 and flags & ~V4_FLAG_MASK)
+                or (version == 4 and flags & ~(V4_FLAG_MASK | GROUP_NEXT))
                 or header[:8] != OBJECT_MAGIC):
             break
         operation = header[8]
@@ -151,13 +154,25 @@ def replay_with_tail(disk: Disk):
         if (commit[:8] != COMMIT_MAGIC or struct.unpack(">Q", commit[8:16])[0] != sequence
                 or struct.unpack(">I", commit[16:20])[0] != expected or value_hash != expected):
             break
-        if operation == 2:
-            objects.pop(name, None)
+        record = (operation, name, (owner, group, (flags & V4_FLAG_MASK) if version >= 3 else 0,
+                                    bytes(value[:length])))
+        if version == 4 and flags & GROUP_NEXT:
+            if not pending:
+                group_start = (cursor, latest, records)
+            pending.append(record)
         else:
-            objects[name] = (owner, group, flags if version >= 3 else 0, bytes(value[:length]))
+            for operation_, name_, entry in pending + [record]:
+                if operation_ == 2:
+                    objects.pop(name_, None)
+                else:
+                    objects[name_] = entry
+            pending = []
         latest = sequence
         records += 1
         cursor += sectors + 2
+    if pending:
+        # A group cut off before its last record: the kernel drops it too.
+        cursor, latest, records = group_start
     return objects, cursor
 
 
@@ -230,7 +245,7 @@ def restore(image: Path, backup: Path) -> None:
     selector = bytearray(SECTOR)
     selector[:8] = SELECTOR_MAGIC
     selector[8:16] = struct.pack(">Q", 1)
-    selector[19] = 3
+    selector[19] = 4
     selector[20:24] = struct.pack(">I", fnv(bytes(selector)))
     disk.write(SELECTOR_FIRST, bytes(selector))
     disk.save()

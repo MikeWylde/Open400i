@@ -8,8 +8,10 @@
  *
  * Description buffer (OPEN400I_RECORD_DESCRIBE_MAX_BYTES at most), all
  * integers big-endian: record length (2), key length (2), field count (2),
- * two zero bytes, then per field 16 bytes: name (10, blank-padded), type
- * ('A' text, 'S' signed number, 'L' date YYYY-MM-DD), length (1), offset in the record (2), two
+ * slot count (2: records ever added, deleted ones included; since
+ * 2026-12-07, zero before), then per field 16 bytes: name (10, blank-padded), type
+ * ('A' text, 'S' signed number, 'L' date YYYY-MM-DD, 'T' time HH:MM:SS,
+ * 'Z' timestamp YYYY-MM-DD-HH.MM.SS), length (1), offset in the record (2), two
  * zero bytes.
  */
 #ifndef OPEN400I_RECORD_H
@@ -114,13 +116,14 @@ static inline uint32_t open400i_record_get_text(const char *record, const unsign
 }
 
 /* Stores text in A field `index`, padded with blanks: 0, or -90 if too long.
- * Also takes an L (date) field; the kernel refuses a record whose date is
+ * Also takes an L (date), T (time) or Z (timestamp) field; the kernel refuses a record whose date is
  * not a real YYYY-MM-DD day when it is written (-22). */
 static inline int open400i_record_set_text(char *record, const unsigned char *desc,
                                            uint32_t index, const char *text, uint32_t length)
 {
     const unsigned char *field = open400i_record_desc_field(desc, index);
-    if (field[10] != 'A' && field[10] != 'L') return -22;
+    if (field[10] != 'A' && field[10] != 'L' && field[10] != 'T' && field[10] != 'Z')
+        return -22;
     if (length > field[11]) return -90;
     char *target = record + open400i_desc_u16(field + 12);
     for (uint32_t n = 0; n < field[11]; ++n) target[n] = n < length ? text[n] : ' ';

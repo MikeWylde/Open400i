@@ -75,6 +75,20 @@ _start:
     /* SLOF may load the ELF at a different address from its linked VMA.
      * Compute that relocation delta with a PC-relative branch so every
      * absolute startup address and the ELFv2 TOC can be adjusted below. */
+    /*
+     * 64-bit mode (2026-12-07): the firmware may enter with MSR[SF] clear,
+     * that is in 32-bit mode, where record-form instructions (and., cmp
+     * with L=0 aside) set CR0 from the low 32 bits only. GCC tests sets of
+     * small numbers with a 64-bit mask and and., so codes 32-63 were never
+     * matched (the 5250 colors showed it). Set SF, as other 64-bit kernels
+     * do; programs inherit it through the MSR copied in syscall.S.
+     */
+    mfmsr   11
+    li      12, 1
+    rldicr  12, 12, 63, 0
+    or      11, 11, 12
+    mtmsrd  11
+    isync
     bl      .Lruntime_pc
 .Lruntime_pc:
     mflr    25

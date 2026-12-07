@@ -10,7 +10,7 @@
 #include "open400i.h"
 #include "open400i_abi.h"
 
-static uint8_t stored[OPEN400I_OBJECT_MAX_BYTES];
+static uint8_t stored[OPEN400I_OBJECT_LARGE_MAX_BYTES];
 static uint32_t stored_length;
 static int stored_present;
 static int fail_next_put;
@@ -86,7 +86,7 @@ int main(void)
                        (char)('A' + i % 26U)};
         CHECK(record_file_add_as(1000U, FN, key, 3U) == (int)(i + 1U), 9, "fill failed");
     }
-    CHECK(capacity == 1817U && record_file_add_as(1000U, FN, "ZZZ", 3U) == -28, 10,
+    CHECK(capacity == 7279U && record_file_add_as(1000U, FN, "ZZZ", 3U) == -28, 10,
           "full file accepted another record");
     /* Key order, update and delete (on a fresh keyed file). */
     record_file_start(8U, 3U);
@@ -216,6 +216,69 @@ int main(void)
               record_file_add_as(1000U, FN, "WASH          ", 14U) == -22 &&
               record_file_read_key_as(1000U, FN, "BOLT", 4U, out, sizeof(out)) == 1 &&
               memcmp(out, "BOLT2026-12-06", 14U) == 0, 29, "date field checks are wrong");
+    }
+    /* Times (2026-12-06): every second of the day round-trips. */
+    {
+        char text[9] = {0};
+        int32_t back = -1;
+        for (int32_t second = 0; second < 86400; ++second)
+            CHECK(open400i_time_format(second, text) && open400i_time_parse(text, &back) &&
+                  back == second, 30, "a time did not round-trip");
+        CHECK(strcmp(text, "23:59:59") == 0 && !open400i_time_format(86400, text) &&
+              !open400i_time_format(-1, text) && !open400i_time_parse("24:00:00", &back) &&
+              !open400i_time_parse("12:60:00", &back) && !open400i_time_parse("12:00:60", &back) &&
+              !open400i_time_parse("12.00.00", &back) && !open400i_time_parse("1:00:000", &back),
+              31, "time validation is wrong");
+        static const char names[] = "ITEM      AT        ";
+        static const char types[] = {'A', 'T'};
+        static const uint8_t lengths[] = {4U, 8U};
+        static const uint8_t bad_lengths[] = {4U, 10U};
+        CHECK(record_file_fields_ok(2U, names, types, lengths, 1U) &&
+              !record_file_fields_ok(2U, names, types, bad_lengths, 1U), 32,
+              "a T field must be exactly 8 long");
+        memset(stored, 0, sizeof(stored));
+        stored_present = 0;
+        record_file_start_fields(2U, names, types, lengths, 1U);
+        CHECK(record_file_save_as(1000U, FN) == 0 && record_file_load_as(1000U, FN) == 0 &&
+              record_file_add_as(1000U, FN, "BOLT23:59:59", 12U) == 1 &&
+              record_file_add_as(1000U, FN, "NUT 24:00:00", 12U) == -22 &&
+              record_file_add_as(1000U, FN, "WASH        ", 12U) == -22, 33,
+              "time field checks are wrong");
+    }
+    /* Timestamps (2026-12-06). */
+    {
+        char text[20] = {0};
+        int64_t back = -1;
+        CHECK(open400i_timestamp_parse("2026-12-06-23.59.59", &back) &&
+              open400i_timestamp_format(back + 1, text) &&
+              strcmp(text, "2026-12-07-00.00.00") == 0 &&
+              open400i_timestamp_parse("0001-01-01-00.00.00", &back) && back == 0 &&
+              !open400i_timestamp_format(-1, text) &&
+              open400i_timestamp_parse("9999-12-31-23.59.59", &back) &&
+              !open400i_timestamp_format(back + 1, text) &&
+              !open400i_timestamp_parse("2026-12-06 23.59.59", &back) &&
+              !open400i_timestamp_parse("2026-12-06-23:59:59", &back) &&
+              !open400i_timestamp_parse("2026-02-29-12.00.00", &back) &&
+              !open400i_timestamp_parse("2026-12-06-24.00.00", &back), 34,
+              "timestamp validation is wrong");
+        for (int64_t s = 63900000000LL; s < 63900000000LL + 200000LL; s += 7)
+            CHECK(open400i_timestamp_format(s, text) && open400i_timestamp_parse(text, &back) &&
+                  back == s, 35, "a timestamp did not round-trip");
+        static const char names[] = "ITEM      AT        ";
+        static const char types[] = {'A', 'Z'};
+        static const uint8_t lengths[] = {4U, 19U};
+        static const uint8_t bad_lengths[] = {4U, 8U};
+        CHECK(record_file_fields_ok(2U, names, types, lengths, 1U) &&
+              !record_file_fields_ok(2U, names, types, bad_lengths, 1U), 36,
+              "a Z field must be exactly 19 long");
+        memset(stored, 0, sizeof(stored));
+        stored_present = 0;
+        record_file_start_fields(2U, names, types, lengths, 1U);
+        CHECK(record_file_save_as(1000U, FN) == 0 && record_file_load_as(1000U, FN) == 0 &&
+              record_file_add_as(1000U, FN, "BOLT2026-12-06-10.30.00", 23U) == 1 &&
+              record_file_add_as(1000U, FN, "NUT 2026-12-06-10:30:00", 23U) == -22 &&
+              record_file_add_as(1000U, FN, "WASH                   ", 23U) == -22, 37,
+              "timestamp field checks are wrong");
     }
     puts("Record file add, read, key order, update, delete, limit, rollback, fields, and damage checks OK");
     return 0;

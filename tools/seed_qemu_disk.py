@@ -3,6 +3,12 @@
 
 LBA 1 is the read smoke-test block and LBA 2 is written by the guest. LBA 8
 contains the O4CAT001 catalog; payloads are sector-aligned from LBA 16.
+
+--file NAME=PATH (2026-12-06) seeds a stream file owned by the system (owner
+0: everyone may read it, nobody may change it). Stream files live after the
+object banks, from LBA 24576 to the end of the disk, 256 MiB since
+2026-12-07 (a sparse file; 64 MiB before; see
+kernel/stream_file.c for the directory format).
 """
 
 from pathlib import Path
@@ -10,12 +16,17 @@ import re
 import sys
 
 SECTOR = 512
-DISK_BYTES = 12 * 1024 * 1024
+DISK_BYTES = 256 * 1024 * 1024
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_PROGRAMS = 4
 CATALOG_LBA = 8
 FIRST_DATA_LBA = 16
 OBJECT_LOG_FIRST_LBA = 16380
+STREAM_FIRST_LBA = 24576
+STREAM_DIR_SECTORS = 32
+STREAM_DATA_FIRST_LBA = STREAM_FIRST_LBA + 2 * STREAM_DIR_SECTORS
+STREAM_MAX_FILES = 120
+STREAM_MAX_BYTES = 32 * 1024 * 1024
 
 
 def fail(message: str) -> None:
@@ -25,14 +36,15 @@ def fail(message: str) -> None:
 verify = len(sys.argv) >= 3 and sys.argv[1] == "--verify"
 args = sys.argv[2:] if verify else sys.argv[1:]
 if not args:
-    fail("usage: seed_qemu_disk.py IMAGE [--program NAME=ELF]... | --verify IMAGE [--program NAME=ELF]...")
+    fail("usage: seed_qemu_disk.py IMAGE [--program NAME=ELF]... [--file NAME=PATH]... | --verify IMAGE [--program NAME=ELF]...")
 image = Path(args[0])
 program_args: list[str] = []
+file_args: list[str] = []
 i = 1
 while i < len(args):
-    if args[i] != "--program" or i + 1 >= len(args):
-        fail("expected repeated --program NAME=ELF arguments")
-    program_args.append(args[i + 1])
+    if args[i] not in ("--program", "--file") or i + 1 >= len(args):
+        fail("expected repeated --program NAME=ELF or --file NAME=PATH arguments")
+    (program_args if args[i] == "--program" else file_args).append(args[i + 1])
     i += 2
 if not 1 <= len(program_args) <= MAX_PROGRAMS:
     fail(f"provide 1 to {MAX_PROGRAMS} named ELF programs")
@@ -67,6 +79,50 @@ for index, (name, payload, start_lba) in enumerate(programs):
     catalog[descriptor + 16:descriptor + 24] = start_lba.to_bytes(8, "big")
     catalog[descriptor + 24:descriptor + 32] = len(payload).to_bytes(8, "big")
 
+def fnv1a(data: bytes) -> int:
+    h = 2166136261
+    for b in data:
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def stream_directory() -> tuple[bytes, list[tuple[int, bytes]]]:
+    """Directory copy A (sequence 1) and the (lba, data) extents to write."""
+    if len(file_args) > STREAM_MAX_FILES:
+        fail(f"at most {STREAM_MAX_FILES} stream files")
+    directory = bytearray(STREAM_DIR_SECTORS * SECTOR)
+    directory[:8] = b"O4SF0001"
+    directory[8:16] = (1).to_bytes(8, "big")
+    directory[16:20] = len(file_args).to_bytes(4, "big")
+    extents = []
+    lba = STREAM_DATA_FIRST_LBA
+    seen = set()
+    for index, specification in enumerate(file_args):
+        name, separator, path = specification.partition("=")
+        parts = name.split("/")
+        if (not separator or not 1 <= len(name) <= 63 or name in seen or
+                not re.fullmatch(r"[A-Za-z0-9._/-]+", name) or
+                any(part in ("", ".", "..") for part in parts)):
+            fail(f"invalid stream file name/path: {specification}")
+        seen.add(name)
+        data = Path(path).read_bytes()
+        if len(data) > STREAM_MAX_BYTES:
+            fail(f"stream file {name} is larger than 32 MiB")
+        entry = 128 + index * 128
+        directory[entry:entry + len(name)] = name.encode("ascii")
+        directory[entry + 64:entry + 68] = len(data).to_bytes(4, "big")
+        start = lba if data else 0
+        directory[entry + 68:entry + 72] = start.to_bytes(4, "big")
+        directory[entry + 76:entry + 84] = (1).to_bytes(8, "big")
+        if data:
+            extents.append((lba, data))
+            lba += (len(data) + SECTOR - 1) // SECTOR
+    if lba * SECTOR > DISK_BYTES:
+        fail("stream files exceed the disk")
+    directory[20:24] = fnv1a(bytes(directory)).to_bytes(4, "big")
+    return bytes(directory), extents
+
+
 if verify:
     with image.open("rb") as disk:
         disk.seek(2 * SECTOR)
@@ -95,3 +151,10 @@ else:
         for _, payload, start_lba in programs:
             disk.seek(start_lba * SECTOR)
             disk.write(payload)
+        if file_args:
+            directory, extents = stream_directory()
+            disk.seek(STREAM_FIRST_LBA * SECTOR)
+            disk.write(directory)
+            for lba, data in extents:
+                disk.seek(lba * SECTOR)
+                disk.write(data)

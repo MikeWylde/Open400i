@@ -16,15 +16,24 @@
 #define ELF_PF_MASK (ELF_PF_EXEC | ELF_PF_WRITE | ELF_PF_READ)
 #define ELF_MACHINE_PPC64 21U
 #define ELF_TYPE_EXEC 2U
-#define USER_MAX_LOAD_BYTES (2U * 1024U * 1024U)
+/* The ELF image itself is read into the staging area (32 MiB since 2026-12-07). */
+#define USER_MAX_IMAGE_BYTES ((uint32_t)OPEN400I_PROGRAM_MAX)
+/* Memory of all segments together, .bss included (2026-12-06: was 2 MiB). */
+#define USER_MAX_LOAD_BYTES (62U * 1024U * 1024U)
 #define USER_VA_START 0x10000000ULL
-#define USER_VA_END 0x20000000ULL
+/* Segments end below the stack: [USER_VA_START, stack top - stack size). */
+#define USER_VA_END (0x14000000ULL - USER_STACK_BYTES)
 #define USER_MAX_WRITE_BYTES 4096U
 #define USER_JOB_OUTPUT_BYTES 2048U
 #define USER_MAX_OBJECT_LIST_BYTES OPEN400I_OBJECT_LIST_MAX_BYTES
 #define USER_MAX_REGIONS 8U
 #define USER_MAX_PROGRAM_HEADERS 16U
-#define USER_STACK_PAGE_BYTES 4096U
+/*
+ * The user stack (2026-12-06: was one 4 KiB page): 1 MiB right below the
+ * stack top, mapped at its own physical address like the ELF segments, so
+ * system calls need no translation for stack buffers either.
+ */
+#define USER_STACK_BYTES (1024U * 1024U)
 #define MSR_PROBLEM_INSTRUCTION_DATA 0x4030ULL
 #define MSR_PROBLEM_STATE 0x4000ULL
 /* Seconds a user program may run; CHGTIMLMT changes it (SYSTEM/SETTINGS). */
@@ -149,23 +158,17 @@ int user_program_set_identity(uint32_t user_id, uint32_t group_id)
 static struct user_region user_regions[USER_MAX_REGIONS];
 static uint32_t user_region_count;
 static uint64_t user_stack_start;
-/*
- * Physical address of the page mapped at user_stack_start. Syscalls run
- * with translation off, so a user pointer into the stack must be turned into
- * this page's address before the kernel reads or writes it; ELF segments are
- * loaded at their virtual addresses, so other user pointers need no change.
- * Before 2026-12-06 stack buffers were not translated: writes from them
- * printed whatever lay at the same physical address, and OBJECT_GET or
- * OBJECT_LIST into a stack buffer wrote over that memory.
- */
-static uint64_t user_stack_physical;
 
-/* Kernel-usable address for a user range already checked to lie in one region. */
+/*
+ * Kernel-usable address for a user range already checked to lie in one
+ * region. Syscalls run with translation off; every user region (ELF
+ * segments and, since the 1 MiB stack of 2026-12-06, the stack too) is
+ * mapped at its own physical address, so the address is used as it is.
+ * (Before that the stack was a separately allocated page that needed
+ * translating here.)
+ */
 static uint64_t user_to_kernel(uint64_t address)
 {
-    if (user_stack_start != 0 && address >= user_stack_start &&
-        address - user_stack_start < USER_STACK_PAGE_BYTES)
-        return user_stack_physical + (address - user_stack_start);
     return address;
 }
 static int exception_vectors_installed;
@@ -339,7 +342,7 @@ static int load_program_elf(const uint8_t *image, uint64_t image_size,
                             uintptr_t *entry)
 {
     if (image == 0 || image_size < sizeof(struct elf64_header) ||
-        image_size > USER_MAX_LOAD_BYTES)
+        image_size > USER_MAX_IMAGE_BYTES)
         return 1;
 
     const struct elf64_header *header =
@@ -440,6 +443,392 @@ static int load_program_elf(const uint8_t *image, uint64_t image_size,
         return 6;
     *entry = header->entry;
     return 0;
+}
+
+/*
+ * Program memory added by OPEN400I_SYS_MEMORY (2026-12-06): one region that
+ * starts at the page after the ELF segments and grows up toward the stack,
+ * leaving USER_HEAP_GAP unmapped below the stack as a guard.
+ */
+#define USER_HEAP_GAP 0x10000ULL
+static uint64_t user_heap_start;
+static uint64_t user_heap_end;
+static int user_heap_region = -1;
+/* The SPRG values of the running program, to restore after H_ENTER. */
+static uintptr_t user_sprg0, user_sprg2, user_sprg3;
+
+static int64_t user_memory_grow(uint64_t bytes)
+{
+    if (user_heap_start == 0) return -12;
+    bytes = (bytes + 4095U) & ~(uint64_t)4095U;
+    if (bytes == 0) return (int64_t)user_heap_end;
+    if (user_heap_end + USER_HEAP_GAP > user_stack_start ||
+        bytes > user_stack_start - USER_HEAP_GAP - user_heap_end ||
+        !in_guest_ram(user_heap_end, bytes))
+        return -12;
+    if (user_heap_region < 0 && user_region_count >= USER_MAX_REGIONS) return -12;
+    for (uint64_t i = 0; i < bytes; i += 8U)
+        *(volatile uint64_t *)(uintptr_t)(user_heap_end + i) = 0;
+    int mapped = mmu_map_user_range((uintptr_t)user_heap_end, bytes, 1, 1, 0);
+    /* H_ENTER may clobber SPRGs (see user_program_run_once). */
+    __asm__ volatile("mtspr 272,%0\n\t"
+                     "mtspr 274,%1\n\t"
+                     "mtspr 275,%2"
+                     :: "r"(user_sprg0), "r"(user_sprg2), "r"(user_sprg3) : "memory");
+    if (!mapped) return -12;
+    uint64_t address = user_heap_end;
+    user_heap_end += bytes;
+    if (user_heap_region < 0) {
+        user_heap_region = (int)user_region_count++;
+        user_regions[user_heap_region].start = user_heap_start;
+        user_regions[user_heap_region].flags = ELF_PF_READ | ELF_PF_WRITE;
+    }
+    user_regions[user_heap_region].end = user_heap_end;
+    return (int64_t)address;
+}
+
+/* A stream-file name from user memory; 0 if unreadable or too long. */
+static int copy_user_file_name(uint64_t address, uint64_t length,
+                               char destination[STREAM_FILE_NAME_BYTES])
+{
+    if (length == 0 || length >= STREAM_FILE_NAME_BYTES ||
+        !user_range_accessible(address, length, 0) ||
+        !in_guest_ram(user_to_kernel(address), length)) return 0;
+    const volatile char *source = (const volatile char *)user_to_kernel(address);
+    for (uint64_t i = 0; i < length; ++i) destination[i] = source[i];
+    destination[length] = '\0';
+    return 1;
+}
+
+static int user_buffer_ok(uint64_t address, uint64_t length, int write_access)
+{
+    return length == 0 ||
+           (user_range_accessible(address, length, write_access) &&
+            in_guest_ram(user_to_kernel(address), length));
+}
+
+static int64_t stream_and_memory_syscall(long number, struct user_syscall_frame *frame)
+{
+    char name[STREAM_FILE_NAME_BYTES] = {0};
+    uint64_t *a = frame->gpr;
+    if (number == OPEN400I_SYS_MEMORY) return user_memory_grow(a[3]);
+    if (number == OPEN400I_SYS_FILE_LIST) {
+        if (a[4] > STREAM_FILE_MAX_COUNT * STREAM_FILE_LIST_ENTRY_BYTES ||
+            !user_buffer_ok(a[3], a[4], 1)) return -14;
+        return stream_file_list(current_job_user_id, (void *)user_to_kernel(a[3]),
+                                (uint32_t)a[4]);
+    }
+    if (!copy_user_file_name(a[3], a[4], name)) return -14;
+    uint32_t name_length = (uint32_t)a[4];
+    if (number == OPEN400I_SYS_FILE_DELETE)
+        return stream_file_delete(current_job_user_id, name, name_length);
+    if (number == OPEN400I_SYS_FILE_WRITE) {
+        if (a[6] > STREAM_FILE_MAX_BYTES) return -27;
+        if (!user_buffer_ok(a[5], a[6], 0)) return -14;
+        return stream_file_write(current_job_user_id, name, name_length,
+                                 (const void *)user_to_kernel(a[5]), (uint32_t)a[6]);
+    }
+    /* FILE_READ */
+    if (a[6] == 0) return stream_file_size(current_job_user_id, name, name_length);
+    if (a[6] > STREAM_FILE_MAX_BYTES || a[7] > STREAM_FILE_MAX_BYTES) return -22;
+    if (!user_buffer_ok(a[5], a[6], 1)) return -14;
+    return stream_file_read(current_job_user_id, name, name_length, (uint32_t)a[7],
+                            (void *)user_to_kernel(a[5]), (uint32_t)a[6]);
+}
+
+/*
+ * Program calls (2026-12-07). CALL_PROGRAM runs another program inside the
+ * running program's job and then resumes the caller. Programs are loaded at
+ * their own physical addresses, so the caller's memory (its segments, its
+ * heap and the used part of its stack) is copied to user_call_save and back,
+ * with its system-call frame (its registers), its nonvolatile floating-point
+ * registers and the rest of its run state. Each active program has its own
+ * exception stack; USER_CALL_DEPTH programs at most are active at once.
+ */
+#define USER_CALL_DEPTH 4U
+#define USER_CALL_SAVE_BYTES (16U * 1024U * 1024U)
+#define USER_EXCEPTION_STACK_BYTES 16384U
+static uint8_t user_call_save[USER_CALL_SAVE_BYTES] __attribute__((aligned(4096)));
+static uint8_t user_exception_stacks[USER_CALL_DEPTH][USER_EXCEPTION_STACK_BYTES]
+    __attribute__((aligned(16)));
+static uint32_t user_call_depth;
+static uint64_t user_call_save_used;
+
+struct user_call_state {
+    struct user_syscall_frame frame;
+    struct user_region regions[USER_MAX_REGIONS];
+    uint64_t saved_start[USER_MAX_REGIONS]; /* the part of each region saved */
+    uint32_t region_count;
+    int heap_region;
+    uint64_t heap_start, heap_end, stack_start;
+    uintptr_t sprg0, sprg2, sprg3, resume_sp;
+    uint64_t dec;
+    uint64_t fp[19]; /* f14-f31 and the FPSCR */
+    char parameters[OPEN400I_PARAMETER_MAX][OPEN400I_PARAMETER_MAX_BYTES];
+    uint32_t parameter_lengths[OPEN400I_PARAMETER_MAX];
+    uint32_t parameter_count;
+    char result[OPEN400I_PARAMETER_MAX_BYTES];
+    int result_length;
+    uint8_t output[USER_JOB_OUTPUT_BYTES];
+    uint32_t output_length;
+    int output_truncated;
+    int exit_status, exit_valid, syscall_reported;
+};
+
+static void call_copy(volatile uint8_t *to, const volatile uint8_t *from, uint64_t length)
+{
+    uint64_t i = 0;
+    if ((((uintptr_t)to | (uintptr_t)from) & 7U) == 0)
+        for (; i + 8U <= length; i += 8U)
+            *(volatile uint64_t *)(to + i) = *(const volatile uint64_t *)(from + i);
+    for (; i < length; ++i) to[i] = from[i];
+}
+
+/* The kernel itself never uses floating point; MSR[FP] is set only here. */
+static void call_fp_save(uint64_t *area)
+{
+    uint64_t msr;
+    __asm__ volatile("mfmsr %0" : "=r"(msr));
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr | 0x2000ULL) : "memory");
+    __asm__ volatile("stfd 14,0(%0)\n\tstfd 15,8(%0)\n\tstfd 16,16(%0)\n\t"
+                     "stfd 17,24(%0)\n\tstfd 18,32(%0)\n\tstfd 19,40(%0)\n\t"
+                     "stfd 20,48(%0)\n\tstfd 21,56(%0)\n\tstfd 22,64(%0)\n\t"
+                     "stfd 23,72(%0)\n\tstfd 24,80(%0)\n\tstfd 25,88(%0)\n\t"
+                     "stfd 26,96(%0)\n\tstfd 27,104(%0)\n\tstfd 28,112(%0)\n\t"
+                     "stfd 29,120(%0)\n\tstfd 30,128(%0)\n\tstfd 31,136(%0)\n\t"
+                     "mffs 0\n\tstfd 0,144(%0)"
+                     :: "b"(area) : "memory");
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr) : "memory");
+}
+
+static void call_fp_restore(const uint64_t *area)
+{
+    uint64_t msr;
+    __asm__ volatile("mfmsr %0" : "=r"(msr));
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr | 0x2000ULL) : "memory");
+    __asm__ volatile("lfd 0,144(%0)\n\tmtfsf 0xFF,0\n\t"
+                     "lfd 14,0(%0)\n\tlfd 15,8(%0)\n\tlfd 16,16(%0)\n\t"
+                     "lfd 17,24(%0)\n\tlfd 18,32(%0)\n\tlfd 19,40(%0)\n\t"
+                     "lfd 20,48(%0)\n\tlfd 21,56(%0)\n\tlfd 22,64(%0)\n\t"
+                     "lfd 23,72(%0)\n\tlfd 24,80(%0)\n\tlfd 25,88(%0)\n\t"
+                     "lfd 26,96(%0)\n\tlfd 27,104(%0)\n\tlfd 28,112(%0)\n\t"
+                     "lfd 29,120(%0)\n\tlfd 30,128(%0)\n\tlfd 31,136(%0)"
+                     :: "b"(area) : "memory");
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr) : "memory");
+}
+
+static int user_program_run_once(const uint8_t *program_image, uint64_t program_size);
+
+/*
+ * CALL_PROGRAM(name, name_length, parameters, count): runs NAME.PGM (a
+ * program stream file the job's user may read). parameters points to count
+ * (at most OPEN400I_PARAMETER_MAX) entries of three doublewords: the
+ * address of a buffer, the length of its value and the buffer's capacity
+ * (at most OPEN400I_PARAMETER_MAX_BYTES). The called program receives the
+ * values as its parameters; the values it leaves there with SET_PARAMETER
+ * are copied back into the buffers, with their new lengths in the entries.
+ */
+static int64_t user_call_program(struct user_syscall_frame *frame)
+{
+    uint64_t name_address = frame->gpr[3], name_length = frame->gpr[4];
+    uint64_t list_address = frame->gpr[5], count = frame->gpr[6];
+    if (user_call_depth + 1U >= USER_CALL_DEPTH) return -11; /* EAGAIN: too deep */
+    if (count > OPEN400I_PARAMETER_MAX) return -7;           /* E2BIG */
+    if (name_length == 0 || name_length > 10U || !user_buffer_ok(name_address, name_length, 0))
+        return -14;
+    char file[STREAM_FILE_NAME_BYTES];
+    const volatile char *name = (const volatile char *)user_to_kernel(name_address);
+    uint32_t file_length = 0;
+    for (uint64_t i = 0; i < name_length; ++i) {
+        char c = name[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return -22;
+        file[file_length++] = c;
+    }
+    file[file_length++] = '.';
+    file[file_length++] = 'P';
+    file[file_length++] = 'G';
+    file[file_length++] = 'M';
+    file[file_length] = '\0';
+    if (count != 0 && !user_buffer_ok(list_address, count * 24U, 1)) return -14;
+    volatile uint64_t *list = (volatile uint64_t *)user_to_kernel(list_address);
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t length = list[3U * i + 1U], capacity = list[3U * i + 2U];
+        if (capacity > OPEN400I_PARAMETER_MAX_BYTES || length > capacity) return -22;
+        if (!user_buffer_ok(list[3U * i], capacity, 1)) return -14;
+    }
+
+    /* What the caller's memory needs in the save area. */
+    struct user_call_state *state =
+        (struct user_call_state *)(void *)(user_call_save + user_call_save_used);
+    uint64_t need = (sizeof(*state) + 15U) & ~(uint64_t)15U;
+    uint64_t stack_low = (frame->gpr[1] - 512U) & ~(uint64_t)15U;
+    for (uint32_t i = 0; i < user_region_count; ++i) {
+        uint64_t start = user_regions[i].start;
+        if (start == user_stack_start && stack_low > start && stack_low < user_regions[i].end)
+            start = stack_low;
+        need += (user_regions[i].end - start + 15U) & ~(uint64_t)15U;
+    }
+    if (need > USER_CALL_SAVE_BYTES - user_call_save_used) return -12; /* ENOMEM */
+
+    int size = stream_file_size(current_job_user_id, file, file_length);
+    if (size < 0) return size;
+    if (size == 0 || (uint64_t)size > OPEN400I_PROGRAM_MAX) return -8; /* ENOEXEC */
+    /* The caller's own image in the staging area is no longer needed. */
+    uint8_t *image = (uint8_t *)OPEN400I_PROGRAM_STAGING;
+    if (stream_file_read(current_job_user_id, file, file_length, 0, image,
+                         (uint32_t)OPEN400I_PROGRAM_MAX) != size) return -5;
+
+    /* Save the caller. */
+    call_copy((volatile uint8_t *)&state->frame, (const volatile uint8_t *)frame, sizeof(*frame));
+    uint64_t at = (sizeof(*state) + 15U) & ~(uint64_t)15U;
+    for (uint32_t i = 0; i < user_region_count; ++i) {
+        uint64_t start = user_regions[i].start;
+        if (start == user_stack_start && stack_low > start && stack_low < user_regions[i].end)
+            start = stack_low;
+        state->regions[i] = user_regions[i];
+        state->saved_start[i] = start;
+        call_copy((volatile uint8_t *)state + at, (const volatile uint8_t *)start,
+                  user_regions[i].end - start);
+        at += (user_regions[i].end - start + 15U) & ~(uint64_t)15U;
+    }
+    state->region_count = user_region_count;
+    state->heap_region = user_heap_region;
+    state->heap_start = user_heap_start;
+    state->heap_end = user_heap_end;
+    state->stack_start = user_stack_start;
+    state->sprg0 = user_sprg0;
+    state->sprg2 = user_sprg2;
+    state->sprg3 = user_sprg3;
+    state->resume_sp = open400i_user_kernel_resume_sp;
+    __asm__ volatile("mfspr %0,22" : "=r"(state->dec));
+    call_fp_save(state->fp);
+    for (uint32_t i = 0; i < OPEN400I_PARAMETER_MAX; ++i) {
+        state->parameter_lengths[i] = user_parameter_lengths[i];
+        for (uint32_t j = 0; j < OPEN400I_PARAMETER_MAX_BYTES; ++j)
+            state->parameters[i][j] = user_parameters[i][j];
+    }
+    state->parameter_count = user_parameter_count;
+    for (uint32_t j = 0; j < OPEN400I_PARAMETER_MAX_BYTES; ++j) state->result[j] = user_result[j];
+    state->result_length = user_result_length;
+    call_copy(state->output, user_job_output, USER_JOB_OUTPUT_BYTES);
+    state->output_length = user_job_output_length;
+    state->output_truncated = user_job_output_truncated;
+    state->exit_status = open400i_user_exit_status;
+    state->exit_valid = open400i_user_exit_valid;
+    state->syscall_reported = problem_state_syscall_reported;
+
+    /* The called program's parameters. */
+    for (uint64_t i = 0; i < count; ++i) {
+        const volatile char *value = (const volatile char *)user_to_kernel(list[3U * i]);
+        uint32_t length = (uint32_t)list[3U * i + 1U];
+        for (uint32_t j = 0; j < length; ++j) user_parameters[i][j] = value[j];
+        user_parameter_lengths[i] = length;
+    }
+    user_parameter_count = (uint32_t)count;
+    user_result_length = -1;
+
+    /* The called program maps its own pages at the same addresses. */
+    if (!mmu_unmap_user_mappings()) {
+        open400i_user_cleanup_ok = 0;
+        return -5; /* EIO */
+    }
+    user_call_save_used += need;
+    ++user_call_depth;
+    int run_status = user_program_run_once(image, (uint64_t)size);
+    --user_call_depth;
+    user_call_save_used -= need;
+    int callee_valid = open400i_user_exit_valid;
+    int callee_status = open400i_user_exit_status;
+    int cleanup_ok = open400i_user_cleanup_ok;
+    char back[OPEN400I_PARAMETER_MAX][OPEN400I_PARAMETER_MAX_BYTES];
+    uint32_t back_lengths[OPEN400I_PARAMETER_MAX];
+    for (uint64_t i = 0; i < count; ++i) {
+        back_lengths[i] = user_parameter_lengths[i];
+        for (uint32_t j = 0; j < back_lengths[i]; ++j) back[i][j] = user_parameters[i][j];
+    }
+    uint32_t callee_output = user_job_output_length;
+    int callee_truncated = user_job_output_truncated;
+
+    /* Restore the caller: memory, mappings, then the rest. */
+    at = (sizeof(*state) + 15U) & ~(uint64_t)15U;
+    user_region_count = state->region_count;
+    for (uint32_t i = 0; i < user_region_count; ++i) {
+        user_regions[i] = state->regions[i];
+        uint64_t start = state->saved_start[i];
+        call_copy((volatile uint8_t *)start, (const volatile uint8_t *)state + at,
+                  user_regions[i].end - start);
+        at += (user_regions[i].end - start + 15U) & ~(uint64_t)15U;
+        if ((user_regions[i].flags & ELF_PF_EXEC) != 0) {
+            for (uintptr_t line = (uintptr_t)user_regions[i].start & ~127ULL;
+                 line < user_regions[i].end; line += 128U)
+                __asm__ volatile("dcbst 0,%0\n\tsync\n\ticbi 0,%0" :: "r"(line) : "memory");
+            __asm__ volatile("sync\n\tisync" ::: "memory");
+        }
+    }
+    int mapped = mmu_enable_bootstrap();
+    for (uint32_t i = 0; mapped && i < user_region_count; ++i)
+        mapped = mmu_map_user_range(user_regions[i].start,
+                                    user_regions[i].end - user_regions[i].start,
+                                    (user_regions[i].flags & ELF_PF_READ) != 0,
+                                    (user_regions[i].flags & ELF_PF_WRITE) != 0,
+                                    (user_regions[i].flags & ELF_PF_EXEC) != 0);
+    user_heap_region = state->heap_region;
+    user_heap_start = state->heap_start;
+    user_heap_end = state->heap_end;
+    user_stack_start = state->stack_start;
+    user_sprg0 = state->sprg0;
+    user_sprg2 = state->sprg2;
+    user_sprg3 = state->sprg3;
+    open400i_user_kernel_resume_sp = state->resume_sp;
+    /* H_ENTER may clobber SPRGs (see user_program_run_once). */
+    __asm__ volatile("mtspr 272,%0\n\t"
+                     "mtspr 274,%1\n\t"
+                     "mtspr 275,%2"
+                     :: "r"(user_sprg0), "r"(user_sprg2), "r"(user_sprg3) : "memory");
+    call_copy((volatile uint8_t *)frame, (const volatile uint8_t *)&state->frame, sizeof(*frame));
+    call_fp_restore(state->fp);
+    for (uint32_t i = 0; i < OPEN400I_PARAMETER_MAX; ++i) {
+        user_parameter_lengths[i] = state->parameter_lengths[i];
+        for (uint32_t j = 0; j < OPEN400I_PARAMETER_MAX_BYTES; ++j)
+            user_parameters[i][j] = state->parameters[i][j];
+    }
+    user_parameter_count = state->parameter_count;
+    for (uint32_t j = 0; j < OPEN400I_PARAMETER_MAX_BYTES; ++j) user_result[j] = state->result[j];
+    user_result_length = state->result_length;
+    /* The job's output so far, then what the called program wrote. */
+    uint8_t *callee_text = (uint8_t *)image; /* staging is free again */
+    call_copy(callee_text, user_job_output, callee_output);
+    call_copy(user_job_output, state->output, USER_JOB_OUTPUT_BYTES);
+    user_job_output_length = state->output_length;
+    user_job_output_truncated = state->output_truncated || callee_truncated;
+    for (uint32_t i = 0; i < callee_output; ++i) {
+        if (user_job_output_length >= USER_JOB_OUTPUT_BYTES) {
+            user_job_output_truncated = 1;
+            break;
+        }
+        user_job_output[user_job_output_length++] = callee_text[i];
+    }
+    open400i_user_exit_status = state->exit_status;
+    open400i_user_exit_valid = state->exit_valid;
+    problem_state_syscall_reported = state->syscall_reported;
+    __asm__ volatile("mtspr 22,%0" :: "r"(state->dec) : "memory");
+    if (!cleanup_ok || !mapped) {
+        open400i_user_cleanup_ok = 0;
+        return -5; /* EIO */
+    }
+
+    /* The values the called program left in its parameters. */
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t length = back_lengths[i];
+        if (length > list[3U * i + 2U]) length = (uint32_t)list[3U * i + 2U];
+        volatile char *value = (volatile char *)user_to_kernel(list[3U * i]);
+        for (uint32_t j = 0; j < length; ++j) value[j] = back[i][j];
+        list[3U * i + 1U] = length;
+    }
+    if (callee_valid && callee_status == 0) return 0;
+    if (callee_valid) return 0x10000 | ((uint32_t)callee_status & 0xFFFFU);
+    return 0x20000 | ((uint32_t)run_status & 0xFFFFU);
 }
 
 /* Called by the low-memory system-call vector after it has saved user state. */
@@ -747,6 +1136,68 @@ int open400i_syscall_dispatch(struct user_syscall_frame *frame)
         frame->gpr[3] = length;
         return 0;
     }
+    if (number == OPEN400I_SYS_INPUT) {
+        uint64_t buffer = frame->gpr[3], capacity = frame->gpr[4];
+        if (capacity > OPEN400I_INPUT_MAX_BYTES - 1U) capacity = OPEN400I_INPUT_MAX_BYTES - 1U;
+        if (capacity != 0 && (!user_range_accessible(buffer, capacity, 1) ||
+                              !in_guest_ram(user_to_kernel(buffer), capacity))) {
+            frame->gpr[3] = (uint64_t)-14; /* EFAULT */
+            return 0;
+        }
+        static char line[OPEN400I_INPUT_MAX_BYTES];
+        uint32_t length = open400i_console_input(line, OPEN400I_INPUT_MAX_BYTES);
+        if (length > capacity) length = (uint32_t)capacity;
+        char *out = (char *)user_to_kernel(buffer);
+        for (uint32_t i = 0; i < length; ++i) out[i] = line[i];
+        frame->gpr[3] = length;
+        return 0;
+    }
+    if (number == OPEN400I_SYS_CLOCK) {
+        /* 0 wall clock (Unix seconds), 1 timebase, 2 timebase ticks per second. */
+        uint64_t which = frame->gpr[3];
+        if (which == 0U) {
+            frame->gpr[3] = (uint64_t)open400i_clock_unix_seconds();
+        } else if (which == 1U) {
+            uint64_t ticks;
+            __asm__ volatile("mftb %0" : "=r"(ticks));
+            frame->gpr[3] = ticks;
+        } else if (which == 2U) {
+            frame->gpr[3] = open400i_timebase_hz;
+        } else {
+            frame->gpr[3] = (uint64_t)(int64_t)-22;
+        }
+        return 0;
+    }
+    if (number == OPEN400I_SYS_CALL_PROGRAM) {
+        frame->gpr[3] = (uint64_t)user_call_program(frame);
+        return 0;
+    }
+    if (number == OPEN400I_SYS_SET_PARAMETER) {
+        uint64_t index = frame->gpr[3];
+        uint64_t buffer = frame->gpr[4];
+        uint64_t length = frame->gpr[5];
+        if (index >= user_parameter_count) {
+            frame->gpr[3] = (uint64_t)-61; /* ENODATA */
+            return 0;
+        }
+        if (length > OPEN400I_PARAMETER_MAX_BYTES) {
+            frame->gpr[3] = (uint64_t)-90; /* EMSGSIZE */
+            return 0;
+        }
+        if (!user_buffer_ok(buffer, length, 0)) {
+            frame->gpr[3] = (uint64_t)-14; /* EFAULT */
+            return 0;
+        }
+        const char *source = (const char *)user_to_kernel(buffer);
+        for (uint64_t i = 0; i < length; ++i) user_parameters[index][i] = source[i];
+        user_parameter_lengths[index] = (uint32_t)length;
+        frame->gpr[3] = 0;
+        return 0;
+    }
+    if (number >= OPEN400I_SYS_FILE_READ && number <= OPEN400I_SYS_MEMORY) {
+        frame->gpr[3] = (uint64_t)(int64_t)stream_and_memory_syscall(number, frame);
+        return 0;
+    }
     if (number == OPEN400I_SYS_EXIT) {
         open400i_user_exit_status = (int)frame->gpr[3];
         open400i_user_exit_valid = 1;
@@ -943,7 +1394,7 @@ int user_program_run(const uint8_t *program_image, uint64_t program_size)
 
 static int user_program_run_once(const uint8_t *program_image, uint64_t program_size)
 {
-    void *user_stack_page = 0;
+    /* Each active program (see CALL_PROGRAM) has an exception stack of its own. */
     void *exception_stack_page = 0;
     int status = 0;
     user_region_count = 0;
@@ -959,10 +1410,17 @@ static int user_program_run_once(const uint8_t *program_image, uint64_t program_
     if (status != 0) return 0x100 | status;
     if (!install_exception_vectors()) return 0x200;
     console_write_bytes("Launching MI ELF\n", 17);
+    /* Memory from OPEN400I_SYS_MEMORY starts at the page after the segments. */
+    user_heap_start = 0;
+    for (uint32_t i = 0; i < user_region_count; ++i)
+        if (user_regions[i].end > user_heap_start) user_heap_start = user_regions[i].end;
+    user_heap_start = (user_heap_start + 4095U) & ~(uint64_t)4095U;
+    user_heap_end = user_heap_start;
+    user_heap_region = -1;
 
-    user_stack_page = page_alloc();
-    exception_stack_page = page_alloc();
-    if (user_stack_page == 0 || exception_stack_page == 0) {
+    exception_stack_page = user_exception_stacks[user_call_depth];
+    user_stack_start = mmu_user_stack_top() - USER_STACK_BYTES;
+    if (exception_stack_page == 0 || !in_guest_ram(user_stack_start, USER_STACK_BYTES)) {
         status = 0x300;
         goto cleanup;
     }
@@ -971,7 +1429,7 @@ static int user_program_run_once(const uint8_t *program_image, uint64_t program_
         ((volatile uint64_t *)&syscall_frame)[i] = 0;
 
     uintptr_t frame_address = (uintptr_t)&syscall_frame;
-    uintptr_t exception_stack_top = (uintptr_t)exception_stack_page + 4096U;
+    uintptr_t exception_stack_top = (uintptr_t)exception_stack_page + USER_EXCEPTION_STACK_BYTES;
     register uintptr_t kernel_toc __asm__("r2");
 
     /* Enable identity translation before asking rfid to enter problem state. */
@@ -989,22 +1447,25 @@ static int user_program_run_once(const uint8_t *program_image, uint64_t program_
             goto cleanup;
         }
     }
-    user_stack_start = mmu_user_stack_top() - USER_STACK_PAGE_BYTES;
-    user_stack_physical = (uintptr_t)user_stack_page;
-    if (!mmu_map_user_page((uintptr_t)user_stack_start,
-                           (uintptr_t)user_stack_page, 0)) {
+    /* A fresh, zeroed stack for every program. */
+    for (uint64_t i = 0; i < USER_STACK_BYTES; i += 8U)
+        *(volatile uint64_t *)(uintptr_t)(user_stack_start + i) = 0;
+    if (!mmu_map_user_range((uintptr_t)user_stack_start, USER_STACK_BYTES, 1, 1, 0)) {
         status = 0x501;
         goto cleanup;
     }
     user_regions[user_region_count++] = (struct user_region) {
         .start = user_stack_start,
-        .end = user_stack_start + USER_STACK_PAGE_BYTES,
+        .end = user_stack_start + USER_STACK_BYTES,
         .flags = ELF_PF_READ | ELF_PF_WRITE
     };
     console_write_bytes("PPC64 bootstrap MMU OK\n", 23);
 
     /* H_ENTER calls may clobber SPRGs, so install the exception context only
      * after the final mapping operation, immediately before user mode. */
+    user_sprg0 = frame_address;
+    user_sprg2 = exception_stack_top;
+    user_sprg3 = kernel_toc;
     __asm__ volatile("mtspr 272,%0\n\t" /* SPRG0: syscall frame */
                      "mtspr 274,%1\n\t" /* SPRG2: exception stack */
                      "mtspr 275,%2"      /* SPRG3: kernel TOC */
@@ -1062,14 +1523,8 @@ cleanup:
     }
     user_region_count = 0;
     user_stack_start = 0;
-    if (exception_stack_page != 0 && !page_free(exception_stack_page)) {
-        status = 0x702;
-        open400i_user_cleanup_ok = 0;
-    }
-    if (user_stack_page != 0 && !page_free(user_stack_page)) {
-        status = 0x703;
-        open400i_user_cleanup_ok = 0;
-    }
+    user_heap_start = user_heap_end = 0;
+    user_heap_region = -1;
     /* The program's exception stack is gone; back to the kernel's. */
     (void)open400i_exception_context_install();
     return status;

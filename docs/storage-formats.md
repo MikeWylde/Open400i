@@ -39,6 +39,36 @@ Written by `tools/object_backup.py save` (2026-12-06): JSON with
 them as version 4 records with sequences from 1 into bank 0 and a format 3
 selector (format 2 before the 16 KiB change) with generation 1, after zeroing both selectors and both banks.
 
+## Stream files (disk area, not objects)
+
+Since 2026-12-06 (`kernel/stream_file.c`). The area starts at LBA 24576,
+right after the object banks, and ends at the end of the disk: LBA 524288
+on a 256 MiB disk (since 2026-12-07), LBA 131072 on a 64 MiB one; the kernel
+reads the last sector of a 256 MiB disk to tell them apart. A 12 MiB disk has
+none. Files hold up to 32 MiB (4 MiB before 2026-12-07). All numbers are
+big-endian.
+
+| LBA | Contents |
+|---|---|
+| 24576 | Directory copy A, 32 sectors |
+| 24608 | Directory copy B, 32 sectors |
+| 24640 to the end | File data: one contiguous, sector-aligned extent per file |
+
+A directory copy is 16 KiB: a 128-byte header (`O4SF0001`, sequence (8),
+entry count (4), FNV-1a checksum of the whole copy with this field read as 0
+(4), zeros) and then 128 bytes per file, up to 120: the name (NUL-padded to
+64 bytes), size (4), first LBA (4, 0 for an empty file), owner user ID (4,
+0 = system), the directory sequence of its last write (8), zeros.
+
+Writing a file puts its data in a free extent first (the old data stays in
+place), then writes the whole changed directory to the copy that is not
+current: odd sequences to A, even ones to B. Mounting takes the valid copy
+(magic, checksum, names, extents in range and not overlapping) with the
+higher sequence. So a crash leaves the old or the new file, never a mix,
+and a directory that never was written (zeros) reads as an empty area.
+`tools/seed_qemu_disk.py --file NAME=PATH` writes copy A with sequence 1;
+`tools/stream_files.py` lists or copies out files.
+
 ## Object store selectors
 
 See object-storage-v1.md. Selector format 2 (2026-12-06) replaces format 1
@@ -149,6 +179,17 @@ defaults (2 s, length 4, no digit). A damaged one is reported at boot
 `CHGTIMLMT` or `CHGPWDRULE`, which write all fields; if the write fails,
 nothing changes.
 
+## System reply list, `SYSTEM/RPYLIST`
+
+Kernel-owned, one per system (2026-12-06). Magic `O4RPL001` (8), entry
+count (4, 0-16), entries in ascending sequence order, FNV over everything
+before it. Entry (44 bytes): sequence number (4, 1-9999), message ID (8:
+`*ANY` or three letters and four digits, zero-filled), compare text (20,
+zero-filled; empty matches every message), reply (12: `*DFT` or up to 10
+uppercase characters, zero-filled). A missing record is an empty list; a
+damaged one is reported by `WRKRPYLE`, refused for changes ("The reply
+list is damaged; nothing changed."), and makes inquiries ask the operator.
+
 ## Security audit log, `SYSTEM/AUDIT`
 
 Kernel-owned (owner 0), one per system (2026-12-06). Header (16 bytes):
@@ -211,23 +252,25 @@ Written by `CRTPF` (2026-12-06). Header (16 bytes): magic `O4PF0001` (8),
 record length (4, 1-128), slot count (4). Then the slots, each a status
 byte (1 active, 0 deleted) followed by the record padded with blanks to the
 record length. Then FNV over everything before it. At most
-(16384 - 20) / (1 + record length) slots (4096 before format 3); the RRN is the slot number from 1.
+(65536 - 20) / (1 + record length) slots (16384 before 2026-12-06, 4096 before format 3; a file over 16384 bytes is stored in hidden parts, see object-storage-v1.md); the RRN is the slot number from 1.
 A file that fails these checks is refused ("Not a record file, or the file
 is damaged.") and never rewritten.
 
 Keyed files (`CRTPF ... KEYLEN(k)`, 2026-12-06) use magic `O4PF0002` and a
 20-byte header: the same three fields, then the key length (4, 1 to the
 record length). The key is the first k bytes of each record and is unique
-among live records. Capacity is (16384 - 24) / (1 + record length). A file
+among live records. Capacity is (65536 - 24) / (1 + record length). A file
 keeps the version it was created with.
 
 Files with fields (`CRTPF ... FIELDS()`, 2026-12-06) use magic `O4PF0003`
 and a header of 24 + 12 x fields bytes: record length, slot count, key
 length, field count (4 each; 1-8 fields), then per field a name (10,
 uppercase, blank-padded), a type byte (`A` text, `S` signed number, `L`
-date since 2026-12-06) and a length byte (1-128 for `A`, 1-9 for `S`, 10
-for `L`). An `L` field holds `YYYY-MM-DD`, a real day from 0001-01-01 to
-9999-12-31. The field lengths must add up to
+date, `T` time and `Z` timestamp since 2026-12-06) and a length byte (1-128 for `A`, 1-9 for `S`, 10
+for `L`, 8 for `T`, 19 for `Z`). An `L` field holds `YYYY-MM-DD`, a real day from
+0001-01-01 to 9999-12-31; a `T` field (2026-12-06) holds `HH:MM:SS`, from
+00:00:00 to 23:59:59; a `Z` field holds `YYYY-MM-DD-HH.MM.SS`, both parts
+valid. Older kernels refuse a file with a `Z` field as damaged. The field lengths must add up to
 the record length, and the key length must be 0 or end exactly at a field
 boundary. An `S` field holds digits, right-aligned with leading zeros, and
 may start with `-`. Capacity is (16384 - header - 4) / (1 + record length).
@@ -256,9 +299,18 @@ saved library name (16, uppercase, zero-filled), object count (4). Then per
 object: name length (1, 1-15, the part after `LIB/`), authority flags (1: 1
 public read, 2 group read, 4 group change), two zero bytes, value length
 (4), the name, the value. Then FNV over everything before it. The entries
-must end exactly at the checksum, and the whole file fits in one object
-(16384 bytes). `RSTLIB` and `DSPSAVF` refuse anything else ("Not a save
-file, or the save file is damaged.").
+must end exactly at the checksum. `RSTLIB` and `DSPSAVF` refuse anything
+else ("Not a save file, or the save file is damaged.").
+
+When that image does not fit in one object (16384 bytes), `SAVLIB`
+(2026-12-06) cuts it into 2-8 parts. Part 1 is the save file object, part
+N (2-8) the object `<LIB>/<NAME>.N`. Each part: magic `O4SF0002` (8),
+library name (16), part number (2), part count (2), length of the whole
+image (4), FNV of the whole image (4), a slice of the image (up to 16344
+bytes), FNV over the part. Restoring checks every part and then the whole
+image, so a missing, damaged or foreign part is refused. Parts are written
+last to first, part 1 last; parts left over from an earlier, larger save
+are deleted afterwards.
 
 ## Library marker, `<LIB>/_LIB`
 

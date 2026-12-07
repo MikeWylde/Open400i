@@ -1,0 +1,60 @@
+# Known differences from IBM i
+
+Open400i is an independent learning system inspired by IBM i. It is not
+IBM i, is not compatible with it, and contains no IBM code or material.
+Some command and concept names are borrowed so the ideas are easy to
+recognise. The behaviour behind those names is Open400i's own. Nothing here
+has been checked against a real IBM i system.
+
+This page collects the known differences in one place. The README section
+or document named in each row has the details. The list is not complete:
+assume that anything not described in Open400i's documentation is missing.
+
+## The system as a whole
+
+| Area | IBM i | Open400i |
+|---|---|---|
+| Hardware | IBM Power servers, with Licensed Internal Code below the operating system | A QEMU pseries guest only ([QEMU settings](qemu-settings.md)) |
+| Machine interface | MI with a technology-independent program model, single-level storage, tagged pointers | Its own small syscall ABI for ELF programs ([MI ABI v1](mi-abi-v1.md)). No single-level storage and no tagged pointers. Programs are ordinary PPC64 ELF code that runs in problem state. |
+| Objects | Typed objects in libraries, in single-level storage | Named byte values (`LIB/NAME`) in a checksummed log in the first 12 MiB of one 256 MiB disk: at most 128 objects of at most 64 KiB ([object storage](object-storage-v1.md), [storage formats](storage-formats.md)) |
+| Jobs | Subsystems, job queues, priorities, preemptive multitasking, interactive and batch jobs | One console session. Batch jobs queue with `SBMJOB` and run with `RUNJOB`. `RUNJOB *ALL MAXACT(n)` takes turns between scripts one step at a time; programs run one at a time (README, "Command-script jobs") |
+| Commands | CL commands with prompting, keywords and positional parameters | Open400i's own commands that share some names. They do not accept IBM i parameters or behave like IBM i commands. |
+| Control language | Compiled CL programs | Interpreted command scripts with a CL-like syntax ([script language](script-language.md), "Differences from IBM i CL") |
+| Messages | Message files, message queues, CPF message IDs with text and data | `OPNnnnn` IDs without message files, one class of failure per ID. A small job message queue and inquiry replies (README, "Messages") |
+| Languages | ILE RPG, ILE COBOL, ILE C, CL and others | C only so far: occ, an own C11 compiler that runs in the guest (`CRTBNDC`) and makes one ELF program per compile, with no modules, service programs or binding directories ([languages/c](../languages/c/README.md)). COBOL (GnuCOBOL) and an own RPG compiler are next; RPG and COBOL host examples only until then ([language compatibility](language-compatibility.md)) |
+| Integrated file system | Hierarchical IFS with stream files, directories and authorities | Stream files only: up to 120 byte files of up to 32 MiB with `/` in their names but no directories, owner-only access, in one disk area |
+
+## Security
+
+| Area | IBM i | Open400i |
+|---|---|---|
+| User profiles | Many attributes, special authorities, group profiles, system values | Up to 8 profiles: user or security administrator, one group, disabled and password-expired flags, password history of 3 (README, "Profile administration") |
+| Object authority | `*PUBLIC`, private authorities including `*EXCLUDE`, `*AUTLMGT`, adopted authority | Owner, group and public read flags; private authorities and authorization lists that only add access. No `*EXCLUDE`, no `*PUBLIC *CHANGE` and no adopted authority (README, "Object authority") |
+| Auditing | `QAUDJRN` journal, audit levels set by system values | A 64-entry checksummed ring, `SYSTEM/AUDIT`, with fixed events (README, "Security audit log") |
+| Network security | TLS, exit programs, many network attributes | None. The remote console and 5250 sessions are plain text, so keep them on 127.0.0.1 ([security review](security-review.md)) |
+
+## Database and files
+
+| Area | IBM i | Open400i |
+|---|---|---|
+| Physical files | DDS or SQL definitions, members, logical files, journaling, commitment control | Fields defined on `CRTPF`, text and zoned whole numbers, dates and times, one unique key. At most 64 KiB per file. No members or logical files (README, "Record files") |
+| SQL | Db2 for i | A one-line subset: `CREATE`/`DROP TABLE`, `INSERT`, `SELECT` with `WHERE`/`ORDER BY`/aggregates, `UPDATE`, `DELETE`, and a one-table transaction. No NULL, joins, `GROUP BY`, views, cursors or client protocol (README, "SQL") |
+| Data queues | Keyed and LIFO queues, sender information, waits | FIFO and keyed queues. A receive never waits and the key is part of the entry (README, "Data queues") |
+| Save and restore | `SAVLIB`/`RSTLIB` to save files, tape and optical | `SAVLIB`/`RSTLIB`/`DSPSAVF` to save-file objects, plus a host backup tool. Private authorities and authorization lists are not saved (README, "Backing up and restoring objects") |
+| Dates and times | Many formats, time zones, microseconds | `YYYY-MM-DD`, `HH:MM:SS` and `YYYY-MM-DD-HH.MM.SS`, always UTC, whole seconds |
+
+## Screens and networking
+
+| Area | IBM i | Open400i |
+|---|---|---|
+| Display files | DDS display files with record formats, indicators, subfiles with options, colours | Own screen objects (`TEXT`, `IN`, `OUT`, `SFL`) with HI/RI/UL attributes and a read-only paged list (README, "Screens (display files)") |
+| 5250 | Device descriptions, sign-on display, 24 x 80 and 27 x 132, the full 5250 data stream | A Telnet 5250 server for one 24 x 80 session that shares the console. It sends Write To Display and Read MDT Fields only, with alphanumeric input fields, Enter, F3, F5, F6, F7, F8, F11, F12 and Page Up/Down, in CCSID 37. A sign-on display, menus and work-with screens built into the kernel (no menu or panel-group objects, no F4 prompting or F1 help) (README, "5250 sessions") |
+| TCP/IP | Configurable lines, interfaces, routes, servers, IPv6 | A fixed address 10.0.2.15 and one TCP connection at a time. ICMP echo, UDP echo and the two console services only (README, "Networking and the remote console") |
+
+## Recovery and operations
+
+| Area | IBM i | Open400i |
+|---|---|---|
+| Crash recovery | Journals, main-storage dumps, machine-check handling | The object log keeps its last committed state across crashes. A failing program ends only its own job. No dumps and no error log |
+| Recovery of the security officer | Dedicated service tools | The `open400.recover=secadm` boot argument (README, "Recovering a lost administrator password") |
+| Releases and fixes | Licensed releases, PTFs | A versioned source archive with a seeded disk image ([release process](release.md)). There are no fixes for an installed system: you boot a new kernel on the same disk |

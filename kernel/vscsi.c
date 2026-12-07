@@ -1,9 +1,12 @@
 /*
  * Minimal pSeries virtual-SCSI path used by the M1 storage smoke test.
  *
- * This is intentionally a small synchronous driver: it registers one CRQ,
- * logs in to the SRP target, and provides synchronous single-block reads and
- * writes over SRP. Interrupt-driven I/O and SCSI discovery belong later.
+ * This is intentionally a small polled driver: it registers one CRQ, logs in
+ * to the SRP target, and moves blocks with READ(10)/WRITE(10) over SRP. Since
+ * 2026-12-06 a transfer of more than one DMA page sends up to
+ * VSCSI_QUEUE_DEPTH commands before it waits, so the device works on them at
+ * the same time; responses are matched to commands by tag.
+ * Interrupt-driven I/O and SCSI discovery belong later.
  * The queue, IU, and data pages are mapped through the device's documented
  * PAPR DMA window with H_PUT_TCE. Interrupt-driven I/O and general SCSI
  * discovery belong to later kernel milestones.
@@ -40,6 +43,10 @@
 #define OBJECT_STORAGE_FIRST_LBA 16380U
 #define PROGRAM_MAX_BYTES (2U * 1024U * 1024U)
 #define PROGRAM_CATALOG_MAGIC "O4CAT001"
+/* Commands in flight at once: one 256-byte IU slot in the IU page and one
+ * data page each. The target grants more (its login request limit). */
+#define VSCSI_QUEUE_DEPTH 4U
+#define IU_SLOT_BYTES 256U
 
 struct __attribute__((packed)) vio_crq {
     uint8_t valid;
@@ -99,6 +106,11 @@ static uint32_t boot_crq_index;
 static uint64_t boot_iu_iova;
 static uint64_t boot_data_iova;
 static int boot_session_active;
+/* Data pages for queued commands; slot 0 is boot_data. Filled at login. */
+static uintptr_t queue_data[VSCSI_QUEUE_DEPTH];
+static uint64_t queue_data_iova[VSCSI_QUEUE_DEPTH];
+static uint32_t queue_depth = 1U;
+static uint32_t queue_tag_counter;
 static struct open400i_program_entry boot_programs[OPEN400I_MAX_PROGRAMS];
 static uint32_t boot_program_count;
 
@@ -294,16 +306,12 @@ static int wait_srp_response(struct vio_crq *queue, uint32_t *index,
 /* Synchronous block interface: one READ(10) or WRITE(10) of 1 to 8
  * consecutive 512-byte blocks at an LBA (2026-12-06: up to one DMA page;
  * before that always one block). */
-static int submit_rw10_blocks(uint64_t unit, struct vio_crq *queue,
-                              uint32_t *index, volatile uint8_t *iu,
-                              uint64_t iu_iova, uint64_t data_iova,
-                              uint64_t lba, int write, uint64_t tag,
-                              uint32_t blocks)
+static void build_rw10(volatile uint8_t *iu, uint64_t data_iova,
+                       uint64_t lba, int write, uint64_t tag, uint32_t blocks)
 {
-    if (blocks == 0 || blocks > PAGE_BYTES / 512U) return 0x600;
     volatile struct srp_command_iu *command =
         (volatile struct srp_command_iu *)iu;
-    for (uint32_t i = 0; i < 256; ++i) iu[i] = 0;
+    for (uint32_t i = 0; i < IU_SLOT_BYTES; ++i) iu[i] = 0;
     command->opcode = SRP_CMD;
     /* SRP places data-out format/counts in the high nibble/first count. */
     command->buf_fmt = write ? (uint8_t)(SRP_DATA_DIRECT << 4)
@@ -325,8 +333,18 @@ static int submit_rw10_blocks(uint64_t unit, struct vio_crq *queue,
     descriptor->address = data_iova;
     descriptor->key = 0;
     descriptor->length = blocks * 512U;
+}
+
+static int submit_rw10_blocks(uint64_t unit, struct vio_crq *queue,
+                              uint32_t *index, volatile uint8_t *iu,
+                              uint64_t iu_iova, uint64_t data_iova,
+                              uint64_t lba, int write, uint64_t tag,
+                              uint32_t blocks)
+{
+    if (blocks == 0 || blocks > PAGE_BYTES / 512U) return 0x600;
+    build_rw10(iu, data_iova, lba, write, tag, blocks);
     flush_dma_page(iu);
-    if (command->cdb[0] != (write ? 0x2A : 0x28)) return 0x301;
+    if (iu[32] != (write ? 0x2A : 0x28)) return 0x301;
 
     queue[*index].valid = 0;
     flush_dma_page((const volatile uint8_t *)queue);
@@ -360,13 +378,91 @@ static uint32_t store_read_commands;
 static uint32_t store_read_sectors;
 static uint32_t store_write_commands;
 static uint32_t store_write_sectors;
+static uint32_t store_queued_transfers;
+static uint32_t store_most_in_flight;
+/* Responses that came back before a command sent earlier in the batch. */
+static uint32_t queue_out_of_order;
 
-void vscsi_store_counts(uint32_t counts[4])
+void vscsi_store_counts(uint32_t counts[7])
 {
     counts[0] = store_read_commands;
     counts[1] = store_read_sectors;
     counts[2] = store_write_commands;
     counts[3] = store_write_sectors;
+    counts[4] = store_queued_transfers;
+    counts[5] = store_most_in_flight;
+    counts[6] = queue_out_of_order;
+}
+
+/* Moves blocks (1 to queue_depth * 8) consecutive sectors between the boot
+ * session's data pages and the disk: command k covers sectors 8k..8k+7 and
+ * uses IU slot k and data page k. All commands are sent before the first
+ * response is awaited. Responses can come back in any order; the target puts
+ * the command's tag in the response CRQ entry (and the SRP response in the
+ * command's IU slot), so each is matched by tag, and responses that
+ * match nothing pending (left over from firmware) are dropped. Returns 1 when
+ * every command reported GOOD status, otherwise the first failure. A write's
+ * data must already be in the data pages; a read leaves it there. The
+ * device may finish the commands, and the sectors within one, in any order:
+ * only the whole transfer is complete when this returns. */
+static int transfer_queued(uint64_t lba, uint32_t blocks, int write,
+                           uint32_t *commands_out, uint32_t *overtaken_out)
+{
+    *overtaken_out = 0;
+    uint32_t commands = (blocks + 7U) / 8U;
+    if (blocks == 0 || commands > queue_depth) return 0x600;
+    uint64_t tags[VSCSI_QUEUE_DEPTH];
+    for (uint32_t k = 0; k < commands; ++k) {
+        uint32_t count = blocks - k * 8U;
+        if (count > 8U) count = 8U;
+        ++queue_tag_counter;
+        tags[k] = SRP_TAG_BASE | 0x40000000ULL | queue_tag_counter;
+        build_rw10(boot_iu + k * IU_SLOT_BYTES, queue_data_iova[k],
+                   lba + k * 8U, write, tags[k], count);
+    }
+    flush_dma_page(boot_iu);
+    boot_queue[boot_crq_index].valid = 0;
+    flush_dma_page((const volatile uint8_t *)boot_queue);
+
+    uint32_t pending = 0;
+    for (uint32_t k = 0; k < commands; ++k) {
+        long rc = send_crq(boot_device.unit_address,
+                           crq_word0(CRQ_CMD_RSP, SRP_FORMAT, IU_SLOT_BYTES),
+                           boot_iu_iova + k * IU_SLOT_BYTES);
+        if (rc != H_SUCCESS) {
+            /* Collect what was sent before reporting the failure. */
+            commands = k;
+            if (k == 0) return (int)(0x100U | ((uint32_t)rc & 0xFFU));
+            break;
+        }
+        pending |= 1U << k;
+    }
+    uint32_t sent = commands;
+    *commands_out = sent;
+    int result = 1;
+    for (uint32_t seen = 0; pending != 0 && seen < CRQ_ENTRIES; ++seen) {
+        if (!wait_crq(boot_queue, &boot_crq_index)) return 0x200;
+        volatile struct vio_crq *entry = &boot_queue[boot_crq_index];
+        uint32_t k = 0;
+        while (k < sent && tags[k] != entry->iu_data_ptr) ++k;
+        if (entry->valid == CRQ_CMD_RSP && entry->format == SRP_FORMAT &&
+            k < sent) {
+            volatile uint8_t *iu = boot_iu + k * IU_SLOT_BYTES;
+            if ((pending & (1U << k)) != 0 && iu[0] == SRP_RSP &&
+                read_be64_volatile(iu + 8) == tags[k]) {
+                if ((pending & ((1U << k) - 1U)) != 0) ++*overtaken_out;
+                pending &= ~(1U << k);
+                if (iu[19] != 0 && result == 1)
+                    result = (int)(0x500U | iu[19]);
+            }
+        }
+        entry->valid = 0;
+        __asm__ volatile("sync" ::: "memory");
+        advance_crq(&boot_crq_index);
+    }
+    if (pending != 0) return 0x200;
+    if (sent != (blocks + 7U) / 8U) return 0x100;
+    return result;
 }
 
 int vscsi_block_smoke(uintptr_t fdt_address,
@@ -537,6 +633,22 @@ int vscsi_block_smoke(uintptr_t fdt_address,
     boot_program_count = count;
     for (uint32_t i = 0; i < count; ++i) boot_programs[i] = programs[i];
 
+    /* Extra data pages for queued commands; without them transfers use one
+     * command at a time. */
+    queue_data[0] = data_page;
+    queue_data_iova[0] = data_iova;
+    queue_depth = 1U;
+    for (uint32_t k = 1; k < VSCSI_QUEUE_DEPTH; ++k) {
+        volatile uint8_t *extra = (volatile uint8_t *)page_alloc();
+        if (extra == 0) break;
+        for (uint32_t i = 0; i < PAGE_BYTES; ++i) extra[i] = 0;
+        flush_dma_page(extra);
+        if (!map_dma_page(&device, (uintptr_t)extra)) break;
+        queue_data[k] = (uintptr_t)extra;
+        queue_data_iova[k] = (uintptr_t)extra - device.dma_base;
+        queue_depth = k + 1U;
+    }
+
     /* Keep DMA pages and CRQ registered until the menu-selected image loads. */
     boot_device = device;
     boot_queue = queue;
@@ -561,43 +673,65 @@ int vscsi_load_program(uint32_t index, void *program_buffer,
         image_size > program_capacity) return 4;
 
     volatile uint8_t *destination = (volatile uint8_t *)program_buffer;
-    /* One command per DMA page (8 blocks) since 2026-12-06. */
-    for (uint64_t offset = 0; offset < image_size; offset += PAGE_BYTES) {
+    /* One command per DMA page (8 blocks) since 2026-12-06, up to
+     * queue_depth of them in flight at once. */
+    uint64_t batch_bytes = (uint64_t)queue_depth * PAGE_BYTES;
+    for (uint64_t offset = 0; offset < image_size; offset += batch_bytes) {
         uint64_t chunk = image_size - offset;
-        if (chunk > PAGE_BYTES) chunk = PAGE_BYTES;
+        if (chunk > batch_bytes) chunk = batch_bytes;
         uint32_t blocks = (uint32_t)((chunk + 511U) / 512U);
-        status = submit_rw10_blocks(boot_device.unit_address, boot_queue,
-                                    &boot_crq_index, boot_iu, boot_iu_iova,
-                                    boot_data_iova, start_lba + offset / 512U,
-                                    0, SRP_TAG_BASE | (0x100 + offset / 512U),
-                                    blocks);
+        uint32_t commands = 0, overtaken = 0;
+        status = transfer_queued(start_lba + offset / 512U, blocks, 0,
+                                 &commands, &overtaken);
         if (status != 1) return 0x200 | status;
         __asm__ volatile("sync" ::: "memory");
-        for (uint64_t i = 0; i < chunk; ++i)
-            destination[offset + i] = boot_data[i];
+        for (uint64_t i = 0; i < chunk; ++i) {
+            const volatile uint8_t *page =
+                (const volatile uint8_t *)queue_data[i / PAGE_BYTES];
+            destination[offset + i] = page[i % PAGE_BYTES];
+        }
     }
     *program_size = image_size;
     return 0;
 }
 
-/* Small synchronous sector hooks for the kernel object store. The object log
- * occupies the disk tail, after the bounded host-seeded program area. */
+/* Object-store counts only; program loads are not counted. */
+static void note_transfer(uint32_t commands, int write, uint32_t sectors,
+                          uint32_t overtaken)
+{
+    queue_out_of_order += overtaken;
+    if (write) {
+        store_write_commands += commands;
+        store_write_sectors += sectors;
+    } else {
+        store_read_commands += commands;
+        store_read_sectors += sectors;
+    }
+    if (commands > 1U) ++store_queued_transfers;
+    if (commands > store_most_in_flight) store_most_in_flight = commands;
+}
+
+/* Small synchronous sector hooks for the kernel object store and, since
+ * 2026-12-06, the stream files after it (up to OPEN400I_DISK_SECTORS). The
+ * object log follows the bounded host-seeded program area. */
 int vscsi_store_read_blocks(uint32_t lba, uint32_t count, void *buffer)
 {
     if (!boot_session_active || buffer == 0 || count == 0 ||
         count > VSCSI_STORE_MAX_BLOCKS || lba < OBJECT_STORAGE_FIRST_LBA ||
-        lba >= PROGRAM_DISK_SECTORS || count > PROGRAM_DISK_SECTORS - lba)
+        lba >= OPEN400I_DISK_SECTORS || count > OPEN400I_DISK_SECTORS - lba)
         return -1;
-    ++store_read_commands;
-    store_read_sectors += count;
-    int status = submit_rw10_blocks(boot_device.unit_address, boot_queue,
-                                    &boot_crq_index, boot_iu, boot_iu_iova,
-                                    boot_data_iova, lba, 0,
-                                    SRP_TAG_BASE | (0x100000ULL + lba), count);
+    if (count > queue_depth * 8U) return -1;
+    uint32_t commands = 0, overtaken = 0;
+    int status = transfer_queued(lba, count, 0, &commands, &overtaken);
+    note_transfer(commands, 0, count, overtaken);
     if (status != 1) return -2;
     __asm__ volatile("sync" ::: "memory");
     uint8_t *destination = (uint8_t *)buffer;
-    for (uint32_t i = 0; i < count * 512U; ++i) destination[i] = boot_data[i];
+    for (uint32_t i = 0; i < count * 512U; ++i) {
+        const volatile uint8_t *page =
+            (const volatile uint8_t *)queue_data[i / PAGE_BYTES];
+        destination[i] = page[i % PAGE_BYTES];
+    }
     return 0;
 }
 
@@ -607,17 +741,19 @@ int vscsi_store_write_blocks(uint32_t lba, uint32_t count, const void *buffer)
 {
     if (!boot_session_active || buffer == 0 || count == 0 ||
         count > VSCSI_STORE_MAX_BLOCKS || lba < OBJECT_STORAGE_FIRST_LBA ||
-        lba >= PROGRAM_DISK_SECTORS || count > PROGRAM_DISK_SECTORS - lba)
+        lba >= OPEN400I_DISK_SECTORS || count > OPEN400I_DISK_SECTORS - lba)
         return -1;
-    ++store_write_commands;
-    store_write_sectors += count;
+    if (count > queue_depth * 8U) return -1;
     const uint8_t *source = (const uint8_t *)buffer;
-    for (uint32_t i = 0; i < count * 512U; ++i) boot_data[i] = source[i];
-    flush_dma_page(boot_data);
-    int status = submit_rw10_blocks(boot_device.unit_address, boot_queue,
-                                    &boot_crq_index, boot_iu, boot_iu_iova,
-                                    boot_data_iova, lba, 1,
-                                    SRP_TAG_BASE | (0x200000ULL + lba), count);
+    for (uint32_t i = 0; i < count * 512U; ++i) {
+        volatile uint8_t *page = (volatile uint8_t *)queue_data[i / PAGE_BYTES];
+        page[i % PAGE_BYTES] = source[i];
+    }
+    for (uint32_t k = 0; k * PAGE_BYTES < count * 512U; ++k)
+        flush_dma_page((const volatile uint8_t *)queue_data[k]);
+    uint32_t commands = 0, overtaken = 0;
+    int status = transfer_queued(lba, count, 1, &commands, &overtaken);
+    note_transfer(commands, 1, count, overtaken);
     return status == 1 ? 0 : -2;
 }
 

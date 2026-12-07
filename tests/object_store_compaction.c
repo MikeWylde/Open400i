@@ -38,7 +38,8 @@ int vscsi_store_write(uint32_t lba, const void *buffer)
     return 0;
 }
 
-/* Multi-block commands (2026-12-06). Writes still count per sector, so a
+/* Multi-block calls (2026-12-06; "commands" below count calls, each up to
+ * VSCSI_STORE_MAX_BLOCKS sectors). Writes still count per sector, so a
  * failure or tear can land in the middle of one command: the sectors before
  * it reach the disk, the rest do not. */
 static uint32_t read_commands, read_sectors, write_commands, write_sectors;
@@ -400,7 +401,7 @@ static int verify_authorization_lists(void)
 }
 
 /* 16 KiB values (2026-12-06) and a bank that cannot hold them all. */
-static uint8_t big_value[OPEN400I_OBJECT_MAX_BYTES + 1U];
+static uint8_t big_value[OPEN400I_OBJECT_LARGE_MAX_BYTES + 1U];
 static uint8_t big_read[OPEN400I_OBJECT_MAX_BYTES];
 
 static int verify_large_values(void)
@@ -412,7 +413,7 @@ static int verify_large_values(void)
     for (uint32_t i = 0; i < sizeof(big_value); ++i) big_value[i] = (uint8_t)(i * 7U + 3U);
     if (OPEN400I_OBJECT_MAX_BYTES != 16384U || object_store_init() != 0 ||
         object_store_put("BIG/ONE", 7, big_value, OPEN400I_OBJECT_MAX_BYTES) != 0 ||
-        object_store_put("BIG/TOO", 7, big_value, OPEN400I_OBJECT_MAX_BYTES + 1U) != -7 ||
+        object_store_put("BIG/TOO", 7, big_value, OPEN400I_OBJECT_LARGE_MAX_BYTES + 1U) != -7 ||
         object_store_init() != 0 ||
         object_store_get("BIG/ONE", 7, big_read, sizeof(big_read)) != (int)OPEN400I_OBJECT_MAX_BYTES ||
         memcmp(big_read, big_value, OPEN400I_OBJECT_MAX_BYTES) != 0 ||
@@ -471,13 +472,14 @@ static int verify_block_batches(void)
     oversized_commands = 0;
     for (uint32_t i = 0; i < sizeof(big_value); ++i) big_value[i] = (uint8_t)(i * 13U + 1U);
     if (object_store_init() != 0) return 0;
-    /* 16 KiB = 32 data sectors: 4 data commands, then the header, the end
+    /* 16 KiB = 32 data sectors: one block call (4 queued disk commands in
+     * the kernel driver since the queued-I/O step; 4 calls before), then the header, the end
      * marker (this put is right after a mount) and the commit as
      * single-sector writes (35 sectors written in all). */
     reset_counts();
     uint32_t writes_before = write_count;
     if (object_store_put("BAT/BIG", 7, big_value, 16384U) != 0 ||
-        write_commands != 4U || write_sectors != 32U ||
+        write_commands != 1U || write_sectors != 32U ||
         write_count - writes_before != 35U) {
         fprintf(stderr, "16 KiB put used %u commands for %u sectors\n",
                 write_commands, write_sectors);
@@ -486,7 +488,7 @@ static int verify_block_batches(void)
     reset_counts();
     memset(big_read, 0, sizeof(big_read));
     if (object_store_get("BAT/BIG", 7, big_read, sizeof(big_read)) != 16384 ||
-        read_commands != 4U || read_sectors != 32U ||
+        read_commands != 1U || read_sectors != 32U ||
         memcmp(big_read, big_value, 16384U) != 0) {
         fprintf(stderr, "16 KiB get used %u commands for %u sectors\n",
                 read_commands, read_sectors);
@@ -555,12 +557,17 @@ static int verify_block_batches(void)
 #define CRASH_OPS 14U
 static const char *const crash_names[CRASH_OBJECTS] = {"CR/BIG", "CR/SMALL", "CR/MID", "CR/NEW"};
 static uint8_t crash_snapshot[TEST_DISK_SECTORS - OBJECT_SELECTOR_FIRST][TEST_SECTOR_BYTES];
-static uint8_t crash_value[OPEN400I_OBJECT_MAX_BYTES];
-static uint8_t crash_read[OPEN400I_OBJECT_MAX_BYTES];
+static uint8_t crash_value[OPEN400I_OBJECT_LARGE_MAX_BYTES];
+static uint8_t crash_read[OPEN400I_OBJECT_LARGE_MAX_BYTES];
+/* With large values, CR/BIG alternates between 3 parts and 1 (so parts are
+ * written and deleted in groups) and CR/NEW grows past one part. */
+static int crash_large;
 
 static uint32_t crash_size(uint32_t object, int version)
 {
     static const uint32_t sizes[CRASH_OBJECTS] = {16384U, 100U, 5000U, 600U};
+    if (crash_large && object == 0U) return (version & 1) != 0 ? 9000U : 40000U;
+    if (crash_large && object == 3U) return 15000U + (uint32_t)version * 3000U;
     return object == 3U ? sizes[3] + (uint32_t)version * 700U : sizes[object];
 }
 
@@ -594,8 +601,9 @@ static int crash_matches(const int state[CRASH_OBJECTS])
     return 1;
 }
 
-static int verify_crash_points(void)
+static int verify_crash_points(int large)
 {
+    crash_large = large;
     memset(test_disk, 0, sizeof(test_disk));
     write_count = 0;
     fail_write_number = 0;
@@ -610,7 +618,7 @@ static int verify_crash_points(void)
     for (;;) {
         if (object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0)
             return 0;
-        if (used + 34U * 4U > log_capacity) break;
+        if (used + (large ? 90U : 34U) * 4U > log_capacity) break;
         if (crash_put(0, big_version++) != 0) return 0;
     }
     uint32_t start_bank = bank;
@@ -694,7 +702,8 @@ static int verify_crash_points(void)
             ++cases;
         }
     }
-    printf("Crash points: %u writes, %u cases, all recovered\n", total, cases);
+    printf("Crash points%s: %u writes, %u cases, all recovered\n",
+           large ? " (values in parts)" : "", total, cases);
     return 1;
 }
 
@@ -947,10 +956,108 @@ static int verify_rewrite_during_compaction(void)
 
 /*
  * Selector format: stores written before 2026-12-06 (format 1) are upgraded
- * to format 3 (format 2 since 2026-12-06, 3 for 16 KiB values) at mount
+ * to format 4 (format 2 since 2026-12-06, 3 for 16 KiB values, 4 for
+ * record groups and values in parts) at mount
  * with nothing else changed; a format this kernel does
  * not know is refused rather than replayed.
  */
+
+/*
+ * Values in parts (2026-12-06): up to 64 KiB under one name, written as a
+ * group of 16 KiB records; parts are hidden and follow their object.
+ */
+static uint8_t multi_list[OPEN400I_OBJECT_LIST_MAX_BYTES];
+
+static int multi_check(const char *name, uint32_t size, uint8_t seed)
+{
+    for (uint32_t i = 0; i < size; ++i) crash_value[i] = (uint8_t)(i * 13U + seed);
+    return object_store_get(name, (uint32_t)strlen(name), crash_read, sizeof(crash_read)) ==
+               (int)size && memcmp(crash_read, crash_value, size) == 0;
+}
+
+static int multi_put(const char *name, uint32_t size, uint8_t seed)
+{
+    for (uint32_t i = 0; i < size; ++i) crash_value[i] = (uint8_t)(i * 13U + seed);
+    return object_store_put(name, (uint32_t)strlen(name), crash_value, size);
+}
+
+static int verify_multipart_values(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    crash_from = 0;
+    uint32_t objects = 0, capacity = 0, used = 0, log_capacity = 0, bank = 0;
+    if (object_store_init() != 0 || multi_put("MP/A", 40000U, 1) != 0 ||
+        !multi_check("MP/A", 40000U, 1) || object_store_init() != 0 ||
+        !multi_check("MP/A", 40000U, 1) ||
+        object_store_get("MP/A", 4, crash_read, 16384U) != -28 ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        objects != 3U) {
+        fputs("a 40000-byte value did not round-trip in 3 parts\n", stderr);
+        return 0;
+    }
+    int listed = object_store_list(multi_list, sizeof(multi_list));
+    uint32_t size = ((uint32_t)multi_list[32] << 24) | ((uint32_t)multi_list[33] << 16) |
+                    ((uint32_t)multi_list[34] << 8) | multi_list[35];
+    if (listed != 1 || strcmp((const char *)multi_list, "MP/A") != 0 || size != 40000U ||
+        object_store_get("MP/A#2", 6, crash_read, sizeof(crash_read)) != -22 ||
+        object_store_put("MP/A#2", 6, "x", 1) != -22) {
+        fputs("parts are visible or reachable on their own\n", stderr);
+        return 0;
+    }
+    /* Shrinking deletes the parts in the same group; growing adds them. */
+    if (multi_put("MP/A", 9000U, 2) != 0 || !multi_check("MP/A", 9000U, 2) ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        objects != 1U || object_store_init() != 0 || !multi_check("MP/A", 9000U, 2) ||
+        multi_put("MP/A", OPEN400I_OBJECT_LARGE_MAX_BYTES, 3) != 0 ||
+        object_store_init() != 0 || !multi_check("MP/A", OPEN400I_OBJECT_LARGE_MAX_BYTES, 3) ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        objects != 4U || object_store_delete("MP/A", 4) != 0 ||
+        object_store_get("MP/A", 4, crash_read, sizeof(crash_read)) != -2 ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        objects != 0U || object_store_init() != 0 ||
+        object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
+        objects != 0U) {
+        fputs("parts were not replaced or deleted with their object\n", stderr);
+        return 0;
+    }
+    /* A name that leaves no room for "#n" cannot hold a large value. */
+    if (multi_put("ABCDEFGHIJKLMNO/ABCDEFGHIJKLMN", 20000U, 4) != -7 ||
+        multi_put("ABCDEFGHIJKLMNO/ABCDEFGHIJKLM", 20000U, 4) != 0) {
+        fputs("long names with parts were not handled\n", stderr);
+        return 0;
+    }
+    /* Authority is the object's: parts need none of their own. */
+    for (uint32_t i = 0; i < 30000U; ++i) crash_value[i] = (uint8_t)i;
+    if (object_store_put_as(1000U, "U/BIG", 5, crash_value, 30000U) != 0 ||
+        object_store_get_as(2000U, "U/BIG", 5, crash_read, sizeof(crash_read)) != -13 ||
+        object_store_delete_as(2000U, "U/BIG", 5) != -13 ||
+        object_store_put_as(2000U, "U/BIG", 5, crash_value, 20000U) != -13 ||
+        object_store_set_public_read_as(1000U, "U/BIG", 5, 1) != 0 ||
+        object_store_get_as(2000U, "U/BIG", 5, crash_read, sizeof(crash_read)) != 30000 ||
+        memcmp(crash_read, crash_value, 30000U) != 0 ||
+        object_store_count_owned(1000U) != 1) {
+        fputs("authority of a value in parts is wrong\n", stderr);
+        return 0;
+    }
+    /* A group cut off before its last record is dropped as a whole. */
+    if (multi_put("MP/C", 20000U, 5) != 0) return 0;
+    uint32_t before = write_count;
+    crash_from = before + 40U; /* part 2 commits, part 3 is cut off */
+    int r = multi_put("MP/C", 50000U, 6);
+    crash_from = 0;
+    if (r == 0 || object_store_init() != 1 || !multi_check("MP/C", 20000U, 5) ||
+        multi_put("MP/D", 100U, 7) != 0 || object_store_init() != 0 ||
+        !multi_check("MP/D", 100U, 7) || !multi_check("MP/C", 20000U, 5)) {
+        fputs("a partial group was not dropped cleanly\n", stderr);
+        return 0;
+    }
+    puts("Values in parts: grow, shrink, delete, hidden parts, authority, partial group OK");
+    return 1;
+}
+
 static int verify_selector_upgrade(void)
 {
     memset(test_disk, 0, sizeof(test_disk));
@@ -960,18 +1067,18 @@ static int verify_selector_upgrade(void)
     uint8_t bytes[8] = {0};
     if (object_store_init() != 0 ||
         object_store_put("DEMO/KEEP", 9, "kept", 4) != 0 ||
-        test_disk[OBJECT_SELECTOR_FIRST][19] != 3U) {
-        fputs("new selectors are not format 3\n", stderr);
+        test_disk[OBJECT_SELECTOR_FIRST][19] != 4U) {
+        fputs("new selectors are not format 4\n", stderr);
         return 0;
     }
     make_selector_format1(0U);
-    if (object_store_init() != 0 || test_disk[OBJECT_SELECTOR_FIRST][19] != 3U ||
+    if (object_store_init() != 0 || test_disk[OBJECT_SELECTOR_FIRST][19] != 4U ||
         object_store_get("DEMO/KEEP", 9, bytes, sizeof(bytes)) != 4 ||
         memcmp(bytes, "kept", 4) != 0) {
         fputs("format 1 selector was not upgraded in place\n", stderr);
         return 0;
     }
-    test_disk[OBJECT_SELECTOR_FIRST][19] = 4U;
+    test_disk[OBJECT_SELECTOR_FIRST][19] = 5U;
     if (object_store_init() >= 0) {
         fputs("unknown selector format was mounted\n", stderr);
         return 0;
@@ -1061,7 +1168,7 @@ int main(void)
 
     uint8_t large_value[OPEN400I_OBJECT_MAX_BYTES];
     uint8_t large_readback[OPEN400I_OBJECT_MAX_BYTES];
-    uint8_t too_large[OPEN400I_OBJECT_MAX_BYTES + 1U] = {0};
+    static uint8_t too_large[OPEN400I_OBJECT_LARGE_MAX_BYTES + 1U];
     for (uint32_t i = 0; i < sizeof(large_value); ++i)
         large_value[i] = (uint8_t)(i ^ 0xA7U);
     if (object_store_put("DEMO/EMPTY", 10, NULL, 0) != 0 ||
@@ -1118,7 +1225,9 @@ int main(void)
     if (!verify_large_values()) return 24;
     if (!verify_storage_recovery()) return 25;
     if (!verify_block_batches()) return 26;
-    if (!verify_crash_points()) return 27;
+    if (!verify_crash_points(0)) return 27;
+    if (!verify_multipart_values()) return 28;
+    if (!verify_crash_points(1)) return 29;
 
     puts("Object-store compaction, recovery, limits, rewrite-during-compaction, ownership transfer, SYSTEM guard, private authorities, authorization lists, storage-error recovery, and remount OK");
     return 0;

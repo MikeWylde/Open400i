@@ -7,10 +7,11 @@
  *   illegal execute an all-zero instruction word
  *   priv    execute mfmsr, a privileged instruction
  *   jump    branch to address 0
- *   stack   recurse until the 4 KiB user stack runs out
+ *   stack   recurse until the 1 MiB user stack runs out
  *   align   load a doubleword with lwarx-style reservation at an odd address
  *   trap    an unconditional trap instruction (tw 31,0,0)
- *   fp      a floating-point add (programs run with floating point off)
+ *   fp      a floating-point add (no fault since 2026-12-06: programs may
+ *           use floating point now)
  *   vector  a vector add (vector facility off)
  *   vsx     a VSX move (VSX off)
  *   far     load from 0x30000000, a segment the program does not have

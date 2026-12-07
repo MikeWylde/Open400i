@@ -7,13 +7,18 @@ system calls are Open400i interfaces; they are not IBM i object formats or MI.
 
 - Two checksummed selector sectors occupy LBAs 16380–16381. Object log bank 0
   occupies LBAs 16384–20479 and bank 1 occupies LBAs 20480–24575 on the current
-  12 MiB test disk. Program payloads seeded by the host must end by LBA 16380.
+  first 12 MiB of the disk (64 MiB since 2026-12-06, 256 MiB since 2026-12-07; stream files use the
+  rest). Program payloads seeded by the host must end by LBA 16380.
 - A name is either `NAME` or `LIBRARY/NAME`. Each component has 1–15 ASCII
   letters, digits, `_`, `-`, or `.`. Names are case-insensitive and stored in
   uppercase.
 - The store holds at most 128 live objects (32 before 2026-12-06;
   `OPEN400I_OBJECT_MAX_COUNT`). The disk format is unchanged. Each value is at most 16384
   bytes (4096 before selector format 3, 2026-12-06). Each append-only bank supports up to 1024 committed operations.
+- Kernel callers may store values of up to 65536 bytes under one name
+  (selector format 4, 2026-12-06): the object holds the first 16384 bytes
+  and hidden parts `NAME#2` to `NAME#4` the rest (see "Record groups"
+  below). MI programs still see the 16384-byte limit.
   Delete records consume log space; the kernel compacts live objects into the
   inactive bank when the active bank fills.
 - The kernel rebuilds an in-memory index by scanning the log at every boot.
@@ -26,6 +31,30 @@ system calls are Open400i interfaces; they are not IBM i object formats or MI.
   leaves the previous bank selected, and the remount uses it.
 
 ## Record layout
+
+## Record groups and values in parts (selector format 4)
+
+Bit 3 of header byte 10 on a version 4 record means "more records of this
+group follow". Replay holds such records back and applies the whole group
+only when the group's last record (bit clear) has committed; a group cut
+off by a crash or a storage error is dropped as a whole, and the next
+append starts at the group's first header. A group must fit in the active
+bank: the kernel compacts first when it does not, so a group never spans a
+compaction. At most 8 records form a group.
+
+A value larger than 16384 bytes is written as one group: parts
+`NAME#2`, `NAME#3`, `NAME#4` (16384 bytes each, the last shorter), deletes
+of parts a shorter value no longer needs, and the object `NAME` itself, last,
+with the first 16384 bytes and the object's owner, group and authority.
+Parts belong to owner 0 and carry no authority; `#` is not a name
+character for callers, so a part cannot be read, written, deleted or
+listed on its own. Reading `NAME` returns its value followed by its parts'
+values; deleting it deletes its parts in the same group; listings show the
+object once with its whole size. A name needs room for the two extra
+characters, so an object with a value in parts has a name of at most 29
+characters (-7 otherwise). Format 3 kernels would apply half a group, so
+they must refuse a format 4 store; format 1 to 3 selectors are rewritten
+as 4 at mount.
 
 All integer fields are big-endian. Every record consists of one header sector,
 zero or more data sectors, and one commit sector. Values are padded with zeroes
@@ -70,9 +99,10 @@ prototype assumes a successful 512-byte block write is atomic enough for its
 commit-sector check; stronger device guarantees and explicit flush ordering
 remain future storage work.
 
-Since 2026-12-06 value data moves in commands of up to 8 sectors (reads,
-replay hashing, compaction copies, and the data part of an append). The
-device may write the sectors of one command in any order, which is safe
+Since 2026-12-06 value data moves in transfers of up to 32 sectors (reads,
+replay hashing, compaction copies, and the data part of an append), sent as
+up to four 8-sector commands that are in flight together. The
+device may write the sectors of one transfer in any order, which is safe
 because none of them is visible until the commit sector names their hash.
 The header, the end marker, the commit, and the selectors are single-sector
 commands, each issued only after the previous command returned. The

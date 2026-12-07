@@ -1,0 +1,18 @@
+DSPLY  Invoice for Ada Lovelace (42), London
+DSPLY  Keyboard x2 = 99.80
+DSPLY  Monitor x1 = 189.00
+DSPLY  Cable x6 = 28.50
+DSPLY  Mouse x3 = 59.97
+DSPLY  Subtotal: 377.27
+DSPLY  Tax: 71.68
+DSPLY  Grand total: 448.95
+DSPLY  Average line: 94.3175
+DSPLY  Cable is item 3
+DSPLY  Rank: medium
+DSPLY  Upper: ADA LOVELACE / bAnAnA brEAd
+DSPLY  Scan: 5 subst: Lovelace
+DSPLY  Replace: Hello RPG world
+DSPLY  Caught: division by zero (RPG0102)
+DSPLY  Caught: index 5 is outside the array
+DSPLY  countdown 7
+DSPLY  10! = 3628800

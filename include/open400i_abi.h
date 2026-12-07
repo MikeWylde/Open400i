@@ -19,8 +19,8 @@
 /*
  * Live objects the store can hold. Each signed-on profile uses up to 7
  * SYSTEM objects (queue, 4 job logs, status index, messages). A buffer of
- * OPEN400I_OBJECT_LIST_MAX_BYTES always holds a full listing; programs
- * should make it static, because the user stack is a single 4 KiB page.
+ * OPEN400I_OBJECT_LIST_MAX_BYTES always holds a full listing (5 KiB; the
+ * user stack has been 1 MiB since 2026-12-06, one 4 KiB page before).
  */
 #define OPEN400I_OBJECT_MAX_COUNT 128U
 /* Longest data queue entry (CRTDTAQ ... MAXLEN(1-128)). */
@@ -104,8 +104,73 @@ enum open400i_syscall_number {
      * helpers). Returns the field count (0 for a file without fields), or
      * -75 if the capacity is too short, plus the record-file errors.
      */
-    OPEN400I_SYS_RECORD_DESCRIBE = 20
+    OPEN400I_SYS_RECORD_DESCRIBE = 20,
+    /*
+     * Stream files (2026-12-06, same ABI version; see kernel/stream_file.c):
+     * byte files of up to OPEN400I_STREAM_FILE_MAX_BYTES named like
+     * "hello.c" or "src/demo.c". FILE_READ(name, name_length, buffer,
+     * capacity, offset) copies up to `capacity` bytes from `offset` and
+     * returns the count, or with capacity 0 returns the file's size.
+     * FILE_WRITE(name, name_length, data, length) creates or replaces the
+     * whole file (0). FILE_DELETE(name, name_length) (0). FILE_LIST(buffer,
+     * capacity): OPEN400I_STREAM_FILE_LIST_ENTRY_BYTES per readable file
+     * (name NUL-padded to 64 bytes, then size and owner, big-endian 32-bit);
+     * returns the count. Errors: -2 no such file, -13 not the owner, -22 bad
+     * name, -27 too big, -28 disk area or directory full, -5 disk error, -19
+     * no stream-file area on this disk.
+     */
+    OPEN400I_SYS_FILE_READ = 21,
+    OPEN400I_SYS_FILE_WRITE = 22,
+    OPEN400I_SYS_FILE_DELETE = 23,
+    OPEN400I_SYS_FILE_LIST = 24,
+    /*
+     * MEMORY(bytes) (2026-12-06): adds `bytes` (rounded up to 4 KiB) of zeroed,
+     * writable memory right after the program's previous end and returns its
+     * address; the first call starts at the page after the ELF segments.
+     * -12 when the space below the stack (about 61 MiB in all) runs out.
+     */
+    OPEN400I_SYS_MEMORY = 25,
+    /*
+     * CLOCK(which) (2026-12-07): 0 the wall clock as seconds since
+     * 1970-01-01 UTC (-19 when the machine has no clock), 1 the timebase
+     * (a counter that only grows), 2 timebase ticks per second.
+     */
+    OPEN400I_SYS_CLOCK = 26,
+    /*
+     * INPUT(buffer, capacity) (2026-12-07): writes "Input> " on the console
+     * and waits for one line typed there (an empty line is an answer).
+     * Copies at most capacity bytes, without the line end, and returns the
+     * count. A line is at most OPEN400I_INPUT_MAX_BYTES - 1 characters.
+     */
+    OPEN400I_SYS_INPUT = 27,
+    /*
+     * CALL_PROGRAM(name, name_length, parameters, count) (2026-12-07): runs
+     * the program stream file NAME.PGM (name: 1-10 letters, digits or _)
+     * in this job, then returns here. parameters points to count (at most
+     * OPEN400I_PARAMETER_MAX) entries of three doublewords: a buffer's
+     * address, the length of the value in it and its capacity (at most
+     * OPEN400I_PARAMETER_MAX_BYTES). The program gets the values as its
+     * parameters; what it leaves in them with SET_PARAMETER comes back into
+     * the buffers, with the new lengths in the entries. Returns 0 when the
+     * program ended with status 0, 0x10000 + its status when it ended with
+     * another, 0x20000 + the run status when it was stopped (a fault or the
+     * time limit); -2 no such program, -13 not authorized, -11 calls nested
+     * too deep (4 programs at once), -12 no room to save this program.
+     */
+    OPEN400I_SYS_CALL_PROGRAM = 28,
+    /*
+     * SET_PARAMETER(index, value, length) (2026-12-07): replaces this
+     * program's parameter `index` (from 0) with length bytes (at most
+     * OPEN400I_PARAMETER_MAX_BYTES), which a CALL_PROGRAM caller gets back.
+     * -61 when the program has no such parameter.
+     */
+    OPEN400I_SYS_SET_PARAMETER = 29
 };
+#define OPEN400I_INPUT_MAX_BYTES 256U
+#define OPEN400I_STREAM_FILE_NAME_BYTES 64U
+#define OPEN400I_STREAM_FILE_MAX_BYTES (32U * 1024U * 1024U)
+#define OPEN400I_STREAM_FILE_MAX_COUNT 120U
+#define OPEN400I_STREAM_FILE_LIST_ENTRY_BYTES 72U
 /* 8 + 16 per field, up to 8 fields (OPEN400I_RECORD_MAX_FIELDS). */
 #define OPEN400I_RECORD_DESCRIBE_MAX_BYTES 136U
 #define OPEN400I_PARAMETER_MAX 4U

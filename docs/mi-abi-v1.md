@@ -13,7 +13,8 @@ libraries, or relocatable program objects.
 The host-side seeder writes an `O4CAT001` catalog at LBA 8 with up to four
 named ELF entries and payloads beginning at LBA 16. Each ELF is limited to 2
 MiB. The kernel lists catalog names in a pSeries terminal menu; `0` halts, and
-the displayed number loads that ELF into a 2 MiB staging area. Console input
+the displayed number loads that ELF into a staging area (2 MiB; 32 MiB at
+0x08000000 since 2026-12-07). Console input
 uses `H_GET_TERM_CHAR`. The bring-up loader accepts bounded ELF headers and
 program-header tables with at most 16 entries. It checks segment file and memory ranges, user virtual
 address bounds, alignment, supported/readable permissions, and overlap before
@@ -25,6 +26,16 @@ silently mapped read-only and the first store to initialised data faulted.
 `apps/mi/user.ld` starts `.data` on a new page.
 Malformed or unsupported images are rejected; this is intentionally a small
 static loader, not a general-purpose ELF implementation.
+
+Program memory (2026-12-06). Segments are loaded at their own physical
+addresses in the user segment, from 0x10000000. The ELF file was limited to
+2 MiB (32 MiB since 2026-12-07), but its segments (with `.bss`) may now use up to 62 MiB, below
+0x13F00000. The stack is 1 MiB, from 0x13F00000 up to 0x14000000 (one 4 KiB
+page before; the program starts with `r1` 64 bytes below the top). Floating
+point is enabled in user mode (MSR FP); the kernel does not use it, and runs
+one program at a time, so it does not save the registers. Guest RAM must
+reach 320 MiB. A program compiled into a stream file `NAME.PGM` (by
+`CRTBNDC`) is run by `CALL NAME` when `NAME` is not in the catalog.
 
 ## System calls
 
@@ -71,7 +82,7 @@ Programs built before this pass `r7 = r8 = 0` and are unaffected. Use
 
 Calls 10 and 11 were added on 2026-12-06 without changing the ABI version
 (an older kernel answers -38, ENOSYS). The queue is a `CRTDTAQ` object (see
-the README and `docs/storage-formats.md`); the job needs change authority
+the documentation on the website and `docs/storage-formats.md`); the job needs change authority
 to it. Receive removes the oldest entry and never waits: an empty queue
 gives -11 (EAGAIN), and a capacity shorter than the entry gives -75
 (EOVERFLOW) and leaves the entry in place. Send gives -90 (EMSGSIZE) for an
@@ -110,7 +121,9 @@ Call 20 (2026-12-06), record describe (`r3` name, `r4` name length, `r5`
 buffer, `r6` capacity), returns a record file's layout and its field count
 (0 for a file without fields, -75 if the buffer is shorter than 8 + 16 per
 field). The buffer holds the record length, key length and field count (2
-bytes each), 2 zero bytes, then per field its name (10, blank-padded), type
+bytes each), the slot count (2 bytes: records ever added, deleted ones
+included, so a program reading by RRN knows where the file ends; zero before
+2026-12-07), then per field its name (10, blank-padded), type
 (`A` or `S`), length, offset in the record (2) and 2 zero bytes.
 `include/open400i_record.h` decodes it and reads or sets a field in a
 record buffer (`open400i_record_field_find`, `_get_text`, `_set_text`,
@@ -118,6 +131,64 @@ record buffer (`open400i_record_field_find`, `_get_text`, `_set_text`,
 which checks number fields again (-22). `apps/mi/record_fields.c` uses it
 (`make check-record-file`). IBM i programs get this from externally
 described files at compile time; here a program asks at run time.
+
+Calls 21-24 (2026-12-06) use stream files: byte files of up to 32 MiB (4 MiB
+before 2026-12-07) in
+their own disk area (see `kernel/stream_file.c`). Names have 1 to 63 of
+`A-Z a-z 0-9 . _ -`, with `/` between parts. FILE_READ (`r3` name, `r4`
+name length, `r5` buffer, `r6` capacity, `r7` offset) copies up to
+`capacity` bytes from `offset` and returns the count; with capacity 0 it
+returns the file's size. FILE_WRITE (`r3` name, `r4` length, `r5` data,
+`r6` length) creates or replaces the whole file and returns 0. FILE_DELETE
+(`r3` name, `r4` length) returns 0. FILE_LIST (`r3` buffer, `r4` capacity)
+writes 72 bytes per readable file (the name, NUL-padded to 64 bytes, then
+size and owner as big-endian 32-bit numbers) and returns the count. Only a
+file's owner may read, replace or delete it; files owned by 0 (seeded by the
+host) may be read by everyone and changed by nobody. Errors: -2 no such
+file, -13 not the owner, -22 bad name, -27 larger than 32 MiB, -28 area or
+directory (120 files) full, -5 disk error, -19 the disk has no stream-file
+area (smaller than 64 MiB), -14 a bad buffer.
+
+Call 25 (2026-12-06), MEMORY (`r3` bytes), adds that much zeroed, writable
+memory (rounded up to 4 KiB) right after the program's previous end and
+returns its address. The first call starts at the page after the ELF
+segments. It returns -12 when the space below the stack runs out (about
+61 MiB in all, less the program). The occ C library's `malloc` uses it.
+
+Call 26 (2026-12-07), CLOCK (`r3` which): 0 returns the wall clock as
+seconds since 1970-01-01 UTC (-19 when the machine has no clock), 1 the
+timebase (a counter that only grows), 2 the timebase ticks per second. The
+occ C library builds `time`, `clock_gettime`, `gettimeofday`, `clock` and the
+sleep functions on it.
+
+Call 27 (2026-12-07), INPUT (`r3` buffer, `r4` capacity): writes `Input> `
+on the console and waits for one typed line (an empty line is an answer, at
+most 255 characters). Copies up to `capacity` bytes without the line end and
+returns the count (-14 for a bad buffer). The occ C library reads `stdin`
+(`fgets`, `getchar`, `scanf`, `read(0, ...)`) through it, a line at a time;
+COBOL `ACCEPT` and RPG `DSPLY` with a response use it too.
+
+Call 28 (2026-12-07), CALL_PROGRAM (`r3` name, `r4` name length, `r5`
+parameter list, `r6` count): runs the program stream file NAME.PGM (1-10
+letters, digits or `_`) in the same job and then returns to the caller. The
+list holds `count` entries (at most 4) of three doublewords: a buffer's
+address, the length of the value in it and the buffer's capacity (at most
+32). The called program gets the values as its parameters (call 18); what
+it leaves in them with call 29 comes back into the buffers, and the new
+lengths into the entries. Returns 0 when the program ended with status 0,
+0x10000 plus its status when it ended with another, 0x20000 plus the run
+status when it was stopped (a fault or the time limit); -2 no such program,
+-13 not authorized, -11 more than 4 programs active, -12 no room to save
+the caller. Programs load at fixed addresses, so the kernel copies the
+caller's segments, heap and the used part of its stack (up to 16 MiB for all
+waiting callers) aside, with its registers, and copies them back when the
+called program ends; each active program has its own exception stack. RPG
+`DCL-PR ... EXTPGM` calls use it.
+
+Call 29 (2026-12-07), SET_PARAMETER (`r3` index, `r4` value, `r5` length):
+replaces the program's parameter `index` (from 0) with up to 32 bytes, for
+a CALL_PROGRAM caller to get back (-61 when there is no such parameter).
+RPG programs hand their parameters back this way when they end.
 
 Call 19 (2026-12-06) sets the run's result text, up to 32 bytes (-90 if
 longer; a later call replaces it). After a console run it is printed as
