@@ -297,6 +297,19 @@ library; not an interpreter.
   up to the first dot, in capitals (1-10, starts with a letter); 9 runs
   CALL NAME on NAME.PGM. work_queue entries grew to 112 bytes.
   `make check-5250-compile` (5250, about 6 minutes).
+- WRKDTAQ [library] (2026-12-07, redone 2026-12-08 after the scratch copy
+  was cleared): data queues (data_queue_load_as on each object) with
+  entries, MAXLEN, KEYLEN; work_kinds[7] Work with Data Queues (4 DLTOBJ,
+  5 DSPDTAQ, 6 CLRDTAQ), Libraries and objects option 8. Covered in
+  check-5250-programs.
+- F4 prompting (2026-12-08): on the menu command line, a command name and
+  F4 open a form (command_prompts[] in kernel.c: label, keyword, kind
+  P=positional or K=keyword, width; prompt_screen builds "NAME value
+  KW(value)"). 5250 F4 is AID 0x34 (tn5250_prompt_key turns it on for the
+  read, tn5250_read_line returns -4); ANSI ESC O S / ESC [14~. Prompts:
+  CRTLIB, CRTPF, CRTLF, CRTDTAQ, SNDMSG, CALL, SBMJOB, CRTBNDC, CRTBNDCBL,
+  CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, DSPPFM, DSPFFD, SQL. tn5250_check.py
+  answers "text<F4>". Covered in check-5250-programs.
 
 ### Earlier addition: COBOL inside Open400i (2026-12-07)
 

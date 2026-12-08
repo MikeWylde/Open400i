@@ -5333,7 +5333,9 @@ static void screen_draw(uint32_t i)
 #define SCREEN_F5 (-5)
 #define SCREEN_F6 (-6)
 #define SCREEN_F11 (-11)
+#define SCREEN_F4 (-4)
 static int screen_extra_keys; /* F5, F6 and F11 end a read (work-with screens) */
+static int screen_prompt_key; /* F4 ends a read (the menus' command line) */
 static int screen_read_field(char *out, uint32_t width, uint32_t *length, int block)
 {
     uint32_t escape = 0; /* bytes of an escape sequence seen so far */
@@ -5352,6 +5354,7 @@ static int screen_read_field(char *out, uint32_t width, uint32_t *length, int bl
             ++escape;
             if (escape == 3U && sequence[0] == 'O') {
                 if (sequence[1] == 'R') return SCREEN_F3;
+                if (screen_prompt_key && sequence[1] == 'S') return SCREEN_F4;
                 escape = 0;
             } else if (escape == 3U && sequence[0] == '[' &&
                        (character == 'A' || character == 'B' || character == 'Z')) {
@@ -5367,6 +5370,7 @@ static int screen_read_field(char *out, uint32_t width, uint32_t *length, int bl
                 escape = 0;
                 if (code == 13U) return SCREEN_F3;
                 if (code == 24U) return SCREEN_F12;
+                if (screen_prompt_key && code == 14U) return SCREEN_F4;
                 if (code == 18U || code == 5U) return SCREEN_F7;
                 if (code == 19U || code == 6U) return SCREEN_F8;
                 if (screen_extra_keys && code == 15U) return SCREEN_F5;
@@ -5457,14 +5461,15 @@ static const struct menu menus[8] = {
         {9, MENU_RUN, 0, "Support this project and donate", "SUPPORT"},
         {10, MENU_OPEN, 7, "Programs and languages", ""},
         {90, MENU_RUN, 0, "Sign off", "SIGNOFF"}}},
-    {"LIBOBJ", "Libraries and Objects", 7, {
+    {"LIBOBJ", "Libraries and Objects", 8, {
         {1, MENU_WORK, 0, "Work with libraries", ""},
         {2, MENU_WORK, 1, "Work with objects", ""},
         {3, MENU_PROMPT, 0, "Create a library", "CRTLIB "},
         {4, MENU_PROMPT, 0, "Display an object", "DSPOBJ "},
         {5, MENU_PROMPT, 0, "Create an object", "CRTOBJ "},
         {6, MENU_PROMPT, 0, "Save a library to a save file", "SAVLIB LIB() SAVF()"},
-        {7, MENU_PROMPT, 0, "Display object authority", "DSPOBJAUT "}}},
+        {7, MENU_PROMPT, 0, "Display object authority", "DSPOBJAUT "},
+        {8, MENU_WORK, 7, "Work with data queues", ""}}},
     {"JOBS", "Jobs and Job Logs", 6, {
         {1, MENU_WORK, 2, "Work with the job queue", ""},
         {2, MENU_WORK, 3, "Work with job history and logs", ""},
@@ -5690,7 +5695,7 @@ struct work_kind {
     char commands[4][24];
 };
 
-static const struct work_kind work_kinds[7] = {
+static const struct work_kind work_kinds[8] = {
     {"WRKLIB", "Work with Libraries", "WRKLIB", "", "Library",
      "4=Delete   5=Work with its objects", "45", {"DLTLIB %", "@OBJ %", "", ""}},
     {"WRKOBJ", "Work with Objects", "WRKOBJ", "OBJECT", "",
@@ -5708,6 +5713,8 @@ static const struct work_kind work_kinds[7] = {
     {"WRKFILE", "Work with Database Files", "WRKFILE", "FILE", "",
      "4=Delete   5=Records   6=Fields   8=Logical files", "4568",
      {"DLTOBJ %", "DSPPFM %", "DSPFFD %", "DSPDBR %"}},
+    {"WRKDTAQ", "Work with Data Queues", "WRKDTAQ", "QUEUE", "",
+     "4=Delete   5=Display entries   6=Clear", "456", {"DLTOBJ %", "DSPDTAQ %", "CLRDTAQ %", ""}},
 };
 
 static int work_kind = -1;
@@ -6246,6 +6253,141 @@ static int message_screen(char *command, uint32_t capacity)
  * Shows the current menu until a command is chosen: returns 1 with it in
  * command, or 0 when F3 leaves the menus.
  */
+/*
+ * Command prompts (2026-12-08): on the menus' command line, a command name
+ * and F4 open a screen with a field for each parameter; Enter puts the
+ * command together and runs it. kind 'P' adds the value as it is, 'K'
+ * adds KEYWORD(value). Empty fields are left out.
+ */
+struct prompt_parameter {
+    char label[32];
+    char keyword[8];
+    char kind;
+    uint8_t width;
+};
+
+struct command_prompt {
+    char name[10];
+    char title[36];
+    uint32_t count;
+    struct prompt_parameter parameters[5];
+};
+
+static const struct command_prompt command_prompts[] = {
+    {"CRTLIB", "Create Library", 1, {{"Library", "", 'P', 10}}},
+    {"CRTPF", "Create Physical File", 4, {
+        {"File (library/name)", "", 'P', 21},
+        {"Fields (name:A10 qty:S5 ...)", "FIELDS", 'K', 39},
+        {"Key fields", "KEYFLD", 'K', 30},
+        {"Unique keys (*YES, *NO)", "UNIQUE", 'K', 4}}},
+    {"CRTLF", "Create Logical File", 4, {
+        {"Logical file (library/name)", "", 'P', 21},
+        {"Physical file", "PFILE", 'K', 21},
+        {"Key fields", "KEYFLD", 'K', 30},
+        {"Unique keys (*YES, *NO)", "UNIQUE", 'K', 4}}},
+    {"CRTDTAQ", "Create Data Queue", 3, {
+        {"Data queue (library/name)", "", 'P', 21},
+        {"Entry length", "MAXLEN", 'K', 5},
+        {"Key length (keyed queue)", "KEYLEN", 'K', 3}}},
+    {"SNDMSG", "Send a Message", 2, {
+        {"To user profile or *ALL", "TOUSR", 'K', 10},
+        {"Message text", "", 'P', 39}}},
+    {"CALL", "Call a Program", 2, {
+        {"Program", "", 'P', 10},
+        {"Parameters", "PARM", 'K', 39}}},
+    {"SBMJOB", "Submit a Job", 2, {
+        {"Program, or SCRIPT lib/name", "", 'P', 30},
+        {"Time limit in seconds", "TIMLMT", 'K', 4}}},
+    {"CRTBNDC", "Compile a C Program", 2, {
+        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
+    {"CRTBNDCBL", "Compile a COBOL Program", 2, {
+        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
+    {"CRTBNDRPG", "Compile an RPG Program", 2, {
+        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
+    {"CRTSQLCBL", "Compile COBOL with SQL", 2, {
+        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
+    {"CRTSQLRPG", "Compile RPG with SQL", 2, {
+        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
+    {"DSPPFM", "Display a File's Records", 1, {{"File (library/name)", "", 'P', 21}}},
+    {"DSPFFD", "Display a File's Fields", 1, {{"File (library/name)", "", 'P', 21}}},
+    {"SQL", "Run an SQL Statement", 1, {{"Statement", "", 'P', 39}}},
+};
+
+/* The prompt for the first word of `line`, or 0. */
+static const struct command_prompt *prompt_find(const char *line, uint32_t length)
+{
+    uint32_t start = 0;
+    while (start < length && line[start] == ' ') ++start;
+    uint32_t end = start;
+    while (end < length && line[end] != ' ') ++end;
+    for (uint32_t i = 0; i < sizeof(command_prompts) / sizeof(command_prompts[0]); ++i) {
+        const char *name = command_prompts[i].name;
+        uint32_t n = 0;
+        while (name[n] != '\0' && start + n < end && menu_upper(line[start + n]) == name[n]) ++n;
+        if (name[n] == '\0' && start + n == end) return &command_prompts[i];
+    }
+    return 0;
+}
+
+/* The prompt screen: 1 with the command put together, 0 if cancelled. */
+static int prompt_screen(const struct command_prompt *prompt, char *command, uint32_t capacity)
+{
+    static char values[5][40];
+    uint32_t rows[5], cols[5], widths[5], lengths[5];
+    for (uint32_t i = 0; i < prompt->count; ++i) {
+        rows[i] = 5U + 2U * i;
+        cols[i] = 36U;
+        widths[i] = prompt->parameters[i].width;
+        lengths[i] = 0;
+    }
+    for (;;) {
+        (void)menu_messages_waiting();
+        console_write_text("\x1b[2J\x1b[H");
+        menu_text_at(1U, 2U, prompt->name);
+        uint32_t title_length = 0;
+        while (prompt->title[title_length] != '\0') ++title_length;
+        screen_cursor(1U, 41U - title_length / 2U);
+        console_write_text("\x1b[1m");
+        console_write_text(prompt->title);
+        console_write_text("\x1b[0m");
+        menu_text_at(1U, 63U, "System: OPEN400I");
+        menu_text_at(3U, 2U, "Type choices, press Enter.");
+        for (uint32_t i = 0; i < prompt->count; ++i) {
+            menu_text_at(rows[i], 4U, prompt->parameters[i].label);
+            if (!tn5250_active()) {
+                screen_cursor(rows[i], cols[i]);
+                for (uint32_t n = 0; n < widths[i]; ++n) console_write_bytes("_", 1);
+            }
+        }
+        menu_text_at(22U, 2U, "F3=Exit   F12=Cancel   (HELP ");
+        console_write_text(prompt->name);
+        console_write_text(" on the command line explains it)");
+        if (menu_note[0] != '\0') {
+            menu_text_at(24U, 2U, menu_note);
+            menu_note[0] = '\0';
+        }
+        int read = work_read(rows, cols, widths, values, lengths, prompt->count);
+        if (read == SCREEN_F3 || read == SCREEN_F12) return 0;
+        if (read != SCREEN_ENTER) continue;
+        uint32_t n = 0;
+        for (uint32_t i = 0; prompt->name[i] != '\0' && n + 1U < capacity; ++i) command[n++] = prompt->name[i];
+        for (uint32_t i = 0; i < prompt->count; ++i) {
+            if (lengths[i] == 0) continue;
+            const struct prompt_parameter *p = &prompt->parameters[i];
+            if (n + 1U < capacity) command[n++] = ' ';
+            if (p->kind == 'K') {
+                for (uint32_t k = 0; p->keyword[k] != '\0' && n + 1U < capacity; ++k) command[n++] = p->keyword[k];
+                if (n + 1U < capacity) command[n++] = '(';
+            }
+            for (uint32_t k = 0; k < lengths[i] && n + 1U < capacity; ++k) command[n++] = values[i][k];
+            if (p->kind == 'K' && n + 1U < capacity) command[n++] = ')';
+        }
+        command[n] = '\0';
+        for (uint32_t i = 0; i < prompt->count; ++i) lengths[i] = 0;
+        return 1;
+    }
+}
+
 static int menu_run(char *command, uint32_t capacity)
 {
     if (work_capture_on) {
@@ -6297,7 +6439,7 @@ static int menu_run(char *command, uint32_t capacity)
         }
         menu_text_at(19U, 2U, "Selection or command");
         menu_text_at(20U, 2U, "===>");
-        menu_text_at(22U, 2U, "F3=Exit   F12=Cancel   Enter=Run");
+        menu_text_at(22U, 2U, "F3=Exit   F4=Prompt   F12=Cancel   Enter=Run");
         if (menu_note[0] != '\0') {
             menu_text_at(24U, 2U, menu_note);
             menu_note[0] = '\0';
@@ -6305,12 +6447,30 @@ static int menu_run(char *command, uint32_t capacity)
             menu_text_at(24U, 2U, "New messages are waiting: Messages menu, option 1.");
         }
         int read;
+        tn5250_prompt_key(1);
+        screen_prompt_key = 1;
         if (tn5250_active()) {
             read = tn5250_read_line(20U, 7U, 73U, menu_line, &menu_line_length);
         } else {
             screen_cursor(20U, 7U);
             console_write_bytes(menu_line, menu_line_length);
             read = screen_read_field(menu_line, 73U, &menu_line_length, 0);
+        }
+        tn5250_prompt_key(0);
+        screen_prompt_key = 0;
+        if (read == SCREEN_F4) {
+            const struct command_prompt *prompt = prompt_find(menu_line, menu_line_length);
+            if (prompt == 0) {
+                menu_set_note("Type a command name, then F4: CRTPF, CRTLF, CRTDTAQ, CALL, SQL, ...");
+                continue;
+            }
+            if (!prompt_screen(prompt, command, capacity)) continue;
+            menu_line_length = 0;
+            console_write_text("\x1b[2J\x1b[H> ");
+            console_write_text(command);
+            console_write_text("\n");
+            menu_pause = 1;
+            return 1;
         }
         if (read == SCREEN_F3 || (read == SCREEN_F12 && menu_depth == 0)) {
             menu_active = 0;
@@ -11071,6 +11231,61 @@ static void command_work_files(uint32_t user_id, const char *arguments,
     if (shown == 0) console_write_text("  (none: CRTPF or SQL CREATE TABLE makes one)\n");
 }
 
+/*
+ * WRKDTAQ [library] (2026-12-07): the data queues the profile can read,
+ * with their entries, entry length and key length. Work with Data Queues
+ * shows the list.
+ */
+static void command_work_data_queues(uint32_t user_id, const char *arguments,
+                                     uint8_t *objects, uint32_t capacity)
+{
+    char library[12];
+    uint32_t library_length = 0;
+    const char *p = arguments;
+    while (*p == ' ') ++p;
+    while (p[library_length] != '\0' && p[library_length] != ' ') {
+        if (library_length + 1U >= sizeof(library) - 1U) {
+            console_failure(OPEN400I_MSG_INPUT, "Usage: WRKDTAQ [library]\n");
+            return;
+        }
+        library[library_length] = menu_upper(p[library_length]);
+        ++library_length;
+    }
+    if (library_length != 0) library[library_length++] = '/';
+    int count = object_store_list_as(user_id, objects, capacity);
+    if (count < 0) {
+        console_failure(OPEN400I_MSG_STORAGE, "Object list failed.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Data queues you can read:\n");
+    console_write_text("  QUEUE                 ENTRIES  MAXLEN  KEYLEN\n");
+    uint32_t shown = 0;
+    for (int i = 0; i < count; ++i) {
+        const char *name = (const char *)(objects + (uint32_t)i * OPEN400I_OBJECT_LIST_ENTRY_BYTES);
+        uint32_t length = object_entry_length(objects, (uint32_t)i);
+        if (is_library_marker(name, length) || length < library_length) continue;
+        int match = 1;
+        for (uint32_t n = 0; n < library_length; ++n)
+            if (menu_upper(name[n]) != library[n]) match = 0;
+        if (!match) continue;
+        /* Only data queues load; other objects are skipped. */
+        if (data_queue_load_as(user_id, name, length) != 0) continue;
+        char padded[OPEN400I_OBJECT_NAME_BYTES + 1U];
+        for (uint32_t n = 0; n < length; ++n) padded[n] = name[n];
+        padded[length] = '\0';
+        console_write_text("  ");
+        console_write_padded(padded, 22);
+        console_write_u32_padded(data_queue_count(), 9);
+        console_write_u32_padded(data_queue_maxlen(), 8);
+        if (data_queue_keylen() != 0) console_write_u32(data_queue_keylen());
+        else console_write_text("-");
+        console_write_text("\n");
+        ++shown;
+    }
+    if (shown == 0) console_write_text("  (none: CRTDTAQ makes one)\n");
+}
+
 static void command_work_stream_files(uint32_t user_id)
 {
     static uint8_t list[STREAM_FILE_MAX_COUNT * STREAM_FILE_LIST_ENTRY_BYTES];
@@ -11809,7 +12024,7 @@ static int boot_menu_select_program(
             console_write_bytes("\n", 1);
         }
         static const char commands[] =
-            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
+            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
         console_write_bytes(commands, sizeof(commands) - 1U);
         console_write_bytes("Open400i> ", 10);
         (void)console_read_command(command, sizeof(command));
@@ -11850,6 +12065,7 @@ static int boot_menu_select_program(
                 "WRKFILE [library] lists physical and logical files with records and keys.\n"
                 "CRTDTAQ library/name MAXLEN(n) [KEYLEN(k)] makes a data queue; SNDDTAQ queue text,\n"
                 "  DSPDTAQ queue, CLRDTAQ queue (scripts take entries with RCVDTAQ).\n"
+                "WRKDTAQ [library] lists data queues with their entries and lengths.\n"
                 "WRKOBJ lists readable objects with owners; WRKJOBQ lists pending jobs.\n"
                 "CALL program [PARM(a 'b c')] runs a program now with up to 4 parameters.\n"
                 "  A program that is not in the catalog runs from its stream file NAME.PGM.\n"
@@ -11896,6 +12112,8 @@ static int boot_menu_select_program(
                 "Security administrators may also DLTOBJ, DLTLIB, or CHGOBJOWN any object,\n"
                 "  and WRKOBJ *ALL lists every object, including orphans.\n"
                 "HELP name shows only that command's help (HELP CRTPF).\n"
+                "On the menus' command line, a command name and F4 open a screen with\n"
+                "  a field for each of its parameters (MENU shows the menus).\n"
                 "SIGNOFF halts.\n";
             while (*help_topic == ' ') ++help_topic;
             if (*help_topic == '\0') {
@@ -12030,6 +12248,11 @@ static int boot_menu_select_program(
         arguments = command_argument(command, "DSPOBJ");
         if (arguments != 0) {
             command_display_object(user_id, arguments);
+            continue;
+        }
+        arguments = command_argument(command, "WRKDTAQ");
+        if (arguments != 0) {
+            command_work_data_queues(user_id, arguments, objects, sizeof(objects));
             continue;
         }
         arguments = command_argument(command, "WRKFILE");

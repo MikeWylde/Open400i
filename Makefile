@@ -2554,7 +2554,9 @@ pictures-5250: $(TARGET) $(USER_SAMPLE)
 # Files (option 5 displays a text file and refuses a binary one), HELP
 # LANGUAGES, a compile prompt, HELP for one command (and for an unknown
 # word). Then WRKFILE and
-# Work with Database Files (Database and SQL, option 7): options 8 and 6.
+# Work with Database Files (Database and SQL, option 7): options 8 and 6;
+# WRKDTAQ and Work with Data Queues (Libraries and objects, option 8);
+# F4 prompting on the menu command line (CRTDTAQ, an unknown name, F12).
 .PHONY: check-5250-programs
 check-5250-programs: $(TARGET) $(USER_SAMPLE)
 	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-5250pgm-test.img --program sample=$(USER_SAMPLE) \
@@ -2562,7 +2564,7 @@ check-5250-programs: $(TARGET) $(USER_SAMPLE)
 		--file try.txt=languages/try-languages.txt
 	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
 	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250pgm.log --serial-log $(BUILD)/qemu-5250pgm-serial.log --port $$PORT \
-		--timeout 200 --choices '1|learnme|learnme|10|1|5<TAB>5|<ENTER>|<ENTER>|<F12>|9|<ENTER>|3|<F3>|HELP FOO|HELP CRTLF|HELP wrkfile|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada 125)|ADDRCD SHOP/CUST VALUES(C0002 Linus 5)|CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME *DESCEND)|CRTPF SHOP/LOG RCDLEN(20)|CRTOBJ SHOP/NOTE hello|WRKFILE SHOP|WRKFILE NOPE|MENU|4|7|8<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|90' -- \
+		--timeout 200 --choices '1|learnme|learnme|10|1|5<TAB>5|<ENTER>|<ENTER>|<F12>|9|<ENTER>|3|<F3>|HELP FOO|HELP CRTLF|HELP wrkfile|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada 125)|ADDRCD SHOP/CUST VALUES(C0002 Linus 5)|CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME *DESCEND)|CRTPF SHOP/LOG RCDLEN(20)|CRTOBJ SHOP/NOTE hello|WRKFILE SHOP|WRKFILE NOPE|MENU|4|7|8<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|<F3>|CRTDTAQ SHOP/ORDQ MAXLEN(20)|CRTDTAQ SHOP/KEYQ MAXLEN(30) KEYLEN(4)|SNDDTAQ SHOP/ORDQ first|SNDDTAQ SHOP/ORDQ second|WRKDTAQ SHOP|MENU|1|8|5<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|crtdtaq<F4>|SHOP/PQ<TAB>16|<ENTER>|NOPE<F4>|SNDMSG<F4>|<F12>|90' -- \
 		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-5250pgm-test.img) -kernel $(TARGET)
 	@set -e; L=$(BUILD)/qemu-5250pgm.log; \
@@ -2588,6 +2590,18 @@ check-5250-programs: $(TARGET) $(USER_SAMPLE)
 	grep -aE "^      SHOP/CUSTNAME +LF +2 +NAME \*DESCEND, over SHOP/CUST$$" $$L; \
 	grep -aF "> DSPDBR SHOP/CUST" $$L; \
 	grep -aF "> DSPFFD SHOP/CUSTNAME" $$L; \
+	grep -aE "^  SHOP/KEYQ +0 +30 +4$$" $$L; \
+	grep -aE "^  SHOP/ORDQ +2 +20 +-$$" $$L; \
+	grep -aE "^ WRKDTAQ +Work with Data Queues +System: OPEN400I$$" $$L; \
+	grep -aF "> DSPDTAQ SHOP/ORDQ" $$L; \
+	grep -aE "^  2   second$$" $$L; \
+	grep -aF "> CLRDTAQ SHOP/KEYQ" $$L; \
+	grep -aF "F3=Exit   F4=Prompt   F12=Cancel   Enter=Run" $$L; \
+	grep -aE "^ CRTDTAQ +Create Data Queue +System: OPEN400I$$" $$L; \
+	grep -aE "^   Entry length$$" $$L; \
+	grep -aF "> CRTDTAQ SHOP/PQ MAXLEN(16)" $$L; \
+	grep -aF "Type a command name, then F4:" $$L; \
+	grep -aE "^ SNDMSG +Send a Message +System: OPEN400I$$" $$L; \
 	grep -aF "Boot halted by selection" $(BUILD)/qemu-5250pgm-serial.log; \
 	echo "Programs and Languages menu OK"
 

@@ -592,10 +592,16 @@ int tn5250_input_char(uint8_t *byte)
 /* Fields of the next tn5250_read_fields() call that are non-display. */
 static uint32_t hidden_mask;
 static int extra_keys;   /* F5, F6, F11 end a read (work-with screens) */
+static int prompt_keys;  /* F4 ends a read (the menus' command line) */
 
 void tn5250_extra_keys(int on)
 {
     extra_keys = on;
+}
+
+void tn5250_prompt_key(int on)
+{
+    prompt_keys = on;
 }
 
 void tn5250_hide_fields(uint32_t mask)
@@ -645,6 +651,7 @@ int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
         if (aid == 0x3CU) return -12;
         if (aid == 0x37U || aid == 0xF4U) return -7;
         if (aid == 0x38U || aid == 0xF5U) return -8;
+        if (prompt_keys && aid == 0x34U) return -4;
         if (extra_keys && aid == 0x35U) return -5;
         if (extra_keys && aid == 0x36U) return -6;
         if (extra_keys && aid == 0x3BU) return -11;

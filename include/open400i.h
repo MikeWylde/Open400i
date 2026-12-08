@@ -146,6 +146,7 @@ int tn5250_hint_masked(int masked);
 void tn5250_hide_fields(uint32_t mask);
 void tn5250_push_keys(const char *text, uint32_t length);
 void tn5250_extra_keys(int on);
+void tn5250_prompt_key(int on);
 void tn5250_set_message_light(int on);
 int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
                      uint32_t *length);
