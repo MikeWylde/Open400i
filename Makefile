@@ -53,6 +53,7 @@ OBJECT_READER = $(BUILD)/mi-object-reader.elf
 SYSTEM_PROBE = $(BUILD)/mi-system-probe.elf
 RECORD_READER = $(BUILD)/mi-record-reader.elf
 RECORD_IO = $(BUILD)/mi-record-io.elf
+SCREEN_FORM = $(BUILD)/mi-screen-form.elf
 RECORD_FIELDS = $(BUILD)/mi-record-fields.elf
 SHOW_PARMS = $(BUILD)/mi-show-parms.elf
 DTAQ_KEYED = $(BUILD)/mi-dtaq-keyed.elf
@@ -266,6 +267,13 @@ $(SHARED_PAGE_PROGRAM): $(BUILD)/mi-entry.o $(BUILD)/mi-dtaq-worker.o tests/mi_s
 	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-T,tests/mi_shared_page.ld \
 		-o $@ $(BUILD)/mi-entry.o $(BUILD)/mi-dtaq-worker.o
 
+$(BUILD)/mi-screen-form.o: apps/mi/screen_form.c include/open400i_abi.h | $(BUILD)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(SCREEN_FORM): $(BUILD)/mi-entry.o $(BUILD)/mi-screen-form.o apps/mi/user.ld
+	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-T,apps/mi/user.ld \
+		-o $@ $(BUILD)/mi-entry.o $(BUILD)/mi-screen-form.o
+
 $(BUILD)/mi-record-io.o: apps/mi/record_io.c include/open400i_abi.h | $(BUILD)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -386,9 +394,16 @@ $(QEMU_RUN_DISK): $(USER_PROGRAM_FILES) | $(BUILD)
 
 # Disks from before 2026-12-06 have 12 MiB; growing one to 64 MiB adds the
 # stream-file area (zeros read as an empty one) and keeps everything else.
+# The printer (2026-12-09): a second virtual terminal that writes to a file
+# (appending, so it keeps what earlier runs printed).
+PRINTER_FILE ?= $(BUILD)/printer.txt
+PRINTER_ARGS = -chardev file,id=printer,path=$(PRINTER_FILE),append=on \
+               -device spapr-vty,chardev=printer,reg=0x71000020
+
 run: $(TARGET) $(QEMU_RUN_DISK)
 	@python3 -c 'import os,sys; p=sys.argv[1]; n=256*1024*1024; s=os.path.getsize(p); (s<n) and (os.truncate(p,n), print("Grew", p, "to 256 MiB for stream files"))' $(QEMU_RUN_DISK)
-	$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(QEMU_RUN_DISK)) -kernel $(TARGET)
+	@echo "Printer output goes to $(PRINTER_FILE)."
+	$(QEMU) $(QEMU_ARGS) $(PRINTER_ARGS) $(call QEMU_STORAGE_ARGS,$(QEMU_RUN_DISK)) -kernel $(TARGET)
 
 # A disk for trying the compilers: OCC, COBOL, RPG and the SQL precompiler,
 # the examples, and try.txt (languages/try-languages.txt), which says what to
@@ -411,7 +426,7 @@ languages-disk: $(LANGUAGES_DISK_INPUTS)
 run-languages: $(LANGUAGES_DISK_INPUTS)
 	@[ -f $(LANGUAGES_DISK) ] || python3 tools/seed_qemu_disk.py $(LANGUAGES_DISK) $(LANGUAGES_DISK_ARGS)
 	@echo "Sign on, then: DSPSTMF try.txt"
-	$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(LANGUAGES_DISK)) -kernel $(TARGET)
+	$(QEMU) $(QEMU_ARGS) $(PRINTER_ARGS) $(call QEMU_STORAGE_ARGS,$(LANGUAGES_DISK)) -kernel $(TARGET)
 
 # The languages disk works as try.txt says: it lists the files and one
 # example in each language compiles and runs (on a copy, not your disk).
@@ -2236,7 +2251,7 @@ COBOL_EXAMPLES = languages/cobol/examples
 
 $(COBOL_FILES): $(BUILD)/occ-host languages/cobol/build_cobol.py languages/cobol/config_open400i.py \
 		languages/cobol/open400i_call.c languages/cobol/open400i_fileio.c \
-		languages/cobol/open400i_sql.c languages/sql/o4sql.h
+		languages/cobol/open400i_sql.c languages/cobol/open400i_screen.c languages/sql/o4sql.h
 	python3 languages/cobol/build_cobol.py $(BUILD)/occ-host $(BUILD) $(if $(TARBALLS),--tarballs $(TARBALLS))
 
 .PHONY: cobol
@@ -2436,9 +2451,10 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 		--file addtax.rpgle=$(RPG_DIR)/examples/addtax.rpgle \
 		--file taxlog.rpgle=$(RPG_DIR)/examples/taxlog.rpgle \
 		--file calltax.rpgle=$(RPG_DIR)/examples/calltax.rpgle \
+		--file dump.rpgle=$(RPG_DIR)/examples/dump.rpgle \
 		--file bad.rpgle=$(RPG_DIR)/tests/type_mismatch.rpgle
 	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-rpg.log --timeout 1500 --separator '|' \
-		--choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/STOCK FIELDS(ITEM:A6 QTY:S4 PRICE:S7 NOTE:A10) KEYFLD(ITEM)|CRTBNDRPG PGM(HELLO) SRCSTMF(hello.rpgle)|CALL HELLO|CRTBNDRPG PGM(INVOICE) SRCSTMF(invoice.rpgle)|CALL INVOICE|CRTBNDRPG PGM(STOCK) SRCSTMF(stock.rpgle)|CALL STOCK|DSPPFM DEMO/STOCK|CRTLIB SHOP|CRTPF SHOP/ORDERS FIELDS(ID:S4 CUST:A6 AMOUNT:S7) KEYFLD(CUST ID)|CRTLF SHOP/BYAMT PFILE(SHOP/ORDERS) KEYFLD(AMOUNT *DESCEND ID)|CRTPF SHOP/NOTES FIELDS(NOTE:A20)|CRTBNDRPG PGM(ORDERS) SRCSTMF(orders.rpgle)|CALL ORDERS|CRTBNDRPG PGM(GREET) SRCSTMF(greet.rpgle)|CALL GREET PARM(Ada 3)|CRTBNDRPG PGM(FEATURES) SRCSTMF(features.rpgle)|CALL FEATURES|CRTBNDRPG PGM(ASK) SRCSTMF(ask.rpgle)|CALL ASK|Ada|3|yes|yes|no|CRTBNDRPG PGM(LAYOUT) SRCSTMF(layout.rpgle)|CALL LAYOUT|CRTBNDRPG PGM(REPORT) SRCSTMF(report.rpgle)|CALL REPORT|CRTBNDRPG PGM(DATES) SRCSTMF(dates.rpgle)|CALL DATES|CRTBNDRPG PGM(ADDTAX) SRCSTMF(addtax.rpgle)|CRTBNDRPG PGM(TAXLOG) SRCSTMF(taxlog.rpgle)|CRTBNDRPG PGM(CALLTAX) SRCSTMF(calltax.rpgle)|CALL CALLTAX|CRTBNDRPG PGM(BAD) SRCSTMF(bad.rpgle)|0' -- \
+		--choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/STOCK FIELDS(ITEM:A6 QTY:S4 PRICE:S7 NOTE:A10) KEYFLD(ITEM)|CRTBNDRPG PGM(HELLO) SRCSTMF(hello.rpgle)|CALL HELLO|CRTBNDRPG PGM(INVOICE) SRCSTMF(invoice.rpgle)|CALL INVOICE|CRTBNDRPG PGM(STOCK) SRCSTMF(stock.rpgle)|CALL STOCK|DSPPFM DEMO/STOCK|CRTLIB SHOP|CRTPF SHOP/ORDERS FIELDS(ID:S4 CUST:A6 AMOUNT:S7) KEYFLD(CUST ID)|CRTLF SHOP/BYAMT PFILE(SHOP/ORDERS) KEYFLD(AMOUNT *DESCEND ID)|CRTPF SHOP/NOTES FIELDS(NOTE:A20)|CRTBNDRPG PGM(ORDERS) SRCSTMF(orders.rpgle)|CALL ORDERS|CRTBNDRPG PGM(GREET) SRCSTMF(greet.rpgle)|CALL GREET PARM(Ada 3)|CRTBNDRPG PGM(FEATURES) SRCSTMF(features.rpgle)|CALL FEATURES|CRTBNDRPG PGM(ASK) SRCSTMF(ask.rpgle)|CALL ASK|Ada|3|yes|yes|no|CRTBNDRPG PGM(LAYOUT) SRCSTMF(layout.rpgle)|CALL LAYOUT|CRTBNDRPG PGM(REPORT) SRCSTMF(report.rpgle)|CALL REPORT|CRTBNDRPG PGM(DATES) SRCSTMF(dates.rpgle)|CALL DATES|CRTBNDRPG PGM(ADDTAX) SRCSTMF(addtax.rpgle)|CRTBNDRPG PGM(TAXLOG) SRCSTMF(taxlog.rpgle)|CRTBNDRPG PGM(CALLTAX) SRCSTMF(calltax.rpgle)|CALL CALLTAX|CRTBNDRPG PGM(DUMP) SRCSTMF(dump.rpgle)|CALL DUMP|CRTBNDRPG PGM(BAD) SRCSTMF(bad.rpgle)|0' -- \
 		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-rpg-test.img) -kernel $(TARGET)
 	@set -e; L=$(BUILD)/qemu-rpg.log; \
 	grep -aF "Compiling hello.rpgle into program HELLO, step 1 of 2" $$L; \
@@ -2459,6 +2475,10 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 	grep -aE "BOLT.*0100.*sold 20" $$L; \
 	test "$$(grep -a "^DSPLY  ADA order" $$L | tr -d '\r' | tr '\n' '|')" = "DSPLY  ADA order 1: 1500|DSPLY  ADA order 3: 990|DSPLY  ADA order 5: 40|"; \
 	grep -aF "DSPLY  ADA has orders" $$L; \
+	grep -aF "Dump of program DUMP (DUMP at line 16):" $$L; \
+	grep -aE "^  BALANCE +100\.25.?$$" $$L; \
+	grep -aE "^  COUNTS\(2\) +7.?$$" $$L; \
+	grep -aF "Dump of program ADDTAX (error at line 26):" $$L; \
 	grep -aF "DSPLY  No ADAM; next: BOB 2" $$L; \
 	grep -aF "DSPLY  Last ADA order: 5" $$L; \
 	grep -aF "DSPLY  BOB order 2 now 300" $$L; \
@@ -2498,7 +2518,7 @@ check-rpg: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
 	grep -aF "DSPLY  Not called: RPG0211" $$L; \
 	grep -aF "TOTAL is a number; use %DEC() or %INT()" $$L; \
 	grep -aF "RPG compile failed in rpgc" $$L; \
-	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 37; \
+	test "$$(grep -ac "exit status: 0x00000000" $$L)" -eq 40; \
 	grep -aF "Timer interrupt OK" $$L; \
 	echo "RPG compiled and ran inside Open400i"
 
@@ -2556,7 +2576,152 @@ pictures-5250: $(TARGET) $(USER_SAMPLE)
 # word). Then WRKFILE and
 # Work with Database Files (Database and SQL, option 7): options 8 and 6;
 # WRKDTAQ and Work with Data Queues (Libraries and objects, option 8);
-# F4 prompting on the menu command line (CRTDTAQ, an unknown name, F12).
+# F4 prompting on the menu command line (CRTDTAQ, an unknown name, F12);
+# F1 help on a menu, for a command name, for an option, on a list; F9
+# retrieves earlier commands, newest first, and starts over after the oldest.
+# Spooled output (2026-12-08): OUTPUT(*PRINT) on DSPPFM, HELP and (from a
+# menu's command line) WRKLIB writes spooled files; a command that cannot be
+# spooled is refused; WRKSPLF, DSPSPLF, CPYSPLF, DLTSPLF; Work with Spooled
+# Files (Jobs and job logs, option 7) displays one and deletes one; CALL with
+# OUTPUT(*PRINT) spools only the program's own output.
+.PHONY: check-spool
+check-spool: $(TARGET) $(USER_SAMPLE)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-spool-test.img --program sample=$(USER_SAMPLE)
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250spool.log --serial-log $(BUILD)/qemu-5250spool-serial.log --port $$PORT \
+		--timeout 200 --choices '1|learnme|learnme|<F3>|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada)|DSPPFM SHOP/CUST OUTPUT(*PRINT)|HELP CRTPF output(*print)|CRTLIB X OUTPUT(*PRINT)|WRKSPLF|DSPSPLF 1|CPYSPLF 2 TOSTMF(help.txt)|DSPSTMF help.txt|DLTSPLF 9|DSPSPLF|PRTSPLF 1|STRPRTWTR|MENU|WRKLIB OUTPUT(*PRINT)|<ENTER>|2|7|5<TAB><TAB>4|<ENTER>|<ENTER>|<F12>|<F12>|CALL SAMPLE OUTPUT(*PRINT)|<ENTER>|DSPSPLF 3|<ENTER>|90' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-spool-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250spool.log; S=$(BUILD)/qemu-5250spool-serial.log; \
+	grep -aF "Spooled file 1 written: 3 line(s) of DSPPFM SHOP/CUST." $$S; \
+	grep -aF "Spooled file 2 written: 7 line(s) of HELP CRTPF." $$S; \
+	grep -aF "OUTPUT(*PRINT) goes with DSP... and WRK... commands, HELP, SQL and CALL." $$S; \
+	grep -aE "^  1       3      [0-9]+ +DSPPFM SHOP/CUST.?$$" $$S; \
+	grep -aE "^  2       7      [0-9]+ +HELP CRTPF.?$$" $$S; \
+	grep -aF "Spooled file 1:" $$S; \
+	grep -aE "^  1     C0001Ada" $$S; \
+	grep -aF "Spooled file 2 copied to help.txt." $$S; \
+	grep -aE "^Output of: HELP CRTPF.?$$" $$S; \
+	grep -aF "No such spooled file; WRKSPLF lists yours." $$S; \
+	grep -aF "Usage: DSPSPLF number (WRKSPLF lists them)" $$S; \
+	test "$$(grep -acF "No printer: start QEMU with one (make run does; see HELP PRTSPLF)." $$S)" -ge 2; \
+	grep -aF "Printer: none." $$S; \
+	grep -aE "^Spooled file 3 written: [0-9]+ line\(s\) of WRKLIB\.$$" $$L; \
+	grep -aE "^ +7\. Work with spooled output$$" $$L; \
+	grep -aE "^ WRKSPLF +Work with Spooled Files +System: OPEN400I$$" $$L; \
+	grep -aF "> DSPSPLF 1" $$L; \
+	grep -aF "> DLTSPLF 3" $$L; \
+	grep -aF "1 spooled file(s) deleted." $$L; \
+	grep -aF "Spooled file 3 written: 2 line(s) of CALL SAMPLE." $$L; \
+	grep -aE "^Output of: CALL SAMPLE$$" $$L; \
+	grep -aA2 "^Output of: CALL SAMPLE$$" $$L | grep -aE "^Hello from an Open400i program$$"; \
+	grep -aF "Boot halted by selection" $$S; \
+	echo "Spooled output OK"
+
+# Printing (2026-12-09), with QEMU's second virtual terminal writing to
+# build/qemu-print.txt: PRTSPLF, the writer (STRPRTWTR prints a new spooled
+# file by itself, ENDPRTWTR stops that) and option 6 on Work with Spooled
+# Files. Each printed file starts with a heading and ends with a form feed.
+.PHONY: check-print
+check-print: PRINTER_FILE = $(BUILD)/qemu-print.txt
+check-print: $(TARGET) $(USER_SAMPLE)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-print-test.img --program sample=$(USER_SAMPLE)
+	@rm -f $(BUILD)/qemu-print.txt
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250print.log --serial-log $(BUILD)/qemu-5250print-serial.log --port $$PORT \
+		--timeout 200 --choices '1|learnme|learnme|<F3>|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada)|DSPPFM SHOP/CUST OUTPUT(*PRINT)|PRTSPLF 1|PRTSPLF 7|STRPRTWTR|WRKSPLF|HELP PRTSPLF OUTPUT(*PRINT)|ENDPRTWTR|HELP CRTLIB OUTPUT(*PRINT)|MENU|2|7|<TAB><TAB>6|<ENTER>|<F12>|<F12>|90' -- \
+		$(QEMU) $(QEMU_ARGS) $(PRINTER_ARGS) \
+		-nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-print-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250print.log; S=$(BUILD)/qemu-5250print-serial.log; P=$(BUILD)/qemu-print.txt; \
+	grep -aF "Spooled file 1 printed." $$S; \
+	grep -aF "No such spooled file; WRKSPLF lists yours." $$S; \
+	grep -aF "Printer writer started: new spooled files print by themselves." $$S; \
+	grep -aF "Printer: writer started." $$S; \
+	grep -aF "Spooled file 2 printed." $$S; \
+	grep -aF "Printer writer ended; PRTSPLF n still prints one." $$S; \
+	grep -aE "^ WRKSPLF +Work with Spooled Files +System: OPEN400I$$" $$L; \
+	grep -aF "4=Delete   5=Display   6=Print" $$L; \
+	grep -aF "> PRTSPLF 3" $$L; \
+	grep -aF "Spooled file 3 printed." $$L; \
+	test "$$(grep -acE "^.?Open400i spooled file [123]$$" $$P)" -eq 3; \
+	grep -aE "^Output of: DSPPFM SHOP/CUST$$" $$P; \
+	grep -aE "^  1     C0001Ada" $$P; \
+	grep -aE "^Output of: HELP PRTSPLF$$" $$P; \
+	grep -aE "^Output of: HELP CRTLIB$$" $$P; \
+	test "$$(tr -cd '\f' < $$P | wc -c)" -eq 3; \
+	grep -aF "Boot halted by selection" $$S; \
+	echo "Printing OK"
+
+# A program's own screen (2026-12-09): apps/mi/screen_form.c shows the
+# display file DEMO/ORDSCR through MI call 32 on a 5250 session: an empty
+# quantity gets a message, Enter with both values shows "Order taken",
+# F3 ends the program, which reports what it took.
+.PHONY: check-program-screen
+check-program-screen: $(TARGET) $(SCREEN_FORM)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-pgmscr-test.img --program form=$(SCREEN_FORM)
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250pgmscr.log --serial-log $(BUILD)/qemu-5250pgmscr-serial.log --port $$PORT \
+		--timeout 200 --choices '1|learnme|learnme|<F3>|CRTLIB DEMO|CRTOBJ DEMO/ORDSCR TEXT 1 30 '\''Order Entry'\'' HI;TEXT 3 2 Item:|ADDLINE DEMO/ORDSCR IN ITEM 3 10 A8 UL;TEXT 4 2 Qty:|ADDLINE DEMO/ORDSCR IN QTY 4 10 S4 UL|ADDLINE DEMO/ORDSCR OUT MSG 6 2 A32|ADDLINE DEMO/ORDSCR TEXT 23 2 '\''F3=Exit  Enter=Order'\''|CALL FORM|BOLT<TAB>|BOLT<TAB>12|<F3>|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pgmscr-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250pgmscr.log; S=$(BUILD)/qemu-5250pgmscr-serial.log; \
+	grep -aE "^ +Order Entry$$" $$L; \
+	grep -aF "fields [(3, 10, 8, 36), (4, 10, 4, 36)]" $$L; \
+	grep -aF "Type an item and a quantity." $$L; \
+	grep -aF "Item and quantity are needed." $$L; \
+	grep -aF "Order taken: BOLT" $$L; \
+	grep -aF "Orders taken: 1, last item BOLT, quantity 12" $$S; \
+	grep -aF "Job 1 exit status: 0x00000000" $$S; \
+	grep -aF "Boot halted by selection" $$S; \
+	echo "Program screen OK"
+
+# RPG EXFMT (2026-12-09): DCL-F ... WORKSTN makes the display file's fields
+# variables, CRTBNDRPG compiles languages/rpg/examples/ordscr.rpgle inside
+# Open400i and CALL shows the order-entry screen over 5250 (MI call 32).
+.PHONY: check-rpg-screen
+check-rpg-screen: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-rpgscr-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(RPG_FILES)) --file ordscr.rpgle=$(RPG_DIR)/examples/ordscr.rpgle
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250rpgscr.log --serial-log $(BUILD)/qemu-5250rpgscr-serial.log --port $$PORT \
+		--timeout 600 --choices '1|learnme|learnme|<F3>|CRTLIB DEMO|CRTOBJ DEMO/ORDSCR TEXT 1 30 '\''Order Entry'\'' HI;TEXT 3 2 Item:|ADDLINE DEMO/ORDSCR IN ITEM 3 10 A8 UL;TEXT 4 2 Qty:|ADDLINE DEMO/ORDSCR IN QTY 4 10 S4 UL|ADDLINE DEMO/ORDSCR OUT MSG 6 2 A32|ADDLINE DEMO/ORDSCR TEXT 23 2 '\''F3=Exit  Enter=Order'\''|CRTBNDRPG PGM(ORDSCR) SRCSTMF(ordscr.rpgle)|CALL ORDSCR|BOLT<TAB>|BOLT<TAB>12|NUT<TAB>5|<F3>|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-rpgscr-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250rpgscr.log; S=$(BUILD)/qemu-5250rpgscr-serial.log; \
+	grep -aE "^ +Order Entry$$" $$L; \
+	grep -aF "fields [(3, 10, 8, 36), (4, 10, 4, 36)]" $$L; \
+	grep -aF "Type an item and a quantity." $$L; \
+	grep -aF "Item and quantity are needed." $$L; \
+	grep -aF "Order taken: BOLT" $$L; \
+	grep -aF "Order taken: NUT" $$L; \
+	grep -aF "DSPLY  Orders: 2, items: 17" $$S; \
+	grep -aF "Boot halted by selection" $$S; \
+	echo "RPG screen OK"
+
+# COBOL screens (2026-12-09): CALL "O4SCREEN" (languages/cobol/
+# open400i_screen.c, MI call 32) shows DEMO/ORDSCR from
+# languages/cobol/examples/ordscr.cob, compiled with CRTBNDCBL, over 5250.
+.PHONY: check-cobol-screen
+check-cobol-screen: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-cobscr-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(COBOL_FILES)) --file ordscr.cob=$(COBOL_EXAMPLES)/ordscr.cob
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250cobscr.log --serial-log $(BUILD)/qemu-5250cobscr-serial.log --port $$PORT \
+		--timeout 900 --choices '1|learnme|learnme|<F3>|CRTLIB DEMO|CRTOBJ DEMO/ORDSCR TEXT 1 30 '\''Order Entry'\'' HI;TEXT 3 2 Item:|ADDLINE DEMO/ORDSCR IN ITEM 3 10 A8 UL;TEXT 4 2 Qty:|ADDLINE DEMO/ORDSCR IN QTY 4 10 S4 UL|ADDLINE DEMO/ORDSCR OUT MSG 6 2 A32|ADDLINE DEMO/ORDSCR TEXT 23 2 '\''F3=Exit  Enter=Order'\''|CRTBNDCBL PGM(ORDSCR) SRCSTMF(ordscr.cob)|CALL ORDSCR|BOLT<TAB>|BOLT<TAB>12|NUT<TAB>5|<F3>|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-cobscr-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250cobscr.log; S=$(BUILD)/qemu-5250cobscr-serial.log; \
+	grep -aE "^ +Order Entry$$" $$L; \
+	grep -aF "fields [(3, 10, 8, 36), (4, 10, 4, 36)]" $$L; \
+	grep -aF "Type an item and a quantity." $$L; \
+	grep -aF "Item and quantity are needed." $$L; \
+	grep -aF "Order taken: BOLT" $$L; \
+	grep -aF "Order taken: NUT" $$L; \
+	grep -aF "Orders: 002, items: 17" $$S; \
+	grep -aF "Boot halted by selection" $$S; \
+	echo "COBOL screen OK"
+
 .PHONY: check-5250-programs
 check-5250-programs: $(TARGET) $(USER_SAMPLE)
 	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-5250pgm-test.img --program sample=$(USER_SAMPLE) \
@@ -2564,7 +2729,7 @@ check-5250-programs: $(TARGET) $(USER_SAMPLE)
 		--file try.txt=languages/try-languages.txt
 	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
 	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250pgm.log --serial-log $(BUILD)/qemu-5250pgm-serial.log --port $$PORT \
-		--timeout 200 --choices '1|learnme|learnme|10|1|5<TAB>5|<ENTER>|<ENTER>|<F12>|9|<ENTER>|3|<F3>|HELP FOO|HELP CRTLF|HELP wrkfile|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada 125)|ADDRCD SHOP/CUST VALUES(C0002 Linus 5)|CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME *DESCEND)|CRTPF SHOP/LOG RCDLEN(20)|CRTOBJ SHOP/NOTE hello|WRKFILE SHOP|WRKFILE NOPE|MENU|4|7|8<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|<F3>|CRTDTAQ SHOP/ORDQ MAXLEN(20)|CRTDTAQ SHOP/KEYQ MAXLEN(30) KEYLEN(4)|SNDDTAQ SHOP/ORDQ first|SNDDTAQ SHOP/ORDQ second|WRKDTAQ SHOP|MENU|1|8|5<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|crtdtaq<F4>|SHOP/PQ<TAB>16|<ENTER>|NOPE<F4>|SNDMSG<F4>|<F12>|90' -- \
+		--timeout 200 --choices '1|learnme|learnme|10|1|5<TAB>5|<ENTER>|<ENTER>|<F12>|9|<ENTER>|3|<F3>|HELP FOO|HELP CRTLF|HELP wrkfile|CRTLIB SHOP|CRTPF SHOP/CUST FIELDS(ID:A5 NAME:A12 BAL:S7) KEYFLD(ID)|ADDRCD SHOP/CUST VALUES(C0001 Ada 125)|ADDRCD SHOP/CUST VALUES(C0002 Linus 5)|CRTLF SHOP/CUSTNAME PFILE(SHOP/CUST) KEYFLD(NAME *DESCEND)|CRTPF SHOP/LOG RCDLEN(20)|CRTOBJ SHOP/NOTE hello|WRKFILE SHOP|WRKFILE NOPE|MENU|4|7|8<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|<F3>|CRTDTAQ SHOP/ORDQ MAXLEN(20)|CRTDTAQ SHOP/KEYQ MAXLEN(30) KEYLEN(4)|SNDDTAQ SHOP/ORDQ first|SNDDTAQ SHOP/ORDQ second|WRKDTAQ SHOP|MENU|1|8|5<TAB>6|<ENTER>|<ENTER>|<F12>|<F12>|crtdtaq<F4>|SHOP/PQ<TAB>16|<ENTER>|NOPE<F4>|SNDMSG<F4>|<F12>|crtlf<F1>|<ENTER>|<F1>|<ENTER>|4<F1>|<ENTER>|1|1|<F1>|<ENTER>|<F12>|<F12>|<F9>|DSPTIME|<ENTER>|HELP CRTLIB|<ENTER>|<F9>|<F9>|<ENTER>|<ENTER>|90' -- \
 		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-5250pgm-test.img) -kernel $(TARGET)
 	@set -e; L=$(BUILD)/qemu-5250pgm.log; \
@@ -2596,12 +2761,25 @@ check-5250-programs: $(TARGET) $(USER_SAMPLE)
 	grep -aF "> DSPDTAQ SHOP/ORDQ" $$L; \
 	grep -aE "^  2   second$$" $$L; \
 	grep -aF "> CLRDTAQ SHOP/KEYQ" $$L; \
-	grep -aF "F3=Exit   F4=Prompt   F12=Cancel   Enter=Run" $$L; \
+	grep -aF "F4=Prompt   F9=Retrieve   F12=Cancel   Enter=Run" $$L; \
 	grep -aE "^ CRTDTAQ +Create Data Queue +System: OPEN400I$$" $$L; \
 	grep -aE "^   Entry length$$" $$L; \
 	grep -aF "> CRTDTAQ SHOP/PQ MAXLEN(16)" $$L; \
 	grep -aF "Type a command name, then F4:" $$L; \
 	grep -aE "^ SNDMSG +Send a Message +System: OPEN400I$$" $$L; \
+	grep -aF "F1=Help   F3=Exit   F4=Prompt   F9=Retrieve   F12=Cancel   Enter=Run" $$L; \
+	grep -aE "^Help: Open400i Main Menu$$" $$L; \
+	grep -aE "^  10\. Programs and languages +menu PROGRAMS$$" $$L; \
+	grep -aF "> HELP crtlf" $$L; \
+	grep -aE "^Help: Database and SQL$$" $$L; \
+	grep -aE "^   7\. Work with database files +list, as WRKFILE$$" $$L; \
+	grep -aF "F1=Help   F3=Exit   F5=Refresh   F7/F8=Page   F12=Cancel" $$L; \
+	grep -aE "^Help: Work with Libraries$$" $$L; \
+	grep -aE "^  4  runs DLTLIB name$$" $$L; \
+	grep -aE "^ ===> CRTDTAQ SHOP/PQ MAXLEN\(16\)$$" $$L; \
+	grep -aE "^ ===> DSPTIME$$" $$L; \
+	grep -aE '^ ===> HELP CRTLIB$$' $$L; \
+	test "$$(grep -acF '> DSPTIME' $$L)" -ge 2; \
 	grep -aF "Boot halted by selection" $(BUILD)/qemu-5250pgm-serial.log; \
 	echo "Programs and Languages menu OK"
 
@@ -2918,6 +3096,7 @@ release: $(TARGET) $(USER_PROGRAM_FILES)
 		'cd "$$(dirname "$$0")"' \
 		'exec qemu-system-ppc64 -M pseries -cpu power8 -m 512M -nographic \' \
 		'  -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250 \' \
+		'  -chardev file,id=printer,path=printer.txt,append=on -device spapr-vty,chardev=printer,reg=0x71000020 \' \
 		'  -drive file=open400i-disk.img,if=scsi,format=raw -kernel open400i.elf "$$@"' \
 		> $(RELEASE_DIR)/run.sh
 	@chmod 755 $(RELEASE_DIR)/run.sh

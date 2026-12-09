@@ -191,6 +191,9 @@ void *cob_open400i_program(const char *name)
     extern void *cob_open400i_sql_entry(const char *);
     void *sql = cob_open400i_sql_entry(name); /* CALL "O4SQL": embedded SQL */
     if (sql) return sql;
+    extern void *cob_open400i_screen_entry(const char *);
+    void *screen = cob_open400i_screen_entry(name); /* CALL "O4SCREEN": a display file */
+    if (screen) return screen;
     for (; name[n]; ++n) {
         char c = name[n];
         if (n >= 10) return NULL;

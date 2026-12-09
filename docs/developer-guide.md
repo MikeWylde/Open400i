@@ -21,6 +21,10 @@ the [supported QEMU settings](qemu-settings.md), the
 [known differences from IBM i](differences-from-ibm-i.md), the
 [release process](release.md) (`make release`,
 `make check-reproducible`) and a [security review](security-review.md).
+Release 0.8.0 adds the compilers that run inside Open400i (C, COBOL, RPG
+and embedded SQL), keyed record files shared by them, help, spooled output
+and printing, and screens for programs: MI call 32, RPG `EXFMT` and COBOL
+`CALL "O4SCREEN"`.
 For continuation in another coding assistant, see the
 [Claude handoff](claude-handoff.md).
 
@@ -82,7 +86,7 @@ from before 2026-12-06 simply has no stream files).
 Expected kernel lines include:
 
 ```text
-Open400i 0.6.0 booted on QEMU pseries
+Open400i 0.8.0 booted on QEMU pseries
 FDT found
 RAM map found
 Timebase: 512000000 Hz
@@ -153,6 +157,18 @@ driver fail one write and checks that the system carries on. If another QEMU pro
 the default test image open, select a separate image with
 `make check-boot QEMU_TEST_DISK=/tmp/open400i-test-disk.img`.
 
+### The printer
+
+`make run`, `make run-languages` and the release's `run.sh` give QEMU a
+second pSeries virtual terminal at address 0x71000020, connected to a file:
+`build/printer.txt` (or `printer.txt` in a release folder), appended to on
+each start. `PRTSPLF`, the printer writer (`STRPRTWTR`) and option 6 on Work
+with Spooled Files send text there, each spooled file after a heading line
+and followed by a form feed. Set `PRINTER_FILE=...` on `make run` for
+another file. Without that terminal the commands answer "No printer".
+`make check-spool` covers spooled files without a printer and
+`make check-print` with one.
+
 ## First MI program artifact
 
 The Open400i syscall register contract and its freestanding example are in
@@ -188,6 +204,11 @@ compilers inside Open400i, build them once and boot the languages disk:
 make cobol rpg sql        # cobol downloads GnuCOBOL 3.2 and GMP 6.3.0
 make run-languages
 ```
+
+`make cobol` first checks for the cross compiler, its binutils, `m4` (GMP's
+configure needs it) and `make`, and names the packages to install if one
+is missing. When a configure or make step fails, it prints the end of that
+step's log.
 
 `build/open400i-languages.img` holds OCC, COBOL (COBC.PGM, libcob, libgmp),
 RPG (RPGC.PGM, librpg), SQLPRE.PGM, the examples of languages/c, cobol, rpg

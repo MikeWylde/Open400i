@@ -1,0 +1,19 @@
+Dump of program DUMP (DUMP at line 13):
+  CUSTOMER       'Ada'
+  BALANCE        125.50
+  NOTE           'first order'
+  COUNTS(1)      4
+  COUNTS(2)      7
+  COUNTS(3)      0
+  DONE           '0'
+  Indicators on: 12
+Dump of program DUMP (DUMP at line 16):
+  CUSTOMER       'Ada'
+  BALANCE        100.25
+  NOTE           'first order'
+  COUNTS(1)      4
+  COUNTS(2)      7
+  COUNTS(3)      0
+  DONE           '1'
+  Indicators on: 12
+DSPLY  Balance now 100.25

@@ -1,0 +1,7 @@
+TEXT 1 30 'Order Entry' HI
+TEXT 3 2 Item:
+IN ITEM 3 10 A8 UL
+TEXT 4 2 Qty:
+IN QTY 4 10 S4 UL
+OUT MSG 6 2 A32
+TEXT 23 2 'F3=Exit  Enter=Order'

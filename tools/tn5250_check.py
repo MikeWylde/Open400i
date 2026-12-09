@@ -10,8 +10,8 @@ asks for input (Read MDT Fields) with the next response:
   text            typed into the field holding the cursor, then Enter
   a<TAB>b<TAB>c   typed into the screen's input fields in order, then Enter
                   (an empty part leaves that field unchanged)
-  <ENTER> <F3> <F4> <F5> <F6> <F7> <F8> <F11> <F12> <PAGEDOWN>   that key alone
-  text<F4>        typed into the field holding the cursor, then F4
+  <ENTER> <F1> <F3> <F4> <F9> <F5> <F6> <F7> <F8> <F11> <F12> <PAGEDOWN>   that key alone
+  text<F4>        typed into the field holding the cursor, then F4 (text<F1>: F1)
 
 Each screen is written to the log as 24 lines (27 after a Clear Unit
 Alternate, with --terminal-type IBM-3477-FC) between "--- screen N ---"
@@ -46,7 +46,7 @@ command = args.command[1:] if args.command[:1] == ["--"] else args.command
 choices = args.choices.split(args.separator)
 
 IAC, DONT, DO, WONT, WILL, SB, SE, EOR = 255, 254, 253, 252, 251, 250, 240, 239
-AIDS = {"<ENTER>": 0xF1, "<F3>": 0x33, "<F4>": 0x34, "<F5>": 0x35, "<F6>": 0x36, "<F11>": 0x3B, "<F7>": 0x37, "<F8>": 0x38, "<F12>": 0x3C,
+AIDS = {"<ENTER>": 0xF1, "<F1>": 0x31, "<F3>": 0x33, "<F9>": 0x39, "<F4>": 0x34, "<F5>": 0x35, "<F6>": 0x36, "<F11>": 0x3B, "<F7>": 0x37, "<F8>": 0x38, "<F12>": 0x3C,
         "<PAGEDOWN>": 0xF5, "<PAGEUP>": 0xF4}
 
 
@@ -199,6 +199,8 @@ def answer(screen: Screen, choice: str) -> bytes:
     aid = 0xF1
     if choice.endswith("<F4>"):  # text<F4>: the text, then F4 instead of Enter
         choice, aid = choice[:-4], AIDS["<F4>"]
+    elif choice.endswith("<F1>"):  # text<F1>: the text, then F1 (help)
+        choice, aid = choice[:-4], AIDS["<F1>"]
     parts = choice.split("<TAB>")
     if len(parts) == 1:
         target = [f for f in screen.fields if (f[0], f[1]) <= screen.cursor] or screen.fields

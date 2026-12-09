@@ -870,7 +870,9 @@ int open400i_syscall_dispatch(struct user_syscall_frame *frame)
                 ((const uint8_t *)address)[i];
         user_job_output_length += captured;
         if (captured < length) user_job_output_truncated = 1;
+        console_from_program = 1; /* CALL ... OUTPUT(*PRINT) spools only this */
         console_write_bytes((const char *)address, length);
+        console_from_program = 0;
         frame->gpr[3] = length;
         return 0;
     }
@@ -1193,6 +1195,36 @@ int open400i_syscall_dispatch(struct user_syscall_frame *frame)
         char *out = (char *)user_to_kernel(buffer);
         for (uint32_t i = 0; i < length; ++i) out[i] = user_parameters[index][i];
         frame->gpr[3] = length;
+        return 0;
+    }
+    if (number == OPEN400I_SYS_SCREEN) {
+        char name[OPEN400I_OBJECT_NAME_BYTES] = {0};
+        uint64_t name_length = frame->gpr[4];
+        uint64_t fields = frame->gpr[5], length = frame->gpr[6], capacity = frame->gpr[7];
+        if (name_length == 0 || name_length >= sizeof(name) || capacity > 4096U ||
+            length > capacity) {
+            frame->gpr[3] = (uint64_t)-22;
+            return 0;
+        }
+        if (!user_range_accessible(frame->gpr[3], name_length, 0) ||
+            !in_guest_ram(user_to_kernel(frame->gpr[3]), name_length) ||
+            (capacity != 0 && (!user_range_accessible(fields, capacity, 1) ||
+                               !in_guest_ram(user_to_kernel(fields), capacity)))) {
+            frame->gpr[3] = (uint64_t)-14; /* EFAULT */
+            return 0;
+        }
+        const char *from = (const char *)user_to_kernel(frame->gpr[3]);
+        for (uint64_t i = 0; i < name_length; ++i) name[i] = from[i];
+        static char values[4096];
+        char *user_values = (char *)user_to_kernel(fields);
+        for (uint64_t i = 0; i < length; ++i) values[i] = user_values[i];
+        int result = program_screen(current_job_user_id, name, (uint32_t)name_length,
+                                    values, (uint32_t)length, (uint32_t)capacity);
+        if (result >= 0) {
+            uint32_t out = (uint32_t)result >> 16;
+            for (uint32_t i = 0; i < out; ++i) user_values[i] = values[i];
+        }
+        frame->gpr[3] = (uint64_t)(int64_t)result;
         return 0;
     }
     if (number == OPEN400I_SYS_INPUT) {

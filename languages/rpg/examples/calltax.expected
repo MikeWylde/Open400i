@@ -3,6 +3,11 @@ DSPLY  Zone A: 120.00 at 20.00%
 DSPLY  TAXLOG: zone B at 9.50%
 DSPLY  Zone B: 274.30 at 9.50%
 RPG0102 ADDTAX: division by zero (statement at line 26)
+Dump of program ADDTAX (error at line 26):
+  ZERO           0
+  AMOUNT         274.30
+  ZONE           '?'
+  RATE           9.50
 Program ADDTAX ended because of the error.
 DSPLY  ADDTAX failed: RPG0202, total still 274.30
 DSPLY  Not called: RPG0211

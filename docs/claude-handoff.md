@@ -310,6 +310,68 @@ library; not an interpreter.
   CRTLIB, CRTPF, CRTLF, CRTDTAQ, SNDMSG, CALL, SBMJOB, CRTBNDC, CRTBNDCBL,
   CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, DSPPFM, DSPFFD, SQL. tn5250_check.py
   answers "text<F4>". Covered in check-5250-programs.
+- F1 help (2026-12-08): F1 (5250 AID 0x31, result -1; ANSI ESC O P or
+  ESC [11~) on a menu shows menu_help (each option and what it opens or
+  runs); a command name or option number on the command line runs
+  HELP name; an option that opens a menu shows that menu's help. F1 on a
+  work-with screen shows work_help (the command behind each option).
+  tn5250_check.py answers "<F1>" and "text<F1>". Covered in
+  check-5250-programs.
+- Program screens (2026-12-09): MI call 32 SCREEN (user.c copies name and
+  values; kernel.c program_screen). The script variables are set aside
+  (script_vars_swap), the program's NAME=value lines become *CHAR LEN(32)
+  variables after the hidden Q_FKEY, script_screen runs with
+  "DSPF(name) FKEY(&Q_FKEY) MODE(*BLOCK)" and screen_for_program (no
+  "Screen ended" line), and the values go back as lines. apps/mi/
+  screen_form.c (order entry on DEMO/ORDSCR); `make check-program-screen`.
+  Remember the 5250 command line field is 69 characters when a check types
+  CRTOBJ/ADDLINE lines.
+- RPG EXFMT (2026-12-09): rpgc `DCL-F name WORKSTN EXTFILE('LIB/NAME')`
+  reads the display file with MI call 4 at compile time (host: examples/
+  LIB.NAME.dspf) and declares its IN/OUT fields (File.workstn); EXFMT
+  generates f_x_exfmt(): rpg_scr_put_* build NAME=value lines, rpg_exfmt
+  (rpgrt.c, MI call 32; the host version reads NAME=value / ENTER / F3 /
+  F12 lines) and rpg_scr_get_* read them back, *IN03/*IN12 from the key.
+  examples/ordscr.rpgle; `make check-rpg-model` and `make check-rpg-screen`.
+- COBOL screens (2026-12-09): `CALL "O4SCREEN" USING file, name, item, ...,
+  key` (languages/cobol/open400i_screen.c, found by cob_open400i_program
+  like O4SQL; build_cobol.py compiles it into libcob). examples/ordscr.cob;
+  `make check-cobol-screen`.
+- RPG DUMP (2026-12-09, M6 debugging support): rpgc S_DUMP and
+  gen_dump_function() (rpg_dump_vars: globals and main parameters, arrays to
+  10 elements, DS as bytes); rpgrt rpg_dump*, rpg_dump_hook, and rpg_error
+  dumps before ending. examples/dump.rpgle; calltax.expected shows the
+  ADDTAX dump; check-rpg runs DUMP in QEMU.
+- Version 0.8.0 (2026-12-09, the user's decision once the COBOL and RPG
+  screens were done; no 0.7): VERSION, OPEN400I_VERSION, the packed boot
+  word in kernel.c, README archive name, developer guide, release.md.
+- F9=Retrieve (2026-12-09): the menus' command line keeps its last 10
+  commands (menu_recall ring, menu_remember on Enter and on F4 forms; a
+  repeat of the newest is not kept twice). Each F9 (5250 AID 0x39, -9;
+  ANSI ESC [20~) puts the one before on the line; after the oldest it starts
+  over. Covered in check-5250-programs.
+- Spooled output (2026-12-08): "command OUTPUT(*PRINT)" (DSP..., WRK...,
+  HELP, SQL) sends what the command prints to spool_capture (32 KiB, ESC
+  sequences and CR dropped) instead of the screen: spool_start strips the
+  ending when the command line is read, spool_finish at the top of the next
+  loop pass writes stream file QSPL/U<profile id>-<6-digit number>.txt
+  (owner only; first line "Output of: command"). WRKSPLF, DSPSPLF n,
+  DLTSPLF n|*ALL, CPYSPLF n TOSTMF(name); work_kinds[8] Work with Spooled
+  Files (4 delete, 5 display), Jobs and job logs option 7. Spooled files
+  count against the 120-entry stream-file directory. Not yet: programs
+  writing printer files; CALL name OUTPUT(*PRINT) (2026-12-09) spools what
+  the program writes (console_from_program, set by user.c around SYS_WRITE;
+  spool_program_only), other lines stay on screen. `make check-spool`.
+- Printing (2026-12-09): the printer is a second spapr-vty at reg
+  0x71000020 (OPEN400I_PRINTER_REG; 0x71000001 clashes with nvram and
+  0x71000100's IRQ is taken). printer_put is H_PUT_TERM_CHAR on it;
+  printer_present tries a 0-byte put (H_PARAMETER when absent). PRTSPLF n
+  prints "Open400i spooled file n", a blank line, the file and a form feed;
+  STRPRTWTR (not kept across restarts) prints each new spooled file from
+  spool_finish, ENDPRTWTR stops it; WRKSPLF says "Printer: ...". Work with
+  Spooled Files option 6. PRINTER_ARGS (file chardev, append=on) is on
+  make run, run-languages and the release's run.sh (printer.txt); not on
+  the checks except check-print (build/qemu-print.txt).
 
 ### Earlier addition: COBOL inside Open400i (2026-12-07)
 

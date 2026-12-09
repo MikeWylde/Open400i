@@ -45,9 +45,94 @@ static char work_capture[WORK_CAPTURE_BYTES];
 static uint32_t work_capture_length;
 static int work_capture_on;
 
+/*
+ * The printer (2026-12-09): a second pSeries virtual terminal, which QEMU
+ * connects to a file on the host. 0 when the bytes were taken; the
+ * hypervisor's error (H_PARAMETER, -4) when there is no such terminal.
+ */
+static int64_t printer_put(uint64_t packed_word, uint64_t length)
+{
+    register uint64_t r3 __asm__("r3") = 0x58; /* H_PUT_TERM_CHAR */
+    register uint64_t r4 __asm__("r4") = OPEN400I_PRINTER_REG;
+    register uint64_t r5 __asm__("r5") = length;
+    register uint64_t r6 __asm__("r6") = packed_word;
+    register uint64_t r7 __asm__("r7") = 0;
+
+    __asm__ volatile("sc 1"
+                     : "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+                     :
+                     : "memory", "r0", "r8", "r9", "r10", "r11", "r12",
+                       "cr0", "ctr", "xer", "lr");
+    return (int64_t)r3;
+}
+
+/* 1 when QEMU has the printer terminal. */
+static int printer_present(void)
+{
+    return printer_put(0, 0) == 0;
+}
+
+/* Sends bytes to the printer; 0 when all were taken. */
+static int printer_write(const char *bytes, uint32_t length)
+{
+    while (length != 0) {
+        uint64_t packed = 0;
+        uint32_t count = length < 8U ? length : 8U;
+        for (uint32_t i = 0; i < count; ++i)
+            packed |= (uint64_t)(uint8_t)bytes[i] << (56U - 8U * i);
+        int64_t result;
+        uint32_t tries = 0;
+        /* H_BUSY (1) and long-busy answers: try again a few times. */
+        while ((result = printer_put(packed, count)) != 0 && result > 0 && ++tries < 1000U) {
+        }
+        if (result != 0) return -1;
+        bytes += count;
+        length -= count;
+    }
+    return 0;
+}
+
+/*
+ * OUTPUT(*PRINT) (2026-12-08): while a display command runs with it, what
+ * the command prints goes here instead of the screen, and becomes a
+ * spooled file (see spool_finish).
+ */
+#define SPOOL_CAPTURE_BYTES 32768U
+static char spool_capture[SPOOL_CAPTURE_BYTES];
+static uint32_t spool_capture_length;
+static int spool_capture_on;
+static int spool_capture_truncated;
+static int spool_escape; /* 1 after ESC, 2 inside ESC [ ... */
+static int spool_program_only; /* CALL: only the program's own output */
+int console_from_program;
+
 /* Write an arbitrary byte string by packing up to eight bytes per hcall. */
 void console_write_bytes(const char *bytes, uint64_t length)
 {
+    if (spool_capture_on && (!spool_program_only || console_from_program)) {
+        for (uint64_t i = 0; i < length; ++i) {
+            char c = bytes[i];
+            if (spool_escape == 1) {
+                spool_escape = c == '[' ? 2 : 0;
+                continue;
+            }
+            if (spool_escape == 2) {
+                if (c >= 0x40 && c <= 0x7E) spool_escape = 0;
+                continue;
+            }
+            if (c == 27) {
+                spool_escape = 1;
+                continue;
+            }
+            if (c == '\r') continue;
+            if (spool_capture_length >= SPOOL_CAPTURE_BYTES) {
+                spool_capture_truncated = 1;
+                break;
+            }
+            spool_capture[spool_capture_length++] = c;
+        }
+        return;
+    }
     if (console_capture_active) {
         for (uint64_t i = 0; i < length; ++i) {
             if (console_capture_length >= CONSOLE_CAPTURE_BYTES) {
@@ -5334,6 +5419,8 @@ static void screen_draw(uint32_t i)
 #define SCREEN_F6 (-6)
 #define SCREEN_F11 (-11)
 #define SCREEN_F4 (-4)
+#define SCREEN_F1 (-1)
+#define SCREEN_F9 (-9)
 static int screen_extra_keys; /* F5, F6 and F11 end a read (work-with screens) */
 static int screen_prompt_key; /* F4 ends a read (the menus' command line) */
 static int screen_read_field(char *out, uint32_t width, uint32_t *length, int block)
@@ -5355,6 +5442,8 @@ static int screen_read_field(char *out, uint32_t width, uint32_t *length, int bl
             if (escape == 3U && sequence[0] == 'O') {
                 if (sequence[1] == 'R') return SCREEN_F3;
                 if (screen_prompt_key && sequence[1] == 'S') return SCREEN_F4;
+                if ((screen_prompt_key || screen_extra_keys) && sequence[1] == 'P')
+                    return SCREEN_F1;
                 escape = 0;
             } else if (escape == 3U && sequence[0] == '[' &&
                        (character == 'A' || character == 'B' || character == 'Z')) {
@@ -5371,6 +5460,8 @@ static int screen_read_field(char *out, uint32_t width, uint32_t *length, int bl
                 if (code == 13U) return SCREEN_F3;
                 if (code == 24U) return SCREEN_F12;
                 if (screen_prompt_key && code == 14U) return SCREEN_F4;
+                if ((screen_prompt_key || screen_extra_keys) && code == 11U) return SCREEN_F1;
+                if (screen_prompt_key && code == 20U) return SCREEN_F9;
                 if (code == 18U || code == 5U) return SCREEN_F7;
                 if (code == 19U || code == 6U) return SCREEN_F8;
                 if (screen_extra_keys && code == 15U) return SCREEN_F5;
@@ -5470,13 +5561,14 @@ static const struct menu menus[8] = {
         {6, MENU_PROMPT, 0, "Save a library to a save file", "SAVLIB LIB() SAVF()"},
         {7, MENU_PROMPT, 0, "Display object authority", "DSPOBJAUT "},
         {8, MENU_WORK, 7, "Work with data queues", ""}}},
-    {"JOBS", "Jobs and Job Logs", 6, {
+    {"JOBS", "Jobs and Job Logs", 7, {
         {1, MENU_WORK, 2, "Work with the job queue", ""},
         {2, MENU_WORK, 3, "Work with job history and logs", ""},
         {3, MENU_PROMPT, 0, "Display a job log", "DSPJOB "},
         {4, MENU_PROMPT, 0, "Submit a job", "SBMJOB "},
         {5, MENU_RUN, 0, "Run the next ready job", "RUNJOB"},
-        {6, MENU_RUN, 0, "Run all ready jobs", "RUNJOB *ALL"}}},
+        {6, MENU_RUN, 0, "Run all ready jobs", "RUNJOB *ALL"},
+        {7, MENU_WORK, 8, "Work with spooled output", ""}}},
     {"MSGS", "Messages", 4, {
         {1, MENU_MESSAGES, 0, "Work with your messages", ""},
         {2, MENU_SEND, 0, "Send a message", ""},
@@ -5695,7 +5787,7 @@ struct work_kind {
     char commands[4][24];
 };
 
-static const struct work_kind work_kinds[8] = {
+static const struct work_kind work_kinds[9] = {
     {"WRKLIB", "Work with Libraries", "WRKLIB", "", "Library",
      "4=Delete   5=Work with its objects", "45", {"DLTLIB %", "@OBJ %", "", ""}},
     {"WRKOBJ", "Work with Objects", "WRKOBJ", "OBJECT", "",
@@ -5715,6 +5807,8 @@ static const struct work_kind work_kinds[8] = {
      {"DLTOBJ %", "DSPPFM %", "DSPFFD %", "DSPDBR %"}},
     {"WRKDTAQ", "Work with Data Queues", "WRKDTAQ", "QUEUE", "",
      "4=Delete   5=Display entries   6=Clear", "456", {"DLTOBJ %", "DSPDTAQ %", "CLRDTAQ %", ""}},
+    {"WRKSPLF", "Work with Spooled Files", "WRKSPLF", "SPLF", "",
+     "4=Delete   5=Display   6=Print", "456", {"DLTSPLF %", "DSPSPLF %", "PRTSPLF %", ""}},
 };
 
 static int work_kind = -1;
@@ -5968,6 +6062,105 @@ static int work_stream_command(char pattern, const char *file, uint32_t length, 
     return 1;
 }
 
+/*
+ * F9=Retrieve (2026-12-09): the menus' command line keeps the last
+ * MENU_RECALL commands run from it. Each F9 shows the one before.
+ */
+#define MENU_RECALL 10U
+static char menu_recall[MENU_RECALL][192];
+static uint32_t menu_recall_count;  /* commands kept, at most MENU_RECALL */
+static uint32_t menu_recall_next;   /* where the next one goes */
+static uint32_t menu_recall_back;   /* F9 presses since the last command */
+
+static void menu_remember(const char *command)
+{
+    if (command[0] == '\0') return;
+    uint32_t newest = (menu_recall_next + MENU_RECALL - 1U) % MENU_RECALL;
+    menu_recall_back = 0;
+    if (menu_recall_count != 0 && command_equals(menu_recall[newest], command)) return;
+    menu_copy(menu_recall[menu_recall_next], sizeof(menu_recall[0]), command);
+    menu_recall_next = (menu_recall_next + 1U) % MENU_RECALL;
+    if (menu_recall_count < MENU_RECALL) ++menu_recall_count;
+}
+
+/*
+ * F1 on a menu (2026-12-08): what each option does, and how the command
+ * line works.
+ */
+static void menu_help(const struct menu *menu)
+{
+    console_write_text("\x1b[2J\x1b[HHelp: ");
+    console_write_text(menu->title);
+    console_write_text("\n\nType an option number and press Enter, or type any command.\n"
+                       "A command name and F4 opens a form for it; a command name and F1\n"
+                       "shows its help. F9 brings back earlier commands, newest first.\n"
+                       "F12 goes back one menu; F3 leaves the menus.\n\n");
+    for (uint32_t i = 0; i < menu->count; ++i) {
+        const struct menu_item *item = &menu->items[i];
+        console_write_text("  ");
+        menu_number(item->number);
+        console_write_text(". ");
+        console_write_padded(item->text, 36);
+        if (item->kind == MENU_OPEN) {
+            console_write_text("menu ");
+            console_write_text(menus[item->target].name);
+        } else if (item->kind == MENU_WORK) {
+            console_write_text("list, as ");
+            console_write_text(work_kinds[item->target].list);
+        } else if (item->kind == MENU_MESSAGES) {
+            console_write_text("your messages");
+        } else if (item->kind == MENU_SEND) {
+            console_write_text("form, as SNDMSG");
+        } else {
+            console_write_text(item->kind == MENU_PROMPT ? "types " : "runs ");
+            console_write_text(item->command);
+        }
+        console_write_text("\n");
+    }
+    menu_wait_enter();
+}
+
+/* F1 on a work-with screen: the command each option runs. */
+static void work_help(const struct work_kind *kind)
+{
+    console_write_text("\x1b[2J\x1b[HHelp: ");
+    console_write_text(kind->title);
+    console_write_text("\n\nType an option next to one or more entries, then press Enter.\n"
+                       "The commands run one after another, each showing its result.\n\n");
+    for (uint32_t i = 0; kind->keys[i] != '\0'; ++i) {
+        const char *pattern = kind->commands[i];
+        char key[2] = {kind->keys[i], '\0'};
+        console_write_text("  ");
+        console_write_text(key);
+        console_write_text("  ");
+        if (pattern[0] == '@') {
+            console_write_text("opens Work with Objects for that library");
+        } else if (pattern[0] == '#') {
+            console_write_text("compiles it: CRTBNDC, CRTBNDCBL, CRTBNDRPG, or CRTSQLCBL/RPG");
+        } else if (pattern[0] == '!') {
+            console_write_text("calls it: CALL name (a NAME.PGM file)");
+        } else {
+            console_write_text("runs ");
+            for (uint32_t n = 0; pattern[n] != '\0'; ++n) {
+                if (pattern[n] == '%') {
+                    console_write_text("name");
+                } else {
+                    char c[2] = {pattern[n], '\0'};
+                    console_write_text(c);
+                }
+            }
+        }
+        console_write_text("\n");
+    }
+    console_write_text("\nF5 lists the entries again, F7 and F8 page, F12 goes back.\n"
+                       "The same list as a command: ");
+    console_write_text(kind->list);
+    console_write_text(" (HELP ");
+    console_write_text(kind->list);
+    console_write_text(" explains it).\n");
+    menu_wait_enter();
+}
+
 /* The list screen; returns 1 with a command to run, 0 back to the menu. */
 static int work_screen(char *command, uint32_t capacity)
 {
@@ -6000,7 +6193,7 @@ static int work_screen(char *command, uint32_t capacity)
         }
         if (work_item_count == 0) menu_text_at(7U, 7U, "(No entries)");
         menu_text_at(20U, 72U, work_top + shown < work_item_count ? "More..." : "Bottom");
-        menu_text_at(22U, 2U, "F3=Exit   F5=Refresh   F7/F8=Page   F12=Cancel");
+        menu_text_at(22U, 2U, "F1=Help   F3=Exit   F5=Refresh   F7/F8=Page   F12=Cancel");
         if (menu_note[0] != '\0') {
             menu_text_at(24U, 2U, menu_note);
             menu_note[0] = '\0';
@@ -6013,6 +6206,10 @@ static int work_screen(char *command, uint32_t capacity)
             return 0;
         }
         if (read == SCREEN_F5) return work_relist(command, capacity);
+        if (read == SCREEN_F1) {
+            work_help(kind);
+            continue;
+        }
         if (read == SCREEN_F7) {
             work_top = work_top >= WORK_PAGE ? work_top - WORK_PAGE : 0;
             continue;
@@ -6439,7 +6636,7 @@ static int menu_run(char *command, uint32_t capacity)
         }
         menu_text_at(19U, 2U, "Selection or command");
         menu_text_at(20U, 2U, "===>");
-        menu_text_at(22U, 2U, "F3=Exit   F4=Prompt   F12=Cancel   Enter=Run");
+        menu_text_at(22U, 2U, "F1=Help   F3=Exit   F4=Prompt   F9=Retrieve   F12=Cancel   Enter=Run");
         if (menu_note[0] != '\0') {
             menu_text_at(24U, 2U, menu_note);
             menu_note[0] = '\0';
@@ -6458,6 +6655,65 @@ static int menu_run(char *command, uint32_t capacity)
         }
         tn5250_prompt_key(0);
         screen_prompt_key = 0;
+        if (read == SCREEN_F1) {
+            /* A command name: its HELP; an option number: its command's. */
+            uint32_t s = 0, e;
+            while (s < menu_line_length && menu_line[s] == ' ') ++s;
+            e = s;
+            while (e < menu_line_length && menu_line[e] != ' ') ++e;
+            const char *word = menu_line + s;
+            uint32_t word_length = e - s;
+            if (word_length != 0 && word[0] >= '0' && word[0] <= '9') {
+                uint32_t number = 0;
+                for (uint32_t n = 0; n < word_length && n < 3U; ++n)
+                    number = number * 10U + (uint32_t)(word[n] - '0');
+                word_length = 0;
+                for (uint32_t i = 0; i < menu->count; ++i) {
+                    if (menu->items[i].number == number && menu->items[i].kind == MENU_OPEN) {
+                        menu = &menus[menu->items[i].target]; /* that menu's help */
+                        break;
+                    }
+                    const struct menu_item *item = &menu->items[i];
+                    if (item->number != number) continue;
+                    if (item->kind == MENU_WORK) word = work_kinds[item->target].list;
+                    else if (item->kind == MENU_PROMPT || item->kind == MENU_RUN) word = item->command;
+                    else if (item->kind == MENU_SEND) word = "SNDMSG";
+                    else break;
+                    while (word[word_length] != '\0' && word[word_length] != ' ') ++word_length;
+                }
+            }
+            if (word_length == 0 || word_length > 20U) {
+                menu_line_length = 0;
+                menu_help(menu);
+                continue;
+            }
+            char help[32] = "HELP ";
+            for (uint32_t n = 0; n < word_length; ++n) help[5U + n] = word[n];
+            help[5U + word_length] = '\0';
+            menu_copy(command, capacity, help);
+            menu_line_length = 0;
+            console_write_text("\x1b[2J\x1b[H> ");
+            console_write_text(command);
+            console_write_text("\n");
+            menu_pause = 1;
+            return 1;
+        }
+        if (read == SCREEN_F9) {
+            if (menu_recall_count == 0) {
+                menu_set_note("No command to retrieve yet: F9 brings back the ones you run here.");
+                continue;
+            }
+            if (menu_recall_back >= menu_recall_count) menu_recall_back = 0; /* from the newest again */
+            uint32_t at = (menu_recall_next + MENU_RECALL - 1U - menu_recall_back) % MENU_RECALL;
+            ++menu_recall_back;
+            uint32_t n = 0;
+            while (menu_recall[at][n] != '\0' && n < 73U) {
+                menu_line[n] = menu_recall[at][n];
+                ++n;
+            }
+            menu_line_length = n;
+            continue;
+        }
         if (read == SCREEN_F4) {
             const struct command_prompt *prompt = prompt_find(menu_line, menu_line_length);
             if (prompt == 0) {
@@ -6465,6 +6721,7 @@ static int menu_run(char *command, uint32_t capacity)
                 continue;
             }
             if (!prompt_screen(prompt, command, capacity)) continue;
+            menu_remember(command);
             menu_line_length = 0;
             console_write_text("\x1b[2J\x1b[H> ");
             console_write_text(command);
@@ -6545,6 +6802,7 @@ static int menu_run(char *command, uint32_t capacity)
         }
         while (n > 0 && command[n - 1U] == ' ') --n;
         command[n] = '\0';
+        menu_remember(command);
         menu_line_length = 0;
         console_write_text("\x1b[2J\x1b[H> ");
         console_write_text(command);
@@ -6667,6 +6925,7 @@ static void screen_message(const char *text)
 }
 
 /* SNDRCVF / SNDF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]: returns 0 or SCRIPT_ERROR. */
+static int screen_for_program; /* program_screen: no "Screen ended" line */
 static int script_screen(uint32_t user_id, const char *arguments, int read_input)
 {
     char name[OPEN400I_OBJECT_NAME_BYTES];
@@ -6835,7 +7094,11 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
     }
     screen_cursor(24U, 1U);
     console_write_text("\x1b[2K\n");
-    if (read_input) {
+    if (read_input && screen_for_program) {
+        uint32_t key_length = 0;
+        while (key[key_length] != '\0') ++key_length;
+        if (script_store_keyword(arguments, "FKEY", key, key_length) < 0) return SCRIPT_ERROR;
+    } else if (read_input) {
         console_write_text("Screen ended with ");
         console_write_text(key);
         console_write_text(".\n");
@@ -6844,6 +7107,146 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
         if (script_store_keyword(arguments, "FKEY", key, key_length) < 0) return SCRIPT_ERROR;
     }
     return 0;
+}
+
+/*
+ * MI call 32 (2026-12-09): a program shows a display file. The script
+ * variables are set aside, the program's "NAME=value" lines become *CHAR
+ * variables of 32 characters, SNDRCVF runs (MODE(*BLOCK) on a console), and
+ * the values go back as lines. Returns the key (0, 3 or 12) plus the new
+ * length << 16, or a negative errno: -22 for malformed lines or a display
+ * file that names an unknown field (its message is shown), -2 no such
+ * display file, -13 not authorized, -90 no room for the answer.
+ */
+static char saved_var_names[SCRIPT_VAR_MAX][SCRIPT_VAR_NAME_BYTES];
+static char saved_var_values[SCRIPT_VAR_MAX][SCRIPT_VAR_VALUE_BYTES];
+static uint32_t saved_var_lengths[SCRIPT_VAR_MAX], saved_var_limits[SCRIPT_VAR_MAX];
+static uint8_t saved_var_decimal[SCRIPT_VAR_MAX], saved_var_scale[SCRIPT_VAR_MAX];
+static uint32_t saved_var_count;
+
+static void script_vars_swap(int save)
+{
+    for (uint32_t i = 0; i < SCRIPT_VAR_MAX; ++i) {
+        for (uint32_t n = 0; n < SCRIPT_VAR_NAME_BYTES; ++n) {
+            if (save) saved_var_names[i][n] = script_var_names[i][n];
+            else script_var_names[i][n] = saved_var_names[i][n];
+        }
+        for (uint32_t n = 0; n < SCRIPT_VAR_VALUE_BYTES; ++n) {
+            if (save) saved_var_values[i][n] = script_var_values[i][n];
+            else script_var_values[i][n] = saved_var_values[i][n];
+        }
+        if (save) {
+            saved_var_lengths[i] = script_var_lengths[i];
+            saved_var_limits[i] = script_var_limits[i];
+            saved_var_decimal[i] = script_var_decimal[i];
+            saved_var_scale[i] = script_var_scale[i];
+        } else {
+            script_var_lengths[i] = saved_var_lengths[i];
+            script_var_limits[i] = saved_var_limits[i];
+            script_var_decimal[i] = saved_var_decimal[i];
+            script_var_scale[i] = saved_var_scale[i];
+        }
+    }
+    if (save) saved_var_count = script_var_count;
+    else script_var_count = saved_var_count;
+}
+
+int program_screen(uint32_t user_id, const char *name, uint32_t name_length,
+                   char *fields, uint32_t length, uint32_t capacity)
+{
+    script_vars_swap(1);
+    script_var_count = 0;
+    int result = 0;
+    /* The key variable comes first; program names may not start with Q_. */
+    static const char key_name[] = "Q_FKEY";
+    for (uint32_t n = 0; n < SCRIPT_VAR_NAME_BYTES; ++n)
+        script_var_names[0][n] = n < sizeof(key_name) ? key_name[n] : '\0';
+    script_var_limits[0] = 5;
+    script_var_decimal[0] = 0;
+    script_var_scale[0] = 0;
+    script_var_values[0][0] = '\0';
+    script_var_lengths[0] = 0;
+    script_var_count = 1;
+    uint32_t i = 0;
+    while (i < length && result == 0) {
+        uint32_t start = i;
+        while (i < length && fields[i] != '\n') ++i;
+        uint32_t end = i++;
+        if (end == start) continue;
+        uint32_t eq = start;
+        while (eq < end && fields[eq] != '=') ++eq;
+        uint32_t name_bytes = eq - start;
+        if (eq == end || name_bytes == 0 || name_bytes >= SCRIPT_VAR_NAME_BYTES ||
+            end - eq - 1U > 32U || script_var_count >= SCRIPT_VAR_MAX ||
+            (name_bytes >= 2U && script_upper(fields[start]) == 'Q' && fields[start + 1U] == '_')) {
+            result = -22;
+            break;
+        }
+        for (uint32_t n = 0; n < name_bytes; ++n) {
+            char c = script_upper(fields[start + n]);
+            if (!script_var_name_byte(c, n == 0)) result = -22;
+        }
+        if (result != 0 || script_var_find(fields + start, name_bytes) >= 0) {
+            result = -22;
+            break;
+        }
+        uint32_t index = script_var_count++;
+        for (uint32_t n = 0; n < SCRIPT_VAR_NAME_BYTES; ++n)
+            script_var_names[index][n] = n < name_bytes ? script_upper(fields[start + n]) : '\0';
+        script_var_limits[index] = 32;
+        script_var_decimal[index] = 0;
+        script_var_scale[index] = 0;
+        uint32_t value_length = end - eq - 1U;
+        for (uint32_t n = 0; n < value_length; ++n) script_var_values[index][n] = fields[eq + 1U + n];
+        script_var_values[index][value_length] = '\0';
+        script_var_lengths[index] = value_length;
+    }
+    if (result == -22)
+        console_write_text("Screen values are NAME=value lines: names of 1-10 letters, digits or _\n"
+                           "  (not Q_...), each once, values of at most 32 characters, 15 names.\n");
+    if (result == 0) {
+        static char arguments[OPEN400I_OBJECT_NAME_BYTES + 40U];
+        uint32_t n = 0;
+        static const char head[] = "DSPF(";
+        static const char tail[] = ") FKEY(&Q_FKEY) MODE(*BLOCK)";
+        for (uint32_t k = 0; head[k] != '\0'; ++k) arguments[n++] = head[k];
+        for (uint32_t k = 0; k < name_length; ++k) arguments[n++] = name[k];
+        for (uint32_t k = 0; tail[k] != '\0'; ++k) arguments[n++] = tail[k];
+        arguments[n] = '\0';
+        int length_before = object_store_get_as(user_id, name, name_length, screen_source,
+                                                sizeof(screen_source));
+        if (length_before < 0) {
+            result = length_before;
+        } else {
+            screen_for_program = 1;
+            int shown = script_screen(user_id, arguments, 1);
+            screen_for_program = 0;
+            if (shown != 0) result = -22;
+        }
+    }
+    if (result == 0) {
+        uint32_t out = 0;
+        for (uint32_t v = 1; v < script_var_count && result == 0; ++v) {
+            uint32_t name_bytes = 0;
+            while (name_bytes < SCRIPT_VAR_NAME_BYTES && script_var_names[v][name_bytes] != '\0')
+                ++name_bytes;
+            if (out + name_bytes + 2U + script_var_lengths[v] > capacity) {
+                result = -90;
+                break;
+            }
+            for (uint32_t n = 0; n < name_bytes; ++n) fields[out++] = script_var_names[v][n];
+            fields[out++] = '=';
+            for (uint32_t n = 0; n < script_var_lengths[v]; ++n) fields[out++] = script_var_values[v][n];
+            fields[out++] = '\n';
+        }
+        if (result == 0) {
+            int key = command_equals(script_var_values[0], "F3") ? 3
+                    : command_equals(script_var_values[0], "F12") ? 12 : 0;
+            result = key | (int)(out << 16);
+        }
+    }
+    script_vars_swap(0);
+    return result;
 }
 
 /*
@@ -11286,6 +11689,364 @@ static void command_work_data_queues(uint32_t user_id, const char *arguments,
     if (shown == 0) console_write_text("  (none: CRTDTAQ makes one)\n");
 }
 
+/*
+ * Spooled files (2026-12-08): each is a stream file of its owner named
+ * QSPL/U<profile id>-<number>.txt. Its first line is "Output of: " and the
+ * command; the rest is what the command printed. Numbers count up per
+ * profile. WRKSPLF lists them, DSPSPLF shows one, DLTSPLF deletes,
+ * CPYSPLF copies one to a stream file.
+ */
+#define SPOOL_MAX 120U
+static char spool_command[100];
+static int printer_writer_on; /* STRPRTWTR: new spooled files print by themselves */
+static int spool_read(uint32_t user_id, uint32_t number);
+static void spool_print(uint32_t user_id, uint32_t number);
+static uint32_t keyword_value(const char *arguments, const char *keyword, char *out,
+                              uint32_t capacity);
+
+static uint32_t spool_name(uint32_t user_id, uint32_t number, char name[STREAM_FILE_NAME_BYTES])
+{
+    uint32_t n = 0;
+    static const char prefix[] = "QSPL/U";
+    for (uint32_t i = 0; prefix[i] != '\0'; ++i) name[n++] = prefix[i];
+    char digits[10];
+    uint32_t d = 0, v = user_id;
+    do { digits[d++] = (char)('0' + v % 10U); v /= 10U; } while (v != 0);
+    while (d != 0) name[n++] = digits[--d];
+    name[n++] = '-';
+    v = number;
+    for (uint32_t i = 0; i < 6U; ++i) {
+        name[n + 5U - i] = (char)('0' + v % 10U);
+        v /= 10U;
+    }
+    n += 6U;
+    name[n++] = '.';
+    name[n++] = 't';
+    name[n++] = 'x';
+    name[n++] = 't';
+    name[n] = '\0';
+    return n;
+}
+
+/* The profile's spooled-file numbers, smallest first; -1 if not readable. */
+static int spool_numbers(uint32_t user_id, uint32_t *numbers, uint32_t *sizes)
+{
+    static uint8_t list[STREAM_FILE_MAX_COUNT * STREAM_FILE_LIST_ENTRY_BYTES];
+    int count = stream_file_list(user_id, list, sizeof(list));
+    if (count < 0) return count;
+    char prefix[STREAM_FILE_NAME_BYTES];
+    uint32_t prefix_length = spool_name(user_id, 0, prefix) - 10U; /* up to the '-' */
+    uint32_t found = 0;
+    for (int i = 0; i < count && found < SPOOL_MAX; ++i) {
+        const uint8_t *e = list + (uint32_t)i * STREAM_FILE_LIST_ENTRY_BYTES;
+        uint32_t owner = ((uint32_t)e[68] << 24) | ((uint32_t)e[69] << 16) |
+                         ((uint32_t)e[70] << 8) | e[71];
+        if (owner != user_id) continue;
+        int match = 1;
+        for (uint32_t k = 0; k < prefix_length; ++k)
+            if ((char)e[k] != prefix[k]) match = 0;
+        if (!match) continue;
+        uint32_t value = 0, k = prefix_length;
+        while (k < prefix_length + 6U && e[k] >= '0' && e[k] <= '9')
+            value = value * 10U + (uint32_t)(e[k++] - '0');
+        if (k != prefix_length + 6U || e[k] != '.') continue;
+        uint32_t size = ((uint32_t)e[64] << 24) | ((uint32_t)e[65] << 16) |
+                        ((uint32_t)e[66] << 8) | e[67];
+        uint32_t at = found++;
+        while (at != 0 && numbers[at - 1U] > value) {
+            numbers[at] = numbers[at - 1U];
+            sizes[at] = sizes[at - 1U];
+            --at;
+        }
+        numbers[at] = value;
+        sizes[at] = size;
+    }
+    return (int)found;
+}
+
+static uint32_t spool_text_lines(const char *text, uint32_t length)
+{
+    uint32_t lines = 0;
+    for (uint32_t i = 0; i < length; ++i)
+        if (text[i] == '\n') ++lines;
+    if (length != 0 && text[length - 1U] != '\n') ++lines;
+    return lines;
+}
+
+/*
+ * Called with each command line: one that ends with OUTPUT(*PRINT) loses
+ * that ending and turns the capture on. 1 when it did, 0 for other lines,
+ * -1 when the command cannot be spooled (after a message).
+ */
+static int spool_start(char *command)
+{
+    static const char suffix[] = "OUTPUT(*PRINT)";
+    const uint32_t suffix_length = sizeof(suffix) - 1U;
+    uint32_t n = 0;
+    while (command[n] != '\0') ++n;
+    while (n != 0 && command[n - 1U] == ' ') --n;
+    if (n < suffix_length) return 0;
+    for (uint32_t i = 0; i < suffix_length; ++i)
+        if (menu_upper(command[n - suffix_length + i]) != suffix[i]) return 0;
+    if (n > suffix_length && command[n - suffix_length - 1U] != ' ') return 0;
+    uint32_t end = n - suffix_length;
+    while (end != 0 && command[end - 1U] == ' ') --end;
+    command[end] = '\0';
+    char a = end > 0 ? menu_upper(command[0]) : ' ';
+    char b = end > 1 ? menu_upper(command[1]) : ' ';
+    char c = end > 2 ? menu_upper(command[2]) : ' ';
+    int display = (a == 'D' && b == 'S' && c == 'P') || (a == 'W' && b == 'R' && c == 'K') ||
+                  command_argument(command, "HELP") != 0 || command_argument(command, "SQL") != 0 ||
+                  command_argument(command, "CALL") != 0;
+    if (!display) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "OUTPUT(*PRINT) goes with DSP... and WRK... commands, HELP, SQL and CALL.\n");
+        return -1;
+    }
+    menu_copy(spool_command, sizeof(spool_command), command);
+    spool_program_only = command_argument(command, "CALL") != 0;
+    spool_capture_length = 0;
+    spool_capture_truncated = 0;
+    spool_escape = 0;
+    static const char header[] = "Output of: ";
+    for (uint32_t i = 0; header[i] != '\0'; ++i) spool_capture[spool_capture_length++] = header[i];
+    for (uint32_t i = 0; spool_command[i] != '\0'; ++i)
+        spool_capture[spool_capture_length++] = spool_command[i];
+    spool_capture[spool_capture_length++] = '\n';
+    spool_capture_on = 1;
+    return 1;
+}
+
+/* After the command: the capture becomes the profile's next spooled file. */
+static void spool_finish(uint32_t user_id)
+{
+    spool_capture_on = 0;
+    static uint32_t numbers[SPOOL_MAX], sizes[SPOOL_MAX];
+    int count = spool_numbers(user_id, numbers, sizes);
+    if (count < 0) {
+        stream_failure(count, "Spooled file not written.\n");
+        return;
+    }
+    uint32_t number = count == 0 ? 1U : numbers[count - 1] + 1U;
+    if (number > 999999U) {
+        console_failure(OPEN400I_MSG_FULL, "Spooled file numbers are used up; DLTSPLF *ALL.\n");
+        return;
+    }
+    char name[STREAM_FILE_NAME_BYTES];
+    uint32_t length = spool_name(user_id, number, name);
+    int result = stream_file_write(user_id, name, length, spool_capture, spool_capture_length);
+    if (result < 0) {
+        stream_failure(result, "Spooled file not written.\n");
+        return;
+    }
+    console_write_text("Spooled file ");
+    console_write_u32(number);
+    console_write_text(" written: ");
+    console_write_u32(spool_text_lines(spool_capture, spool_capture_length) - 1U);
+    console_write_text(" line(s) of ");
+    console_write_text(spool_command);
+    console_write_text(".\nDSPSPLF ");
+    console_write_u32(number);
+    console_write_text(" shows it; WRKSPLF lists your spooled files.\n");
+    if (spool_capture_truncated) console_write_text("  (The output was cut at 32 KiB.)\n");
+    if (printer_writer_on) spool_print(user_id, number);
+}
+
+/* A spooled-file number argument (*ALL gives 0 when allowed); -1 if none. */
+static int spool_number_argument(const char **cursor, int allow_all)
+{
+    const char *p = *cursor;
+    while (*p == ' ') ++p;
+    if (allow_all && menu_upper(p[0]) == '*' && menu_upper(p[1]) == 'A' &&
+        menu_upper(p[2]) == 'L' && menu_upper(p[3]) == 'L' && (p[4] == '\0' || p[4] == ' ')) {
+        *cursor = p + 4;
+        return 0;
+    }
+    uint32_t value = 0, digits = 0;
+    while (p[digits] >= '0' && p[digits] <= '9' && digits < 6U) {
+        value = value * 10U + (uint32_t)(p[digits] - '0');
+        ++digits;
+    }
+    if (digits == 0 || value == 0 || (p[digits] != '\0' && p[digits] != ' ')) return -1;
+    *cursor = p + digits;
+    return (int)value;
+}
+
+/* Reads spooled file `number` into stream_buffer; its size, or -1 after a message. */
+static int spool_read(uint32_t user_id, uint32_t number)
+{
+    char name[STREAM_FILE_NAME_BYTES];
+    uint32_t length = spool_name(user_id, number, name);
+    int got = stream_file_read(user_id, name, length, 0, stream_buffer, STREAM_EDIT_BYTES);
+    if (got < 0) {
+        if (got == -2) console_failure(OPEN400I_MSG_NOTFOUND, "No such spooled file; WRKSPLF lists yours.\n");
+        else stream_failure(got, "Spooled file not readable.\n");
+        return -1;
+    }
+    return got;
+}
+
+/*
+ * Prints spooled file `number`: a heading line, the file, and a form feed,
+ * so each one starts a new page. Messages tell what happened.
+ */
+static void spool_print(uint32_t user_id, uint32_t number)
+{
+    if (!printer_present()) {
+        console_failure(OPEN400I_MSG_NOTFOUND,
+                        "No printer: start QEMU with one (make run does; see HELP PRTSPLF).\n");
+        return;
+    }
+    int size = spool_read(user_id, number);
+    if (size < 0) return;
+    char heading[48];
+    static const char text[] = "Open400i spooled file ";
+    uint32_t n = 0;
+    for (uint32_t i = 0; text[i] != '\0'; ++i) heading[n++] = text[i];
+    char digits[10];
+    uint32_t d = 0, v = number;
+    do { digits[d++] = (char)('0' + v % 10U); v /= 10U; } while (v != 0);
+    while (d != 0) heading[n++] = digits[--d];
+    heading[n++] = '\n';
+    heading[n++] = '\n';
+    if (printer_write(heading, n) != 0 ||
+        printer_write((const char *)stream_buffer, (uint32_t)size) != 0 ||
+        (size != 0 && stream_buffer[size - 1] != '\n' && printer_write("\n", 1) != 0) ||
+        printer_write("\f", 1) != 0) {
+        console_failure(OPEN400I_MSG_STORAGE, "The printer did not take the output.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Spooled file ");
+    console_write_u32(number);
+    console_write_text(" printed.\n");
+}
+
+static void command_print_spooled_file(uint32_t user_id, const char *arguments)
+{
+    int number = spool_number_argument(&arguments, 0);
+    if (number <= 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: PRTSPLF number (WRKSPLF lists them)\n");
+        return;
+    }
+    spool_print(user_id, (uint32_t)number);
+}
+
+static void command_work_spooled_files(uint32_t user_id)
+{
+    static uint32_t numbers[SPOOL_MAX], sizes[SPOOL_MAX];
+    int count = spool_numbers(user_id, numbers, sizes);
+    if (count < 0) {
+        stream_failure(count, "Spooled files not available.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Your spooled files:\n");
+    console_write_text("  SPLF    LINES  BYTES   OUTPUT OF\n");
+    for (int i = 0; i < count; ++i) {
+        int size = spool_read(user_id, numbers[i]);
+        if (size < 0) return;
+        uint32_t first = 0;
+        while (first < (uint32_t)size && stream_buffer[first] != '\n') ++first;
+        console_write_text("  ");
+        console_write_u32_padded(numbers[i], 8);
+        console_write_u32_padded(spool_text_lines((const char *)stream_buffer, (uint32_t)size) - 1U, 7);
+        console_write_u32_padded(sizes[i], 8);
+        uint32_t from = 11U; /* after "Output of: " */
+        uint32_t shown = first > from ? first - from : 0;
+        if (shown > 40U) shown = 40U;
+        console_write_bytes((const char *)stream_buffer + from, shown);
+        console_write_text("\n");
+    }
+    if (count == 0) console_write_text("  (none: add OUTPUT(*PRINT) to a DSP or WRK command)\n");
+    console_write_text(printer_present() ? (printer_writer_on ? "Printer: writer started.\n"
+                                                              : "Printer: ready (STRPRTWTR prints new ones).\n")
+                                         : "Printer: none.\n");
+}
+
+static void command_display_spooled_file(uint32_t user_id, const char *arguments)
+{
+    int number = spool_number_argument(&arguments, 0);
+    if (number <= 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: DSPSPLF number (WRKSPLF lists them)\n");
+        return;
+    }
+    int size = spool_read(user_id, (uint32_t)number);
+    if (size < 0) return;
+    command_completed = 1;
+    console_write_text("Spooled file ");
+    console_write_u32((uint32_t)number);
+    console_write_text(":\n");
+    console_write_bytes((const char *)stream_buffer, (uint32_t)size);
+    if (size != 0 && stream_buffer[size - 1] != '\n') console_write_text("\n");
+}
+
+static void command_delete_spooled_file(uint32_t user_id, const char *arguments)
+{
+    int number = spool_number_argument(&arguments, 1);
+    if (number < 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: DLTSPLF number|*ALL\n");
+        return;
+    }
+    static uint32_t numbers[SPOOL_MAX], sizes[SPOOL_MAX];
+    int count = 1;
+    if (number == 0) {
+        count = spool_numbers(user_id, numbers, sizes);
+        if (count < 0) {
+            stream_failure(count, "Spooled files not available.\n");
+            return;
+        }
+    } else {
+        numbers[0] = (uint32_t)number;
+    }
+    for (int i = 0; i < count; ++i) {
+        char name[STREAM_FILE_NAME_BYTES];
+        uint32_t length = spool_name(user_id, numbers[i], name);
+        int result = stream_file_delete(user_id, name, length);
+        if (result == -2) {
+            console_failure(OPEN400I_MSG_NOTFOUND, "No such spooled file; WRKSPLF lists yours.\n");
+            return;
+        }
+        if (result < 0) {
+            stream_failure(result, "Spooled file not deleted.\n");
+            return;
+        }
+    }
+    command_completed = 1;
+    console_write_u32((uint32_t)count);
+    console_write_text(" spooled file(s) deleted.\n");
+}
+
+static void command_copy_spooled_file(uint32_t user_id, const char *arguments)
+{
+    static const char usage[] = "Usage: CPYSPLF number TOSTMF(name)\n";
+    int number = spool_number_argument(&arguments, 0);
+    char target[STREAM_FILE_NAME_BYTES];
+    uint32_t target_length = number > 0 ? keyword_value(arguments, "TOSTMF", target, sizeof(target)) : 0;
+    if (target_length == 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return;
+    }
+    if (!stream_file_name_valid(target, target_length)) {
+        console_failure(OPEN400I_MSG_INPUT,
+                        "Stream file names use A-Z a-z 0-9 . _ - and / between parts.\n");
+        return;
+    }
+    int size = spool_read(user_id, (uint32_t)number);
+    if (size < 0) return;
+    int result = stream_file_write(user_id, target, target_length, stream_buffer, (uint32_t)size);
+    if (result < 0) {
+        stream_failure(result, "Stream file not written.\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text("Spooled file ");
+    console_write_u32((uint32_t)number);
+    console_write_text(" copied to ");
+    console_write_text(target);
+    console_write_text(".\n");
+}
+
 static void command_work_stream_files(uint32_t user_id)
 {
     static uint8_t list[STREAM_FILE_MAX_COUNT * STREAM_FILE_LIST_ENTRY_BYTES];
@@ -11986,6 +12747,7 @@ static int boot_menu_select_program(
     /* Static: a full listing is too large for the 16 KiB boot stack. */
     static uint8_t objects[OPEN400I_OBJECT_LIST_MAX_BYTES];
     for (;;) {
+        if (spool_capture_on) spool_finish(user_id);
         selected_queued_job_id = 0;
         selected_job_is_queued = 0;
         open400i_job_time_limit_seconds = 0;
@@ -12024,11 +12786,12 @@ static int boot_menu_select_program(
             console_write_bytes("\n", 1);
         }
         static const char commands[] =
-            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
+            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, WRKSPLF, DSPSPLF, DLTSPLF, CPYSPLF, PRTSPLF, STRPRTWTR, ENDPRTWTR, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
         console_write_bytes(commands, sizeof(commands) - 1U);
         console_write_bytes("Open400i> ", 10);
         (void)console_read_command(command, sizeof(command));
         }
+        if (spool_start(command) < 0) continue;
         if (command_equals(command, "MENU") || command_equals(command, "GO MAIN")) {
             work_kind = -1;
             menu_active = 1;
@@ -12066,6 +12829,13 @@ static int boot_menu_select_program(
                 "CRTDTAQ library/name MAXLEN(n) [KEYLEN(k)] makes a data queue; SNDDTAQ queue text,\n"
                 "  DSPDTAQ queue, CLRDTAQ queue (scripts take entries with RCVDTAQ).\n"
                 "WRKDTAQ [library] lists data queues with their entries and lengths.\n"
+                "OUTPUT(*PRINT) at the end of a DSP or WRK command, HELP, SQL or CALL writes\n"
+                "  its output to a spooled file instead of the screen (CALL: what the program\n"
+                "  writes). WRKSPLF lists your\n"
+                "  spooled files; DSPSPLF n, DLTSPLF n|*ALL, CPYSPLF n TOSTMF(name).\n"
+                "PRTSPLF n prints a spooled file; STRPRTWTR prints each new one as it is\n"
+                "  made, ENDPRTWTR stops that. The printer is a QEMU virtual terminal\n"
+                "  that make run writes to build/printer.txt (run.sh: printer.txt).\n"
                 "WRKOBJ lists readable objects with owners; WRKJOBQ lists pending jobs.\n"
                 "CALL program [PARM(a 'b c')] runs a program now with up to 4 parameters.\n"
                 "  A program that is not in the catalog runs from its stream file NAME.PGM.\n"
@@ -12114,6 +12884,10 @@ static int boot_menu_select_program(
                 "HELP name shows only that command's help (HELP CRTPF).\n"
                 "On the menus' command line, a command name and F4 open a screen with\n"
                 "  a field for each of its parameters (MENU shows the menus).\n"
+                "F1 on a menu explains its options; a command name or option number\n"
+                "  and F1 show that command's help. F1 on a list explains its options.\n"
+                "F9 on a menu's command line brings back the commands run there, newest\n"
+                "  first (the last 10).\n"
                 "SIGNOFF halts.\n";
             while (*help_topic == ' ') ++help_topic;
             if (*help_topic == '\0') {
@@ -12262,6 +13036,43 @@ static int boot_menu_select_program(
         }
         if (command_equals(command, "WRKSTMF")) {
             command_work_stream_files(user_id);
+            continue;
+        }
+        if (command_equals(command, "WRKSPLF")) {
+            command_work_spooled_files(user_id);
+            continue;
+        }
+        if ((arguments = command_argument(command, "DSPSPLF")) != 0) {
+            command_display_spooled_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "DLTSPLF")) != 0) {
+            command_delete_spooled_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "CPYSPLF")) != 0) {
+            command_copy_spooled_file(user_id, arguments);
+            continue;
+        }
+        if ((arguments = command_argument(command, "PRTSPLF")) != 0) {
+            command_print_spooled_file(user_id, arguments);
+            continue;
+        }
+        if (command_equals(command, "STRPRTWTR")) {
+            if (!printer_present()) {
+                console_failure(OPEN400I_MSG_NOTFOUND,
+                                "No printer: start QEMU with one (make run does; see HELP PRTSPLF).\n");
+            } else {
+                printer_writer_on = 1;
+                command_completed = 1;
+                console_write_text("Printer writer started: new spooled files print by themselves.\n");
+            }
+            continue;
+        }
+        if (command_equals(command, "ENDPRTWTR")) {
+            printer_writer_on = 0;
+            command_completed = 1;
+            console_write_text("Printer writer ended; PRTSPLF n still prints one.\n");
             continue;
         }
         if ((arguments = command_argument(command, "DSPSTMF")) != 0) {
@@ -13297,7 +14108,7 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
     /* Make early boot observable before adding drivers and a shell. */
     /* These constants are packed in display order for the PAPR hcall ABI. */
     console_write_word(0x4F70656E34303069ULL, 8); /* "Open400i" */
-    console_write_word(0x20302E362E302062ULL, 8); /* " 0.6.0 b" (VERSION) */
+    console_write_word(0x20302E382E302062ULL, 8); /* " 0.8.0 b" (VERSION) */
     console_write_word(0x6F6F746564206F6EULL, 8); /* "ooted on" */
     console_write_word(0x2051454D55207073ULL, 8); /* " QEMU ps" */
     console_write_word(0x65726965730D0A00ULL, 7); /* "eries\r\n" */

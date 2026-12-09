@@ -652,6 +652,8 @@ int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
         if (aid == 0x37U || aid == 0xF4U) return -7;
         if (aid == 0x38U || aid == 0xF5U) return -8;
         if (prompt_keys && aid == 0x34U) return -4;
+        if ((prompt_keys || extra_keys) && aid == 0x31U) return -1;
+        if (prompt_keys && aid == 0x39U) return -9;
         if (extra_keys && aid == 0x35U) return -5;
         if (extra_keys && aid == 0x36U) return -6;
         if (extra_keys && aid == 0x3BU) return -11;
@@ -706,6 +708,7 @@ int tn5250_read_fields(const uint32_t *rows, const uint32_t *cols, const uint32_
         if (aid == 0x3CU) return -12;
         if (aid == 0x37U || aid == 0xF4U) return -7;
         if (aid == 0x38U || aid == 0xF5U) return -8;
+        if (extra_keys && aid == 0x31U) return -1;
         if (extra_keys && aid == 0x35U) return -5;
         if (extra_keys && aid == 0x36U) return -6;
         if (extra_keys && aid == 0x3BU) return -11;

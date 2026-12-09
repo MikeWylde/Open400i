@@ -34,6 +34,7 @@ library, the messages and the examples are original work.
 make rpg              # build/rpg/out: RPGC.PGM, rpg/librpg.a, rpg/include/rpgrt.h, rpg/rpg.lst
 make check-rpg-model  # host: rpgc + gcc, outputs compared (no QEMU)
 make check-rpg        # QEMU: CRTBNDRPG and CALL of every example inside Open400i
+make check-rpg-screen # QEMU: ordscr.rpgle's order-entry screen over 5250
 ```
 
 `make check-rpg` seeds a disk with occ, rpgc and the library, creates the
@@ -74,6 +75,17 @@ does not matter outside quotes, and an optional `**FREE` line comes first.
   list while compiling (the RECORD_DESCRIBE system call) and declares one
   variable per field: `An` fields become `CHAR(n)`, `Sn` fields `ZONED(n:0)`,
   `L`, `T` and `Z` fields `CHAR(10)`, `CHAR(8)` and `CHAR(19)`.
+- `DCL-F name WORKSTN EXTFILE('LIB/NAME');` names a display file, the
+  screen objects that scripts show with `SNDRCVF` (see the main README,
+  "Screens (display files)"). rpgc reads it while compiling and declares one
+  variable per `IN` or `OUT` field: `An` becomes `CHAR(n)`, `Sn` a whole
+  number of n digits. `EXFMT name;` shows the screen with the variables'
+  values, waits for the operator and puts what was typed back into them;
+  `*IN03` or `*IN12` is on when F3 or F12 ended it. There are no record
+  formats, indicators on fields or subfiles. examples/ordscr.rpgle is an
+  order-entry screen; on the host (check-rpg-model) EXFMT prints the values
+  and reads `NAME=value` lines until `ENTER`, `F3` or `F12`, and the display
+  file is examples/LIB.NAME.dspf.
 - `DCL-PI *N; parameters; END-PI;` outside a procedure: the program's
   parameters from `CALL name PARM(...)` (at most 4, character or number).
 - `DCL-PROC name; DCL-PI *N [return type]; parameters; END-PI; ...
@@ -219,12 +231,23 @@ list is a partial key (examples/orders.rpgle).
 Embedded SQL (`exec sql ...;`, compiled with `CRTSQLRPG`) is described in
 [languages/sql](../sql/README.md).
 
+## Finding mistakes
+
+`DUMP;` (or `DUMP(A);`) prints the program's variables with their values:
+the global variables and program parameters, the first 10 elements of an
+array, data structures as their characters, and the indicators that are on.
+An error that no `MONITOR` catches prints the same list after its message,
+so the values that led to it are on the screen (or in the spooled file with
+`CALL ... OUTPUT(*PRINT)`). examples/dump.rpgle; variables local to a
+procedure are not shown.
+
 ## Not there (yet)
 
 The RPG cycle (a program runs its main part once; `*INLR` is accepted and
 ignored), fixed-form specifications, pointers, edit code `Y`, `TIME` and
 `TIMESTAMP` as types of their own, calling procedures in other programs
-(`EXTPROC`), and display and printer files.
+(`EXTPROC`), printer files, and display files beyond one screen per
+`EXFMT` (no record formats, subfiles or field indicators).
 
 ## How it works
 

@@ -35,7 +35,7 @@ def main():
     files = os.path.join(work, "files")
     shutil.rmtree(files, ignore_errors=True)
     os.makedirs(files)
-    for pf in glob.glob(os.path.join(HERE, "examples", "*.pf")):
+    for pf in glob.glob(os.path.join(HERE, "examples", "*.pf")) + glob.glob(os.path.join(HERE, "examples", "*.dspf")):
         shutil.copy(pf, files)
     env = dict(os.environ, RPG_HOST_FILES=files)
 
@@ -76,7 +76,7 @@ def main():
         if name == "runtime_error.rpgle":
             exe, text = build(source)
             r = run([exe], env) if exe else None
-            if not r or r.returncode != 2 or "RPG0103" not in r.stdout or "never" in r.stdout:
+            if not r or r.returncode != 2 or "RPG0103" not in r.stdout or "never" in r.stdout or "  SMALL          400" not in r.stdout:
                 print(f"FAIL {name}: {text}{r.stdout if r else ''}")
                 failures += 1
             else:

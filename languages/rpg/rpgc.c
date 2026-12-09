@@ -374,6 +374,7 @@ struct File {
     char ftype[MAX_FIELDS];
     int flen[MAX_FIELDS], foff[MAX_FIELDS];
     Sym *fsym[MAX_FIELDS];
+    int workstn; /* a display file (WORKSTN): EXFMT only */
 };
 
 enum { E_NUM, E_STR, E_NAME, E_FIELD, E_BIN, E_NOT, E_NEG, E_SPEC, E_BIF, E_DATE };
@@ -391,7 +392,7 @@ struct Expr {
 
 enum {
     S_ASSIGN, S_IF, S_DOW, S_DOU, S_FOR, S_SELECT, S_ITER, S_LEAVE, S_RETURN, S_DSPLY,
-    S_CALL, S_CLEAR, S_MONITOR, S_FILE, S_EXSR, S_LEAVESR, S_SQL
+    S_CALL, S_CLEAR, S_MONITOR, S_FILE, S_EXSR, S_LEAVESR, S_SQL, S_DUMP
 };
 
 struct Stmt {
@@ -816,6 +817,7 @@ typedef struct {
     int qualified;
     char *extfile;
     int keyed;
+    int workstn;
     Type likeds;
     int has_likeds;
     int pos;          /* POS(n) */
@@ -884,6 +886,10 @@ static void parse_keywords(Keywords *kw, int line)
             kw->qualified = 1;
         } else if (same(w, "KEYED")) {
             kw->keyed = 1;
+        } else if (same(w, "WORKSTN")) {
+            kw->workstn = 1;
+        } else if (same(w, "DISK")) {
+            /* the default */
         } else if (same(w, "EXTFILE")) {
             expect_op("(");
             Tok *s = next_tok();
@@ -1089,6 +1095,77 @@ static void parse_dcl_ds(void)
 }
 
 static int describe_file(const char *name, unsigned char *out, int capacity);
+static int display_file_text(const char *name, char *out, int capacity);
+
+/*
+ * DCL-F name WORKSTN EXTFILE('LIB/NAME') (2026-12-09): an Open400i display
+ * file (the screen objects SNDRCVF shows). Its IN and OUT fields become
+ * variables, CHAR(n) for An and a whole number of n digits for Sn, as the
+ * fields of a record file do. EXFMT name shows it (MI call 32).
+ */
+static void parse_workstn(File *f, Tok *n)
+{
+    static char text[2048];
+    int length = display_file_text(f->ext, text, (int)sizeof(text) - 1);
+    if (length == -2) fail(n->line, "display file %s does not exist", f->ext);
+    if (length == -13) fail(n->line, "not authorized to display file %s", f->ext);
+    if (length < 0) fail(n->line, "cannot read display file %s (code %d)", f->ext, length);
+    text[length] = 0;
+    for (char *line = text; *line;) {
+        char *end = line;
+        while (*end && *end != ';' && *end != '\n') ++end;
+        char saved = *end;
+        *end = 0;
+        /* The first five words: kind, name, row, col, An|Sn. */
+        char words[5][16];
+        int count = 0;
+        for (char *p = line; *p && count < 5;) {
+            while (*p == ' ') ++p;
+            if (!*p) break;
+            int w = 0;
+            while (*p && *p != ' ') {
+                if (w < 15) words[count][w++] = *p;
+                ++p;
+            }
+            words[count++][w] = 0;
+        }
+        if (count == 5 && (same(words[0], "IN") || same(words[0], "OUT"))) {
+            char *uname = upper_n(words[1], (int)strlen(words[1]));
+            int width = atoi(words[4] + 1);
+            char ftype = words[4][0] == 'a' ? 'A' : words[4][0] == 's' ? 'S' : words[4][0];
+            int known = 0;
+            for (int i = 0; i < f->nfields; ++i)
+                if (same(f->fname[i], uname)) known = 1;
+            if (!known) {
+                if (f->nfields == MAX_FIELDS) fail(n->line, "display file %s has more than %d fields", f->ext, MAX_FIELDS);
+                if (strlen(uname) > 10 || (ftype != 'A' && ftype != 'S') || width < 1)
+                    fail(n->line, "display file %s has a field this compiler cannot use: %s", f->ext, line);
+                int i = f->nfields++;
+                strcpy(f->fname[i], uname);
+                f->ftype[i] = ftype;
+                f->flen[i] = width;
+                Sym *s = new_sym(f->fname[i], SY_VAR, n->line);
+                s->t.kind = ftype == 'S' ? TY_NUM : TY_CHAR;
+                s->t.len = width;
+                s->c = mangle("v_", s->name);
+                Sym *old = find_in(globals, s->name);
+                if (old) {
+                    if (old->kind != SY_VAR || old->t.kind != s->t.kind || old->t.len != s->t.len ||
+                        old->t.scale != 0 || old->t.dim)
+                        fail(n->line, "field %s of %s does not match the earlier declaration (line %d)",
+                             s->name, f->ext, old->line);
+                    f->fsym[i] = old;
+                } else {
+                    add_sym(s);
+                    f->fsym[i] = s;
+                }
+            }
+        }
+        *end = saved;
+        line = *end ? end + 1 : end;
+    }
+    if (f->nfields == 0) fail(n->line, "display file %s has no IN or OUT fields", f->ext);
+}
 
 static void parse_dcl_f(void)
 {
@@ -1102,8 +1179,19 @@ static void parse_dcl_f(void)
     f->name = n->s;
     f->cname = mangle("f_", n->s);
     if (!kw.extfile || !strchr(kw.extfile, '/'))
-        fail(n->line, "DCL-F %s needs EXTFILE('LIBRARY/FILE') naming an Open400i record file", n->s);
+        fail(n->line, kw.workstn ? "DCL-F %s WORKSTN needs EXTFILE('LIBRARY/NAME') naming a display file"
+                                 : "DCL-F %s needs EXTFILE('LIBRARY/FILE') naming an Open400i record file", n->s);
     f->ext = kw.extfile;
+    if (kw.workstn) {
+        f->workstn = 1;
+        parse_workstn(f, n);
+        Sym *fs = new_sym(n->s, SY_FILE, n->line);
+        fs->file = f;
+        fs->name = fmt("%s", n->s);
+        files = realloc(files, sizeof(File *) * (size_t)(nfiles + 1));
+        files[nfiles++] = f;
+        return;
+    }
     unsigned char desc[8 + 16 * MAX_FIELDS];
     int count = describe_file(f->ext, desc, (int)sizeof(desc));
     if (count == -2) fail(n->line, "record file %s does not exist", f->ext);
@@ -1380,7 +1468,7 @@ static Stmt *parse_if_rest(int line, Proc *p)
 }
 
 static const char *FILE_OPS[] = {"READE", "READPE", "READP", "READ", "CHAIN", "SETLL", "SETGT",
-                                  "WRITE", "UPDATE", "DELETE", "OPEN", "CLOSE", 0};
+                                  "WRITE", "UPDATE", "DELETE", "OPEN", "CLOSE", "EXFMT", 0};
 
 /* After a file operation's name: "(a : b) FILE;", a key list, rather than
  * the arguments of a procedure call of that name. */
@@ -1521,6 +1609,17 @@ static Stmt *parse_statement(Proc *p)
         if (!is_op(peek(), ";")) s->a = parse_expr();
         expect_end();
         return s;
+    }
+    /* DUMP or DUMP(A): the program's variables on the console (2026-12-09). */
+    if (same(w, "DUMP") && (is_op(peek_at(1), ";") || is_op(peek_at(1), "("))) {
+        next_tok();
+        if (accept_op("(")) {
+            Tok *a = next_tok();
+            if (!(a->kind == T_ID && same(a->s, "A"))) fail(a->line, "DUMP takes only (A)");
+            expect_op(")");
+        }
+        expect_end();
+        return new_stmt(S_DUMP, line);
     }
     if (same(w, "DSPLY")) {
         next_tok();
@@ -1724,9 +1823,31 @@ static int describe_file(const char *name, unsigned char *out, int capacity)
     return (int)__syscall(SYS_RECORD_DESCRIBE, (long)name, (long)strlen(name), (long)out,
                           (long)capacity);
 }
+
+/* A display file is an object: MI call 4 reads it. */
+static int display_file_text(const char *name, char *out, int capacity)
+{
+    return (int)__syscall(4, (long)name, (long)strlen(name), (long)out, (long)capacity);
+}
 #else
 /* Host: the same LIB.FILE.pf text files the host run-time uses (rpghost.h). */
 #include "rpghost.h"
+/* Host: LIB.NAME.dspf beside the record files, the display file's text. */
+static int display_file_text(const char *name, char *out, int capacity)
+{
+    const char *dir = getenv("RPG_HOST_FILES");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/", dir ? dir : ".");
+    size_t at = strlen(path);
+    for (const char *p = name; *p && at + 6 < sizeof(path); ++p) path[at++] = *p == '/' ? '.' : *p;
+    strcpy(path + at, ".dspf");
+    FILE *in = fopen(path, "r");
+    if (!in) return -2;
+    int length = (int)fread(out, 1, (size_t)capacity, in);
+    fclose(in);
+    return length;
+}
+
 static int describe_file(const char *name, unsigned char *out, int capacity)
 {
     RpgHostFile h;
@@ -2702,6 +2823,14 @@ static void gen_file_op(Stmt *s)
     File *f = find_file(s->file);
     if (!f) fail(s->line, "%s is not a file declared with DCL-F", s->file);
     const char *op = s->op;
+    if (f->workstn != same(op, "EXFMT") && !same(op, "OPEN") && !same(op, "CLOSE"))
+        fail(s->line, f->workstn ? "%s is a display file: use EXFMT" : "EXFMT needs a display file (DCL-F ... WORKSTN), and %s is a record file",
+             f->name);
+    if (same(op, "EXFMT")) {
+        if (s->nkeys) fail(s->line, "EXFMT takes only the file name");
+        line_out("%s_exfmt();", f->cname);
+        return;
+    }
     if (same(op, "OPEN") || same(op, "CLOSE")) {
         line_out("/* %s %s: record files need no opening */", op, f->name);
         return;
@@ -2993,6 +3122,9 @@ static void gen_stmt(Stmt *s)
         pop_monitors(loop_mon[loop_depth - 1]);
         line_out(s->kind == S_ITER ? "continue;" : "break;");
         break;
+    case S_DUMP:
+        line_out("rpg_dump(\"DUMP\");");
+        break;
     case S_LEAVESR:
         if (!in_subr) fail(s->line, "LEAVESR outside a subroutine");
         pop_monitors(0);
@@ -3178,6 +3310,39 @@ static void gen_file_functions(void)
 {
     for (int i = 0; i < nfiles; ++i) {
         File *f = files[i];
+        if (f->workstn) {
+            /* Values out as NAME=value lines, the screen, values back in;
+             * *IN03 and *IN12 tell whether F3 or F12 ended it. */
+            Buf *saved = code;
+            code = &out_code;
+            line_out("static void %s_exfmt(void)", f->cname);
+            line_out("{");
+            ++indent;
+            line_out("static char lines[1024];");
+            line_out("int n = 0;");
+            for (int k = 0; k < f->nfields; ++k) {
+                Sym *s = f->fsym[k];
+                if (s->t.kind == TY_NUM)
+                    line_out("n = rpg_scr_put_num(lines, n, \"%s\", %s);", f->fname[k], s->c);
+                else
+                    line_out("n = rpg_scr_put_char(lines, n, \"%s\", %s, %d);", f->fname[k], s->c, f->flen[k]);
+            }
+            line_out("int key = rpg_exfmt(\"%s\", lines, &n, (int)sizeof(lines));", f->ext);
+            for (int k = 0; k < f->nfields; ++k) {
+                Sym *s = f->fsym[k];
+                if (s->t.kind == TY_NUM)
+                    line_out("%s = rpg_scr_get_num(lines, n, \"%s\", %s, %d);", s->c, f->fname[k], s->c, f->flen[k]);
+                else
+                    line_out("rpg_scr_get_char(lines, n, \"%s\", %s, %d);", f->fname[k], s->c, f->flen[k]);
+            }
+            line_out("rpg_in[3] = key == 3 ? '1' : '0';");
+            line_out("rpg_in[12] = key == 12 ? '1' : '0';");
+            --indent;
+            line_out("}");
+            line_out("");
+            code = saved;
+            continue;
+        }
         bprintf(&out_data, "static RpgFile %s = {\"%s\", \"%s\", %d, %d, %d, {", f->cname, f->ext, f->name,
                 f->rcdlen, f->keylen, f->nparts);
         for (int k = 0; k < f->nparts; ++k) bprintf(&out_data, "%s%d", k ? ", " : "", f->foff[f->part[k]]);
@@ -3296,6 +3461,43 @@ static void gen_proc_body(Proc *p)
     gen_proc = 0;
 }
 
+/* One variable (or array element `element`) for rpg_dump_vars(). */
+static void dump_one(Sym *s, const char *lv, const char *label)
+{
+    switch (s->t.kind) {
+    case TY_NUM: line_out("rpg_dump_num(%s, %s, %d);", label, lv, s->t.scale); break;
+    case TY_CHAR: line_out("rpg_dump_char(%s, %s, %d);", label, lv, s->t.len); break;
+    case TY_VARCHAR: line_out("rpg_dump_char(%s, (%s).d, (%s).len);", label, lv, lv); break;
+    case TY_IND: line_out("rpg_dump_char(%s, &(%s), 1);", label, lv); break;
+    case TY_DS: line_out("rpg_dump_char(%s, (%s).b, %d);", label, lv, s->t.ds->size); break;
+    }
+}
+
+/* rpg_dump_vars(): what DUMP and an unhandled error show (2026-12-09). */
+static void gen_dump_function(void)
+{
+    line_out("static void rpg_dump_vars(void)");
+    line_out("{");
+    ++indent;
+    for (int pass = 0; pass < 2; ++pass)
+        for (Sym *s = pass ? main_params : globals; s; s = s->next) {
+            if (s->kind != SY_VAR || (!pass && s->inz_set < 0)) continue;
+            if (s->t.dim) {
+                int shown = s->t.dim < 10 ? s->t.dim : 10;
+                for (int i = 0; i < shown; ++i)
+                    dump_one(s, fmt("%s[%d]", s->c, i), fmt("\"%s(%d)\"", s->name, i + 1));
+                if (s->t.dim > shown)
+                    line_out("rpg_dump_more(\"%s\", %d);", s->name, s->t.dim - shown);
+            } else {
+                dump_one(s, s->c, fmt("\"%s\"", s->name));
+            }
+        }
+    line_out("rpg_dump_indicators();");
+    --indent;
+    line_out("}");
+    line_out("");
+}
+
 static void generate(const char *program, Buf *result)
 {
     /* globals */
@@ -3327,11 +3529,13 @@ static void generate(const char *program, Buf *result)
         line_out("}");
         line_out("");
     }
+    gen_dump_function();
     line_out("int main(int argc, char **argv)");
     line_out("{");
     ++indent;
     line_out("int __mark = 0;");
     line_out("rpg_begin(\"%s\", argc, argv);", program);
+    line_out("rpg_dump_hook = rpg_dump_vars;");
     for (Sym *s = globals; s; s = s->next)
         if (s->kind == SY_VAR && s->inz_set >= 0) gen_init(s->c, s->t, s->inz, s->inz_set, 0, s->line);
     int index = 0;

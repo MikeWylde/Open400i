@@ -121,7 +121,25 @@ Open400i> CALL CUSTFILE
 Embedded SQL (`EXEC SQL ... END-EXEC`, compiled with `CRTSQLCBL`) is
 described in [languages/sql](../sql/README.md).
 
-Not yet: the screen section.
+## Screens
+
+A program shows an Open400i display file (the screen objects that scripts
+show with `SNDRCVF`; see the main README, "Screens (display files)") with
+
+```cobol
+CALL "O4SCREEN" USING BY CONTENT "DEMO/ORDSCR"
+     BY CONTENT "ITEM" BY REFERENCE WS-ITEM
+     BY CONTENT "QTY"  BY REFERENCE WS-QTY
+     BY REFERENCE WS-KEY
+```
+
+After the display file come pairs: a field's name in the display file and
+the item that holds its value. The values are shown, the operator edits the
+input fields, and what was typed comes back into the items. A last item
+without a name gets the key that ended the screen: 0 Enter, 3 F3, 12 F12.
+`RETURN-CODE` is 0, or -2 (no such display file), -13 (not authorized) or
+-22 (not valid). examples/ordscr.cob is an order-entry screen, checked over
+5250 by `make check-cobol-screen`. The SCREEN SECTION is not supported.
 
 ## Building it
 
@@ -156,6 +174,7 @@ an Open400i disk needs, as `NAME=PATH` lines for
 ```bash
 make cobol            # build/cobol/out (needs the network the first time)
 make check-cobol      # CRTBNDCBL and CALL of the examples in QEMU
+make check-cobol-screen # ordscr.cob's order-entry screen over 5250
 ```
 
 GnuCOBOL is free software under the GNU GPL (the compiler) and LGPL (libcob);

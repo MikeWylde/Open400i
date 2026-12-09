@@ -1,0 +1,5 @@
+EXFMT  DEMO/ORDSCR:ITEM= QTY=0 MSG=Type an item and a quantity. 
+EXFMT  DEMO/ORDSCR:ITEM=BOLT QTY=0 MSG=Item and quantity are needed. 
+EXFMT  DEMO/ORDSCR:ITEM= QTY=0 MSG=Order taken: BOLT 
+EXFMT  DEMO/ORDSCR:ITEM= QTY=0 MSG=Order taken: NUT 
+DSPLY  Orders: 2, items: 17

@@ -152,6 +152,19 @@ long long rpg_parm_num(int index, int scale);
 /* Record files. A record's fields are text: A fields blank-padded, S fields
  * digits with leading zeros and maybe a leading '-'. */
 long long rpg_get_snum(const char *p, int length);
+/* DUMP, and the dump after an unhandled error (2026-12-09). */
+extern void (*rpg_dump_hook)(void);
+void rpg_dump(const char *why);
+void rpg_dump_num(const char *name, long long value, int scale);
+void rpg_dump_char(const char *name, const char *p, int length);
+void rpg_dump_more(const char *name, int count);
+void rpg_dump_indicators(void);
+/* EXFMT (2026-12-09): a display file shown with NAME=value lines. */
+int rpg_scr_put_char(char *lines, int n, const char *name, const char *value, int length);
+int rpg_scr_put_num(char *lines, int n, const char *name, long long value);
+int rpg_exfmt(const char *file, char *lines, int *n, int capacity);
+void rpg_scr_get_char(const char *lines, int n, const char *name, char *value, int length);
+long long rpg_scr_get_num(const char *lines, int n, const char *name, long long old, int digits);
 void rpg_put_snum(char *p, int length, long long value, const char *name);
 void rpg_put_text(char *p, int length, RpgStr value);
 /* Keys are the key fields one after another, in key order; `parts` of

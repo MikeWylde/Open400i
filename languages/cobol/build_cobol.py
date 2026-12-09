@@ -43,12 +43,29 @@ CROSS = "powerpc64-linux-gnu"
 CROSS_CC = f"{CROSS}-gcc -std=gnu11"
 
 
+# Tools the cross build needs, with the Ubuntu/Debian package of each. GMP's
+# configure stops without m4.
+NEEDED_TOOLS = [(f"{CROSS}-gcc", "gcc-powerpc64-linux-gnu"),
+                (f"{CROSS}-ar", "binutils-powerpc64-linux-gnu"),
+                ("m4", "m4"), ("make", "make")]
+
+
+def check_tools():
+    missing = [package for tool, package in NEEDED_TOOLS if shutil.which(tool) is None]
+    if missing:
+        sys.exit("build_cobol: missing tools for the COBOL build. On Ubuntu or Debian:\n"
+                 f"  sudo apt install {' '.join(missing)}\nthen run make cobol again.")
+
+
 def run(command, cwd, log):
     print(f"  {os.path.basename(log)}: {command if isinstance(command, str) else ' '.join(command)}")
     with open(log, "w") as out:
         r = subprocess.run(command, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                            shell=isinstance(command, str))
     if r.returncode != 0:
+        # The end of the log usually names the cause (configure: error: ...).
+        tail = open(log, errors="replace").read().splitlines()[-12:]
+        print("\n".join("    " + line for line in tail), file=sys.stderr)
         sys.exit(f"build_cobol: failed, see {log}")
 
 
@@ -286,6 +303,7 @@ def main():
     tarballs = None
     if "--tarballs" in sys.argv:
         tarballs = os.path.abspath(sys.argv[sys.argv.index("--tarballs") + 1])
+    check_tools()
     sources = fetch(work, tarballs)
     gmp_src, cob_src = sources["gmp"], sources["gnucobol"]
     patch_call(cob_src)
@@ -332,7 +350,7 @@ def main():
     # Open400i's additions to libcob (CALL of programs, record files),
     # compiled like call.c.
     call_job = [j for j in compile_commands(cob_gcc) if j[2].endswith("call.c")][0]
-    for source in ("open400i_call.c", "open400i_fileio.c", "open400i_sql.c"):
+    for source in ("open400i_call.c", "open400i_fileio.c", "open400i_sql.c", "open400i_screen.c"):
         bridge = os.path.join(cob_occ, source[:-2] + ".o")
         r = subprocess.run([occ, "-c", "-o", bridge, "-I" + os.path.join(cob_occ, "config")] + call_job[1]
                            + ["-I" + cob_src, "-I" + os.path.join(cob_src, "libcob"), os.path.join(HERE, source)],

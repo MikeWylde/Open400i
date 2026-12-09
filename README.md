@@ -24,16 +24,16 @@ sudo apt install qemu-system-ppc
 `make release`): check it and unpack it.
 
 ```bash
-sha256sum open400i-0.6.0.tar.gz   # compare with the published checksum
-tar xzf open400i-0.6.0.tar.gz
-cd open400i-0.6.0
+sha256sum open400i-0.8.0.tar.gz   # compare with the published checksum
+tar xzf open400i-0.8.0.tar.gz
+cd open400i-0.8.0
 sha256sum -c SHA256SUMS
 ```
 
 **From source**, which also needs GNU Make and the PPC64 cross compiler:
 
 ```bash
-sudo apt install build-essential make gcc-powerpc64-linux-gnu \
+sudo apt install build-essential make m4 gcc-powerpc64-linux-gnu \
   binutils-powerpc64-linux-gnu qemu-system-ppc
 git clone https://github.com/MikeWylde/Open400i.git
 cd Open400i
@@ -63,7 +63,8 @@ SIGNOFF
 ```
 
 4. To try the compilers (C, COBOL, RPG and embedded SQL) in a source
-   tree, run `make cobol rpg sql` once (it downloads GnuCOBOL and GMP),
+   tree, run `make cobol rpg sql` once (it downloads GnuCOBOL and GMP and
+   needs the source-install packages above, including `m4`),
    then `make run-languages`. That disk has the compilers and examples;
    sign on and type `DSPSTMF try.txt` for what to type next.
 5. For a 5250 terminal, start the release's `run.sh` (it forwards port

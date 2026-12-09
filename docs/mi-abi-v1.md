@@ -191,6 +191,22 @@ waiting callers) aside, with its registers, and copies them back when the
 called program ends; each active program has its own exception stack. RPG
 `DCL-PR ... EXTPGM` calls use it.
 
+Call 32 (2026-12-09), SCREEN (`r3` display file name, `r4` name length,
+`r5` field values, `r6` their length, `r7` the buffer's capacity, at most
+4096): shows a display file (the objects SNDRCVF shows) for the program.
+The values are lines `NAME=value`, one per field the display file names
+(at most 15 names of 1-10 letters, digits or `_`, not starting with `Q_`;
+values of at most 32 characters). The input fields are edited together
+(on a 5250 session as one screen; on the console Tab moves between them),
+number fields must hold whole numbers, and F7/F8 page a list. The kernel
+then writes every name's value back into the buffer as lines and returns
+the key that ended the screen (0 Enter, 3 F3, 12 F12) plus the new length
+shifted left 16 bits. -22 when the lines are malformed or the display file
+is not valid (a message says why), -2 no such display file, -13 not
+authorized, -90 the answer does not fit. `open400i_screen()` in
+`open400i_abi.h` wraps it; `apps/mi/screen_form.c` is an order-entry
+example (`make check-program-screen`).
+
 Call 29 (2026-12-07), SET_PARAMETER (`r3` index, `r4` value, `r5` length):
 replaces the program's parameter `index` (from 0) with up to 32 bytes, for
 a CALL_PROGRAM caller to get back (-61 when there is no such parameter).

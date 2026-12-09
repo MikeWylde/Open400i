@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OPEN400I_NAME       "Open400i"
-#define OPEN400I_VERSION    "0.6.0"
+#define OPEN400I_VERSION    "0.8.0"
 /* Shown by SUPPORT (main menu option 9); put the donation page here. */
 /* The project's source repository, shown by ABOUT. */
 #define OPEN400I_SOURCE_URL "https://github.com/MikeWylde/Open400i"
@@ -22,6 +22,9 @@
 
 /* Device-tree node unit address; this is not a memory-mapped UART register. */
 #define OPEN400I_VTY_REG    0x71000000ULL
+/* The printer (2026-12-09): a second virtual terminal, when QEMU has one
+ * at this address (-device spapr-vty,chardev=...,reg=0x71000020). */
+#define OPEN400I_PRINTER_REG 0x71000020ULL
 /*
  * Program files are read into this area before loading (2026-12-07: 32 MiB
  * at 128 MiB; 2 MiB at 32 MiB before). page_alloc never hands it out.
@@ -147,6 +150,8 @@ void tn5250_hide_fields(uint32_t mask);
 void tn5250_push_keys(const char *text, uint32_t length);
 void tn5250_extra_keys(int on);
 void tn5250_prompt_key(int on);
+/* Set while a program's SYS_WRITE output is written (kernel/user.c). */
+extern int console_from_program;
 void tn5250_set_message_light(int on);
 int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
                      uint32_t *length);
@@ -181,6 +186,9 @@ extern uint64_t open400i_timebase_hz;
 int64_t open400i_clock_unix_seconds(void);
 /* One line typed on the console for a program (INPUT system call). */
 uint32_t open400i_console_input(char *output, uint32_t capacity);
+/* MI call 32: a display file for a program (kernel.c, program_screen). */
+int program_screen(uint32_t user_id, const char *name, uint32_t name_length,
+                   char *fields, uint32_t length, uint32_t capacity);
 int stream_file_init(void);
 int stream_file_name_valid(const char *name, uint32_t length);
 int stream_file_size(uint32_t user_id, const char *name, uint32_t length);

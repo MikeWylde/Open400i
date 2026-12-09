@@ -190,7 +190,18 @@ enum open400i_syscall_number {
      * A program's transaction (BEGIN) ends with the program. Embedded
      * SQL (languages/sql) is built on it.
      */
-    OPEN400I_SYS_SQL = 31
+    OPEN400I_SYS_SQL = 31,
+    /*
+     * Call 32 (2026-12-09), SCREEN: r3 display file name, r4 name length,
+     * r5 field values, r6 their length, r7 the buffer's capacity. The
+     * values are lines "NAME=value" (newline-separated, at most 16 names
+     * of 1-10 letters, digits or _, values of at most 32 characters). The
+     * kernel shows the display file (as SNDRCVF does, IN fields edited
+     * together), then writes every name's value back into the buffer the
+     * same way. Returns the key that ended the screen (0 Enter, 3 F3,
+     * 12 F12) plus the new length << 16, or a negative errno.
+     */
+    OPEN400I_SYS_SCREEN = 32
 };
 enum {
     OPEN400I_RECORD_FIRST = 1, /* lowest key */
@@ -261,6 +272,22 @@ static inline long open400i_object_put(const char *name, uint64_t name_length,
     return open400i_syscall6(OPEN400I_SYS_OBJECT_PUT, (uintptr_t)name,
                              name_length, (uintptr_t)data, data_length,
                              0, 0);
+}
+
+/*
+ * Shows display file `name` with the values in `fields` ("NAME=value"
+ * lines, `length` bytes); the values come back in `fields` (up to
+ * `capacity` bytes), *length is their new length. Returns 0 (Enter), 3 (F3),
+ * 12 (F12), or a negative errno.
+ */
+static inline long open400i_screen(const char *name, uint64_t name_length,
+                                   char *fields, uint64_t *length, uint64_t capacity)
+{
+    long result = open400i_syscall6(OPEN400I_SYS_SCREEN, (uintptr_t)name, name_length,
+                                    (uintptr_t)fields, *length, capacity, 0);
+    if (result < 0) return result;
+    *length = (uint64_t)result >> 16;
+    return result & 0xFFFF;
 }
 
 static inline long open400i_object_get(const char *name, uint64_t name_length,

@@ -89,6 +89,54 @@ const char *rpg_last_error(void)
     return last_error;
 }
 
+/* ------------------------------------------------------------------ */
+/* DUMP (2026-12-09)                                                    */
+/* ------------------------------------------------------------------ */
+
+void (*rpg_dump_hook)(void);
+
+void rpg_dump(const char *why)
+{
+    printf("Dump of program %s (%s at line %d):\n", program_name, why, rpg_line);
+    if (rpg_dump_hook) rpg_dump_hook();
+    fflush(stdout);
+}
+
+void rpg_dump_num(const char *name, long long value, int scale)
+{
+    int mark = rpg_tmp_mark();
+    RpgStr s = rpg_char_num(value, scale);
+    printf("  %-14s %.*s\n", name, s.len, s.p);
+    rpg_tmp_release(mark);
+}
+
+/* Characters in quotes, without trailing blanks; other bytes as '.'. */
+void rpg_dump_char(const char *name, const char *p, int length)
+{
+    int n = length;
+    while (n > 0 && p[n - 1] == ' ') --n;
+    printf("  %-14s '", name);
+    for (int i = 0; i < n && i < 60; ++i) putchar(p[i] >= ' ' && p[i] <= '~' ? p[i] : '.');
+    printf("'%s\n", n > 60 ? "..." : "");
+}
+
+void rpg_dump_more(const char *name, int count)
+{
+    printf("  %-14s (%d more elements)\n", name, count);
+}
+
+void rpg_dump_indicators(void)
+{
+    int any = 0;
+    for (int i = 1; i < 100; ++i)
+        if (rpg_in[i] == '1') {
+            printf(any ? " %02d" : "  Indicators on: %02d", i);
+            any = 1;
+        }
+    if (rpg_inlr == '1') printf(any ? " LR" : "  Indicators on: LR"), any = 1;
+    if (any) putchar('\n');
+}
+
 void rpg_error(const char *id, const char *text, const char *detail)
 {
     snprintf(last_error, sizeof(last_error), "%s", id);
@@ -98,6 +146,12 @@ void rpg_error(const char *id, const char *text, const char *detail)
     }
     printf("%s %s: %s%s%s (statement at line %d)\n", id, program_name, text,
            detail ? ": " : "", detail ? detail : "", rpg_line);
+    if (rpg_dump_hook) {
+        void (*hook)(void) = rpg_dump_hook;
+        rpg_dump_hook = 0; /* an error while dumping ends at once */
+        printf("Dump of program %s (error at line %d):\n", program_name, rpg_line);
+        hook();
+    }
     printf("Program %s ended because of the error.\n", program_name);
     exit(2);
 }
@@ -877,6 +931,118 @@ void rpg_dsply(RpgStr s)
 
 /* DSPLY with a response: shows the text, then reads one line (console
  * input on Open400i, stdin on the host). */
+/* ------------------------------------------------------------------ */
+/* EXFMT: display files (2026-12-09)                                    */
+/* ------------------------------------------------------------------ */
+
+int rpg_scr_put_char(char *lines, int n, const char *name, const char *value, int length)
+{
+    while (length > 0 && value[length - 1] == ' ') --length;
+    n += sprintf(lines + n, "%s=", name);
+    memcpy(lines + n, value, (size_t)length);
+    n += length;
+    lines[n++] = '\n';
+    return n;
+}
+
+int rpg_scr_put_num(char *lines, int n, const char *name, long long value)
+{
+    return n + sprintf(lines + n, "%s=%lld\n", name, value);
+}
+
+/* The value of `name` in the lines, or 0 (with *length -1) when absent. */
+static const char *scr_find(const char *lines, int n, const char *name, int *length)
+{
+    size_t name_length = strlen(name);
+    for (int i = 0; i < n;) {
+        int end = i;
+        while (end < n && lines[end] != '\n') ++end;
+        if ((size_t)(end - i) > name_length && memcmp(lines + i, name, name_length) == 0 &&
+            lines[i + (int)name_length] == '=') {
+            *length = end - i - (int)name_length - 1;
+            return lines + i + name_length + 1;
+        }
+        i = end + 1;
+    }
+    *length = -1;
+    return 0;
+}
+
+void rpg_scr_get_char(const char *lines, int n, const char *name, char *value, int length)
+{
+    int got;
+    const char *from = scr_find(lines, n, name, &got);
+    if (!from) return;
+    memset(value, ' ', (size_t)length);
+    memcpy(value, from, (size_t)(got < length ? got : length));
+}
+
+long long rpg_scr_get_num(const char *lines, int n, const char *name, long long old, int digits)
+{
+    int got;
+    const char *from = scr_find(lines, n, name, &got);
+    if (!from || got == 0) return got == 0 ? 0 : old;
+    char text[40];
+    if (got > 39) got = 39;
+    memcpy(text, from, (size_t)got);
+    text[got] = 0;
+    long long value = strtoll(text, 0, 10);
+    long long limit = 1;
+    for (int d = 0; d < digits; ++d) limit *= 10;
+    if (value >= limit || value <= -limit) rpg_error("RPG0103", "a screen value has too many digits", name);
+    return value;
+}
+
+int rpg_exfmt(const char *file, char *lines, int *n, int capacity)
+{
+    fflush(stdout);
+#ifdef __OPEN400I__
+    long r = __syscall(32, (long)file, (long)strlen(file), (long)lines, (long)*n, (long)capacity);
+    if (r < 0) {
+        char detail[24];
+        sprintf(detail, "%s (code %ld)", r == -2 ? "not found" : r == -13 ? "not authorized" : "not valid", r);
+        rpg_error("RPG1201", "EXFMT could not show the display file", detail);
+    }
+    *n = (int)((unsigned long)r >> 16);
+    return (int)(r & 0xFFFF);
+#else
+    /* Host: the values, then input lines NAME=value until ENTER, F3 or F12. */
+    printf("EXFMT  %s:", file);
+    for (int i = 0; i < *n; ++i) putchar(lines[i] == '\n' ? ' ' : lines[i]);
+    putchar('\n');
+    char line[256];
+    while (fgets(line, sizeof(line), stdin)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (strcmp(line, "F3") == 0) return 3;
+        if (strcmp(line, "F12") == 0) return 12;
+        if (strcmp(line, "ENTER") == 0) return 0;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        int length;
+        *eq = 0;
+        char *old = (char *)scr_find(lines, *n, line, &length);
+        if (!old) continue;
+        /* Replace the value: rebuild the lines without it, then add it. */
+        static char copy[1024];
+        int m = 0;
+        for (int i = 0; i < *n;) {
+            int end = i;
+            while (end < *n && lines[end] != '\n') ++end;
+            if (!(lines + i + strlen(line) + 1 == old)) {
+                memcpy(copy + m, lines + i, (size_t)(end - i + 1));
+                m += end - i + 1;
+            }
+            i = end + 1;
+        }
+        m += snprintf(copy + m, sizeof(copy) - (size_t)m, "%s=%s\n", line, eq + 1);
+        if (m > capacity) m = capacity;
+        memcpy(lines, copy, (size_t)m);
+        *n = m;
+    }
+    return 3;
+#endif
+}
+
 RpgStr rpg_dsply_reply(RpgStr s)
 {
     rpg_dsply(s);
