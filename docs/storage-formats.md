@@ -252,14 +252,14 @@ Written by `CRTPF` (2026-12-06). Header (16 bytes): magic `O4PF0001` (8),
 record length (4, 1-128), slot count (4). Then the slots, each a status
 byte (1 active, 0 deleted) followed by the record padded with blanks to the
 record length. Then FNV over everything before it. At most
-(65536 - 20) / (1 + record length) slots (16384 before 2026-12-06, 4096 before format 3; a file over 16384 bytes is stored in hidden parts, see object-storage-v1.md); the RRN is the slot number from 1.
+(131072 - 20) / (1 + record length) slots (65536 before 2026-12-10, 16384 before 2026-12-06, 4096 before format 3; a file over 16384 bytes is stored in hidden parts, see object-storage-v1.md); the RRN is the slot number from 1.
 A file that fails these checks is refused ("Not a record file, or the file
 is damaged.") and never rewritten.
 
 Keyed files (`CRTPF ... KEYLEN(k)`, 2026-12-06) use magic `O4PF0002` and a
 20-byte header: the same three fields, then the key length (4, 1 to the
 record length). The key is the first k bytes of each record and is unique
-among live records. Capacity is (65536 - 24) / (1 + record length). A file
+among live records. Capacity is (131072 - 24) / (1 + record length). A file
 keeps the version it was created with.
 
 Files with fields (`CRTPF ... FIELDS()`, 2026-12-06) use magic `O4PF0003`
@@ -273,7 +273,7 @@ for `L`, 8 for `T`, 19 for `Z`). An `L` field holds `YYYY-MM-DD`, a real day fro
 valid. Older kernels refuse a file with a `Z` field as damaged. The field lengths must add up to
 the record length, and the key length must be 0 or end exactly at a field
 boundary. An `S` field holds digits, right-aligned with leading zeros, and
-may start with `-`. Capacity is (16384 - header - 4) / (1 + record length).
+may start with `-`. Capacity is (131072 - header - 4) / (1 + record length).
 An older kernel reports such a file as damaged and does not change it.
 
 Keyed files with fields (2026-12-07) use magic `O4PF0004`: `CRTPF ...
@@ -283,7 +283,7 @@ an `O4PF0003` file into this format, records unchanged). Header: record
 length, slot count, the file's own key length, field count, key field count
 (0-8), flags (bit 0: the key is unique), logical file count (0-8) and 4
 zero bytes (4 each, 40 bytes); then 16 bytes per field (name 10, type,
-length, decimal places (0 for now), 3 zero bytes); then 8 key bytes, one
+length, decimal places, 3 zero bytes); then 8 key bytes, one
 per key field in key order: the field's index, plus 0x80 when the field
 sorts descending; then 48 bytes per logical file built over this file (its
 name, 32 bytes, uppercase and blank-padded; flags, bit 0 unique; key field
@@ -292,6 +292,14 @@ before. In this format an `S` key field sorts by value (so -20 comes before
 250); equal keys sort by RRN. Every write (through the file or any of its
 logical files) checks the file's own key if it is unique and the key of
 each unique logical file. Older kernels refuse the file as damaged.
+
+Decimal places (2026-12-10): `CRTPF ... FIELDS(PRICE:S7.2)` makes an
+`O4PF0004` file (with the same key it would otherwise have had) and puts 2
+in the field's decimal-places byte. Only `S` fields have places, at most
+their digit count. The record still holds just the digits (`0001250` for
+12.50); the places say where the point goes when the field is typed,
+shown or read by SQL and programs. Kernels before 2026-12-10 refuse a file
+with places as damaged.
 
 ## Logical file, `<LIB>/<NAME>` (user-owned)
 
@@ -320,6 +328,13 @@ the maximum-length word; everything else is the same. A `O4DQ0001` queue
 with a non-zero key length is damaged. The key is the first k bytes of
 each entry, blank-padded; keys need not be unique.
 
+## Message file, `<LIB>/<NAME>` (user-owned)
+
+Written by `CRTMSGF` (2026-12-11). Text: the line `O4MF0001`, then one
+line per message description in the order added: the ID (7 characters),
+a blank, the severity as two digits, a blank, and the text (up to 80
+bytes, no line feeds). At most 100 descriptions; lines end with LF.
+
 ## Save file, `<LIB>/<NAME>` (user-owned)
 
 Written by `SAVLIB` (2026-12-06). Header (28 bytes): magic `O4SF0001` (8),
@@ -339,6 +354,13 @@ bytes), FNV over the part. Restoring checks every part and then the whole
 image, so a missing, damaged or foreign part is refused. Parts are written
 last to first, part 1 last; parts left over from an earlier, larger save
 are deleted afterwards.
+
+Several libraries (2026-12-11, `SAVLIB LIB(a b ...)`, 2-8 libraries) use
+magic `O4SF0003`: library count (1), three zero bytes, the library names
+(16 bytes each, uppercase, zero-filled), object count (4), then the entries
+as above except that the entry's third byte is its library's position in
+the list (0-7). The FNV and the parts work the same way. A save of one
+library is still `O4SF0001`.
 
 ## Library marker, `<LIB>/_LIB`
 

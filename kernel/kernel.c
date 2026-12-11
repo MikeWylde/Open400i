@@ -107,8 +107,18 @@ static int spool_program_only; /* CALL: only the program's own output */
 int console_from_program;
 
 /* Write an arbitrary byte string by packing up to eight bytes per hcall. */
+/* The SQL service slot whose statement is running: its output goes there. */
+static int sql_service_output = -1;
+
+static void sql_service_tick(int level);
+
 void console_write_bytes(const char *bytes, uint64_t length)
 {
+    if (sql_service_output >= 0) {
+        net_service_write((uint32_t)sql_service_output, bytes, length);
+        return;
+    }
+    sql_service_tick(0); /* a long command's output keeps the service alive */
     if (spool_capture_on && (!spool_program_only || console_from_program)) {
         for (uint64_t i = 0; i < length; ++i) {
             char c = bytes[i];
@@ -218,14 +228,44 @@ static void console_remote_event(int event, const uint8_t ip[4])
     if (event == 1 && console_session_profile < 0 && signon_waiting) signon_redraw = 1;
 }
 
+/* The SQL service (below) runs statements only while the console waits at
+ * the command line or the profile prompt, when no command is half done;
+ * meanwhile it greets, signs on and queues (2026-12-11, sql_service_tick). */
+static int sql_service_idle;
+static void sql_service_poll(int level);
+
+/* Devices whose interrupts end the idle wait (0: none, only the tick). */
+static int device_interrupts;
+
+/* Nothing typed: sleep until a device interrupt or the next tick, at most
+ * 10 ms (see user.c). QEMU's console raises no interrupt for a key, so
+ * keys are still found by the tick; LAN frames end the sleep at once. */
+static void console_idle(void)
+{
+    open400i_idle_wait(open400i_timebase_hz / 100U);
+}
+
 static int console_read_char(uint8_t *character)
 {
     net_poll(); /* the network is polled, not interrupt driven */
+    sql_service_poll(sql_service_idle ? 2 : 1);
     console_remote_events();
     if (console_lock_pending && !console_locking) console_unlock();
     if (signon_redraw && signon_waiting && net_remote_mode() == 2) {
         signon_redraw = 0;
         *character = 0x12U; /* ends the profile prompt (see console_read_command) */
+        return 1;
+    }
+    /*
+     * The firmware hands over up to 16 bytes at once. Until 2026-12-11 only
+     * the first was used (the test driver typed slowly enough); since the
+     * console sleeps between ticks, several can be waiting, so the rest
+     * are kept here for the next calls.
+     */
+    static uint8_t typed[16];
+    static uint32_t typed_next, typed_count;
+    if (typed_next < typed_count) {
+        *character = typed[typed_next++];
         return 1;
     }
     register uint64_t r3 __asm__("r3") = 0x54; /* H_GET_TERM_CHAR */
@@ -239,9 +279,12 @@ static int console_read_char(uint8_t *character)
                      : "memory", "r0", "r8", "r9", "r10", "r11", "r12",
                        "cr0", "ctr", "xer", "lr");
     if ((long)r3 != 0 || r4 == 0) return net_remote_read(character);
-    /* Read the first byte as the original one-key menu did. The host test
-     * driver paces line input so the firmware exposes one byte per poll. */
-    *character = (uint8_t)(r5 >> 56);
+    uint64_t count = r4 < 16U ? r4 : 16U;
+    for (uint32_t i = 0; i < count; ++i)
+        typed[i] = (uint8_t)((i < 8U ? r5 : r6) >> (56U - 8U * (i % 8U)));
+    typed_count = (uint32_t)count;
+    typed_next = 1;
+    *character = typed[0];
     return 1;
 }
 
@@ -253,7 +296,7 @@ static uint32_t console_read_line(char *output, uint32_t capacity)
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
-            __asm__ volatile("or 27,27,27" ::: "memory");
+            console_idle();
             continue;
         }
         if (character == '\r' || character == '\n') {
@@ -285,7 +328,7 @@ static uint32_t console_read_command(char *output, uint32_t capacity)
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
-            __asm__ volatile("or 27,27,27" ::: "memory");
+            console_idle();
             continue;
         }
         if (character == 0x12U && signon_waiting) {
@@ -322,7 +365,7 @@ static uint32_t console_read_reply(char *output, uint32_t capacity)
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
-            __asm__ volatile("or 27,27,27" ::: "memory");
+            console_idle();
             continue;
         }
         if (character == '\r' || character == '\n') {
@@ -376,7 +419,10 @@ static void signon_failure_delay(uint32_t index)
     console_write_u32(seconds);
     console_write_text(" s.\n");
     uint64_t end = console_timebase() + (uint64_t)seconds * open400i_timebase_hz;
-    while (console_timebase() < end) net_poll();
+    while (console_timebase() < end) {
+        net_poll();
+        sql_service_tick(1);
+    }
 }
 
 /*
@@ -392,6 +438,7 @@ static void signon_failure_delay(uint32_t index)
 #define OPEN400I_MSG_CALL     3U  /* a called program or script failed */
 #define OPEN400I_MSG_STORAGE  5U  /* storage error */
 #define OPEN400I_MSG_AUTH     13U /* not authorized */
+#define OPEN400I_MSG_LOCKED   16U /* record locked by another job */
 #define OPEN400I_MSG_EXISTS   17U /* already exists */
 #define OPEN400I_MSG_INPUT    22U /* command input not valid */
 #define OPEN400I_MSG_FULL     28U /* file, queue, table or list full */
@@ -451,7 +498,8 @@ static void message_id_format(uint32_t id, char out[7])
  */
 static uint32_t message_severity(uint32_t id)
 {
-    if (id == OPEN400I_MSG_EXISTS || id == OPEN400I_MSG_NODATA) return 20U;
+    if (id == OPEN400I_MSG_EXISTS || id == OPEN400I_MSG_NODATA || id == OPEN400I_MSG_LOCKED)
+        return 20U;
     if (id == OPEN400I_MSG_AUTH || id == OPEN400I_MSG_FULL || id == OPEN400I_MSG_DAMAGED)
         return 40U;
     if (id == OPEN400I_MSG_STORAGE) return 50U;
@@ -1843,7 +1891,9 @@ static const struct open400i_user_profile *boot_menu_select_profile(void)
              */
             char entry[12];
             signon_waiting = 1;
+            sql_service_idle = 1;
             (void)console_read_command(entry, sizeof(entry));
+            sql_service_idle = 0;
             signon_waiting = 0;
             if (entry[0] == (char)0x12) break; /* a 5250 session: its display */
             int found = -1;
@@ -1988,6 +2038,215 @@ static void console_unlock(void)
     console_write_text("Console unlocked.\n");
     tn5250_hint_masked(previous);
     console_locking = 0;
+}
+
+/*
+ * SQL service (2026-12-10): TCP port 4400 takes up to NET_SERVICE_SLOTS
+ * clients at once, each its own SQL session beside the console. A client
+ * signs on with a profile name and password (the same checks, failure
+ * counts and audit entries as the console's sign-on; the profile needs a
+ * current password, set at the console), then sends one SQL statement per
+ * line. After each statement's output comes "OK." or "FAILED OPNnnnn.";
+ * QUIT ends the connection. Statements run with the profile's authority,
+ * between console commands (sql_service_idle), and a transaction belongs
+ * to its connection: it is rolled back when the connection closes. Like
+ * the remote console, nothing is encrypted.
+ *
+ * While a command runs (2026-12-11) the service is still polled: at level 0
+ * (console output) it takes new connections, greets them and reads lines;
+ * at level 1 (between script steps, waits for a key or a delay inside a
+ * command) it also signs on. A statement that arrives meanwhile waits, one
+ * per connection, with a notice ("Waiting: ..."), and runs as soon as the
+ * console is back at its command line (level 2); statements never run in
+ * the middle of a command, whose files may be half changed.
+ */
+#define SQL_SERVICE_LINE 512U
+
+struct sql_client {
+    int stage;       /* 0 none, 1 profile name, 2 password, 3 signed on */
+    int profile;     /* index, or -1 */
+    uint32_t user_id;
+    char line[SQL_SERVICE_LINE];
+    uint32_t used;
+    int too_long;
+    uint8_t last;
+    int waiting;     /* a complete line not handled yet (busy console) */
+};
+
+static uint32_t sql_service_waited; /* statements that had to wait, since boot */
+
+static struct sql_client sql_clients[NET_SERVICE_SLOTS];
+
+static uint32_t sql_service_session(uint32_t slot)
+{
+    return 0x40000000U | (slot + 1U);
+}
+
+static void sql_service_text(uint32_t slot, const char *text)
+{
+    uint32_t n = 0;
+    while (text[n] != '\0') ++n;
+    net_service_write(slot, text, n);
+}
+
+static void sql_service_end(uint32_t slot)
+{
+    struct sql_client *client = &sql_clients[slot];
+    if (client->stage == 3) sql_session_end(sql_service_session(slot));
+    console_clear_bytes(client->line, sizeof(client->line));
+    client->stage = 0;
+    client->profile = -1;
+    client->used = 0;
+    client->waiting = 0;
+    client->too_long = 0;
+}
+
+static void sql_service_line(uint32_t slot)
+{
+    struct sql_client *client = &sql_clients[slot];
+    client->line[client->used] = '\0';
+    if (client->stage == 1) {
+        client->profile = client->used != 0 ? profile_store_find(client->line) : -1;
+        client->stage = 2;
+        sql_service_text(slot, "Password: ");
+        return;
+    }
+    if (client->stage == 2) {
+        const struct open400i_user_profile *profile =
+            client->profile >= 0 ? profile_store_get((uint32_t)client->profile) : 0;
+        uint32_t index = (uint32_t)client->profile;
+        signon_set_today();
+        int good = profile != 0 && (profile->flags & OPEN400I_PROFILE_DISABLED) == 0U &&
+                   profile_store_has_password(index) &&
+                   profile_store_authenticate(index, client->line, client->used);
+        console_clear_bytes(client->line, sizeof(client->line));
+        if (!good) {
+            if (profile != 0 && (profile->flags & OPEN400I_PROFILE_DISABLED) != 0U) {
+                audit_record(AUDIT_EVENT_SIGNON_DISABLED, 0U, profile->name, profile->user_id);
+            } else if (profile != 0 && profile_store_has_password(index)) {
+                audit_record(AUDIT_EVENT_SIGNON_FAILED, 0U, profile->name, profile->user_id);
+                if (profile_store_record_signon(index, 0) > 0)
+                    audit_record(AUDIT_EVENT_LOCKED, 0U, profile->name, profile->user_id);
+            }
+            sql_service_text(slot, "Sign-on failed.\n");
+            net_service_close(slot);
+            sql_service_end(slot);
+            return;
+        }
+        if ((profile->flags & OPEN400I_PROFILE_PWDEXP) != 0U || signon_password_too_old(profile)) {
+            sql_service_text(slot, "The password has expired; change it at the console first.\n");
+            net_service_close(slot);
+            sql_service_end(slot);
+            return;
+        }
+        (void)profile_store_record_signon(index, 1);
+        audit_record(AUDIT_EVENT_SIGNON, profile->user_id, 0, 0U);
+        client->user_id = profile->user_id;
+        client->stage = 3;
+        sql_service_text(slot, "Signed on as ");
+        sql_service_text(slot, profile->name);
+        sql_service_text(slot, ". One SQL statement per line; QUIT ends.\n");
+        return;
+    }
+    if (client->used == 0) return;
+    if (command_equals(client->line, "QUIT")) {
+        sql_service_text(slot, "Bye.\n");
+        net_service_close(slot);
+        sql_service_end(slot);
+        return;
+    }
+    failure_message_id = 0;
+    int ok;
+    if (client->too_long) {
+        sql_service_text(slot, "The statement is longer than 511 characters.\n");
+        failure_message_id = OPEN400I_MSG_TOOLONG;
+        ok = 0;
+    } else {
+        sql_service_output = (int)slot;
+        ok = sql_execute(client->user_id, sql_service_session(slot), client->line);
+        sql_service_output = -1;
+    }
+    if (ok) {
+        sql_service_text(slot, "OK.\n");
+        return;
+    }
+    char id[16] = "FAILED OPN0000.";
+    uint32_t number = failure_message_id != 0 ? failure_message_id : OPEN400I_MSG_FAILED;
+    for (uint32_t i = 0; i < 4U; ++i) {
+        id[13U - i] = (char)('0' + number % 10U);
+        number /= 10U;
+    }
+    sql_service_text(slot, id);
+    sql_service_text(slot, "\n");
+}
+
+/* A complete line is handled at this level: sign-on from 1, statements at 2. */
+static int sql_service_ready(const struct sql_client *client, int level)
+{
+    return level >= 2 || (level == 1 && client->stage != 3);
+}
+
+static void sql_service_poll(int level)
+{
+    static int busy;
+    if (busy) return;
+    busy = 1;
+    for (uint32_t slot = 0; slot < NET_SERVICE_SLOTS; ++slot) {
+        struct sql_client *client = &sql_clients[slot];
+        uint8_t ip[4];
+        int event = net_service_event(slot, ip);
+        if ((event & 2) != 0 || (client->stage != 0 && !net_service_connected(slot)))
+            sql_service_end(slot);
+        if ((event & 1) != 0 && net_service_connected(slot)) {
+            sql_service_end(slot);
+            client->stage = 1;
+            sql_service_text(slot, "Open400i SQL service\nProfile: ");
+        }
+        if (client->waiting && client->stage != 0 && sql_service_ready(client, level)) {
+            sql_service_line(slot);
+            client->used = 0;
+            client->too_long = 0;
+            client->waiting = 0;
+        }
+        uint8_t byte = 0;
+        while (client->stage != 0 && !client->waiting && net_service_read(slot, &byte)) {
+            uint8_t previous = client->last;
+            client->last = byte;
+            if (byte == '\n' && previous == '\r') continue;
+            if (byte == '\r' || byte == '\n') {
+                if (!sql_service_ready(client, level)) {
+                    /* The console is busy: the line waits (and the rest
+                     * stays in the connection's receive buffer). */
+                    client->waiting = 1;
+                    if (client->stage == 3 && client->used != 0) {
+                        ++sql_service_waited;
+                        sql_service_text(slot, "Waiting: the system is running a command; "
+                                               "the statement runs when it ends.\n");
+                    }
+                    break;
+                }
+                sql_service_line(slot);
+                client->used = 0;
+                client->too_long = 0;
+                continue;
+            }
+            if (client->used + 1U < SQL_SERVICE_LINE) client->line[client->used++] = (char)byte;
+            else client->too_long = 1;
+        }
+    }
+    busy = 0;
+}
+
+/* The service while a command runs: at most every 20 ms (see above). */
+static void sql_service_tick(int level)
+{
+    static uint64_t next;
+    if (sql_service_output >= 0 || sql_service_idle) return;
+    uint64_t now = console_timebase();
+    if (now < next) return;
+    next = now + open400i_timebase_hz / 50U;
+    net_poll();
+    sql_service_poll(level);
 }
 
 static int command_equals(const char *left, const char *right)
@@ -3770,7 +4029,9 @@ static int script_store_reference(const char *reference, const char *text,
  * CALL step: load and run one catalog program inside the script job. Its
  * output reaches the console, so the script's capture records it too.
  */
-static int script_call(const char *arguments,
+static uint32_t stream_program_file(const char *program, char file[STREAM_FILE_NAME_BYTES]);
+
+static int script_call(uint32_t user_id, const char *arguments,
                        const struct open400i_program_entry *programs,
                        uint32_t program_count)
 {
@@ -3780,14 +4041,22 @@ static int script_call(const char *arguments,
     uint32_t index = program_count;
     for (uint32_t i = 0; i < program_count; ++i)
         if (command_equals(name, programs[i].name)) index = i;
-    if (index == program_count) {
-        user_program_clear_parameters();
-        console_failure(OPEN400I_MSG_NOTFOUND, "Program not in the catalog.\n");
-        return SCRIPT_CALL_FAILED;
-    }
     uint64_t size = 0;
     uint8_t *image = (uint8_t *)OPEN400I_PROGRAM_STAGING;
-    if (vscsi_load_program(index, image, OPEN400I_PROGRAM_MAX, &size) != 0) {
+    if (index == program_count) {
+        /* A compiled program: the stream file NAME.PGM (2026-12-10). */
+        char file[STREAM_FILE_NAME_BYTES];
+        uint32_t file_length = stream_program_file(name, file);
+        int read = file_length == 0 ? -2 :
+            stream_file_read(user_id, file, file_length, 0, image, (uint32_t)OPEN400I_PROGRAM_MAX);
+        int whole = file_length == 0 ? -2 : stream_file_size(user_id, file, file_length);
+        if (read <= 0 || read != whole) {
+            user_program_clear_parameters();
+            console_failure(OPEN400I_MSG_NOTFOUND, "Program not in the catalog. No stream file NAME.PGM either.\n");
+            return SCRIPT_CALL_FAILED;
+        }
+        size = (uint64_t)read;
+    } else if (vscsi_load_program(index, image, OPEN400I_PROGRAM_MAX, &size) != 0) {
         console_failure(OPEN400I_MSG_STORAGE, "Program load failed.\n");
         return SCRIPT_CALL_FAILED;
     }
@@ -3863,14 +4132,27 @@ static int record_file_command(const char *command, const char **arguments)
     if ((*arguments = command_argument(command, "SQL")) != 0) return 19;
     if ((*arguments = command_argument(command, "CRTLF")) != 0) return 20;
     if ((*arguments = command_argument(command, "DSPDBR")) != 0) return 21;
+    if ((*arguments = command_argument(command, "CRTMSGF")) != 0) return 22;
+    if ((*arguments = command_argument(command, "ADDMSGD")) != 0) return 23;
+    if ((*arguments = command_argument(command, "RMVMSGD")) != 0) return 24;
+    /* DSPMSGD alone lists the system's failure IDs (the command loop). */
+    if ((*arguments = command_argument(command, "DSPMSGD")) != 0 && **arguments != '\0')
+        return 25;
     return -1;
 }
+
+#define SCRIPT_NOT_COMPILE (-100)
+static int script_compile(uint32_t user_id, const char *command,
+                          const struct open400i_program_entry *programs,
+                          uint32_t program_count);
 
 static int script_dispatch(uint32_t user_id, const char *command,
                            const struct open400i_program_entry *programs,
                            uint32_t program_count)
 {
     const char *arguments;
+    int compiled = script_compile(user_id, command, programs, program_count);
+    if (compiled != SCRIPT_NOT_COMPILE) return compiled;
     int file_command = record_file_command(command, &arguments);
     if (file_command >= 0) {
         command_completed = 0;
@@ -3902,7 +4184,7 @@ static int script_dispatch(uint32_t user_id, const char *command,
     if ((arguments = command_argument(command, "CALL SCRIPT")) != 0)
         return script_call_script(user_id, arguments, programs, program_count);
     if ((arguments = command_argument(command, "CALL")) != 0 && *arguments != '\0')
-        return script_call(arguments, programs, program_count);
+        return script_call(user_id, arguments, programs, program_count);
     if ((arguments = command_argument(command, "SNDMSG")) != 0) {
         if (!command_send_message(user_id, arguments)) {
             console_write_text(arguments);
@@ -5128,8 +5410,13 @@ static int script_store_index(uint32_t index, const char *text, uint32_t text_le
  *   TEXT row col 'text' [attr]      constant text
  *   IN   name row col An|Sn [attr]  input field for script variable &name
  *   OUT  name row col An|Sn [attr]  output field showing &name
- *   SFL  row rows lib/file          a list of the file's records, one per
- *                                   row, a page of `rows` at a time
+ *   SFL  row rows lib/file [SELECT opt key]
+ *                                   a list of the file's records, one per
+ *                                   row, a page of `rows` at a time; with
+ *                                   SELECT each row has an option field in
+ *                                   column 2 (2026-12-10), and Enter puts the
+ *                                   first option typed in variable opt and
+ *                                   that record's first field in key
  * attr is HI (bright), RI (reverse image) or UL (underline). Rows are 1-24
  * and columns 1-80; a field must end by column 80; a list needs rows
  * row..row+rows (the last for "More..." / "Bottom") within 1-24, and a
@@ -5165,6 +5452,10 @@ static uint16_t screen_text_at[SCREEN_MAX_ITEMS]; /* TEXT, list: offset in sourc
 static char screen_list_file[OPEN400I_OBJECT_NAME_BYTES];
 static uint32_t screen_list_length;
 static uint32_t screen_list_page;
+/* SFL ... SELECT opt key: the variables, and the option fields, which are
+ * items of kind 'P' (one per list row) after the display file's own. */
+static int screen_pick_opt = -1, screen_pick_key = -1;
+static uint32_t screen_pick_first, screen_pick_rows;
 
 static int pf_load(uint32_t user_id, const char *name, uint32_t length);
 
@@ -5225,6 +5516,9 @@ static uint8_t screen_attribute(const char *word)
 static int screen_parse(uint32_t length)
 {
     uint32_t count = 0, line = 0, lists = 0;
+    screen_pick_opt = -1;
+    screen_pick_key = -1;
+    screen_pick_rows = 0;
     for (uint32_t start = 0; start < length;) {
         uint32_t end = start;
         while (end < length && screen_source[end] != ';' && screen_source[end] != '\n') ++end;
@@ -5256,13 +5550,31 @@ static int screen_parse(uint32_t length)
             while (name_start < stop && *name_start == ' ') ++name_start;
             got = ok ? screen_word(&p, stop, word, sizeof(word), &quoted) : 0;
             ok = ok && got > 0 && got < OPEN400I_OBJECT_NAME_BYTES && !quoted && lists == 0;
+            char file_word[OPEN400I_OBJECT_NAME_BYTES];
+            for (uint32_t n = 0; ok && n < got; ++n) file_word[n] = word[n];
             while (ok && p < stop && *p == ' ') ++p;
+            if (ok && p < stop) {
+                /* SELECT opt key: two declared variables. */
+                uint32_t w = screen_word(&p, stop, word, sizeof(word), &quoted);
+                ok = w > 0 && w < sizeof(word) && command_equals(word, "SELECT");
+                for (int v = 0; ok && v < 2; ++v) {
+                    w = screen_word(&p, stop, word, sizeof(word), &quoted);
+                    int index = w > 0 && w < sizeof(word) && word[0] != '&' ? script_var_find(word, w) : -1;
+                    ok = index >= 0;
+                    if (v == 0) screen_pick_opt = index;
+                    else screen_pick_key = index;
+                }
+                while (ok && p < stop && *p == ' ') ++p;
+                if (ok) screen_pick_rows = (uint32_t)rows;
+            }
             if (!ok || p != stop) {
                 console_write_text("Display file line ");
                 console_write_u32(line);
-                console_write_text(" is not SFL row rows lib/file (rows 1-23, row + rows at most 24, one list).\n");
+                console_write_text(" is not SFL row rows lib/file [SELECT opt key] (rows 1-23, row + rows at most 24, one list,\n"
+                                   "  opt and key declared variables).\n");
                 return -1;
             }
+            for (uint32_t n = 0; n < got; ++n) word[n] = file_word[n];
             screen_kind[count] = 'L';
             screen_type[count] = 'A';
             screen_row[count] = (uint8_t)row;
@@ -5339,6 +5651,26 @@ static int screen_parse(uint32_t length)
         ++count;
         start = end + 1U;
     }
+    if (screen_pick_rows != 0) {
+        /* The option fields: one per list row, in column 2. */
+        uint32_t list = 0;
+        while (screen_kind[list] != 'L') ++list;
+        if (count + screen_pick_rows > SCREEN_MAX_ITEMS) {
+            console_write_text("A list with SELECT and the other lines make more than 24 items.\n");
+            return -1;
+        }
+        screen_pick_first = count;
+        for (uint32_t k = 0; k < screen_pick_rows; ++k) {
+            screen_kind[count] = 'P';
+            screen_type[count] = 'A';
+            screen_row[count] = (uint8_t)(screen_row[list] + k);
+            screen_col[count] = 2U;
+            screen_length[count] = 1U;
+            screen_attr[count] = 4U;
+            screen_var[count] = -1;
+            ++count;
+        }
+    }
     return (int)count;
 }
 
@@ -5359,10 +5691,16 @@ static void screen_draw_list(uint32_t i)
 {
     uint32_t rows = screen_length[i];
     uint32_t first = screen_list_page * rows;
-    uint32_t width = record_file.rcdlen < 80U ? record_file.rcdlen : 80U;
+    uint32_t at = screen_pick_rows != 0 ? 4U : 1U;
+    uint32_t width = record_file.rcdlen < 81U - at ? record_file.rcdlen : 81U - at;
     for (uint32_t k = 0; k < rows; ++k) {
         screen_cursor(screen_row[i] + k, 1U);
         console_write_bytes("\x1b[2K", 4);
+        if (screen_pick_rows != 0 && screen_list_record(first + k) != 0) {
+            screen_cursor(screen_row[i] + k, 2U);
+            console_write_text("\x1b[4m_\x1b[0m");
+            screen_cursor(screen_row[i] + k, at);
+        }
         const uint8_t *record = screen_list_record(first + k);
         if (record == 0) continue;
         for (uint32_t n = 0; n < width; ++n) {
@@ -5384,6 +5722,7 @@ static void screen_draw(uint32_t i)
         screen_draw_list(i);
         return;
     }
+    if (screen_kind[i] == 'P') return; /* drawn with the list */
     screen_cursor(screen_row[i], screen_col[i]);
     if (screen_attr[i] != 0) {
         char sgr[4] = {'\x1b', '[', (char)('0' + screen_attr[i]), 'm'};
@@ -5433,7 +5772,7 @@ static int screen_read_field(char *out, uint32_t width, uint32_t *length, int bl
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
-            __asm__ volatile("or 27,27,27" ::: "memory");
+            console_idle();
             continue;
         }
         if (escape != 0) {
@@ -5665,7 +6004,9 @@ static void serial_write_bytes(const char *bytes, uint64_t length)
 static void qr_console(const uint8_t modules[QR_MAX_MODULES][QR_MAX_MODULES], uint32_t size,
                        int serial_only)
 {
-    void (*write)(const char *, uint64_t) = serial_only ? serial_write_bytes : console_write_bytes;
+    /* No function pointer: the kernel moves itself at boot, and an address
+     * taken from a function can be the one before the move. */
+#define write(b, n) (serial_only ? serial_write_bytes((b), (n)) : console_write_bytes((b), (n)))
     const int quiet = 2;
     int n = (int)size + 2 * quiet;
     for (int y = 0; y < n; y += 2) {
@@ -5684,6 +6025,7 @@ static void qr_console(const uint8_t modules[QR_MAX_MODULES][QR_MAX_MODULES], ui
         }
         write("\n", 1);
     }
+#undef write
 }
 
 /* Returns 1 when the code was drawn on the 5250 screen (and Enter read). */
@@ -5866,7 +6208,7 @@ static void menu_wait_enter(void)
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
-            __asm__ volatile("or 27,27,27" ::: "memory");
+            console_idle();
             continue;
         }
         if (character == '\r' || character == '\n') break;
@@ -6497,8 +6839,9 @@ static const struct command_prompt command_prompts[] = {
         {"Time limit in seconds", "TIMLMT", 'K', 4}}},
     {"CRTBNDC", "Compile a C Program", 2, {
         {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
-    {"CRTBNDCBL", "Compile a COBOL Program", 2, {
-        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
+    {"CRTBNDCBL", "Compile a COBOL Program", 3, {
+        {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39},
+        {"Debug checks (*YES, *NO)", "DEBUG", 'K', 4}}},
     {"CRTBNDRPG", "Compile an RPG Program", 2, {
         {"Program", "PGM", 'K', 10}, {"Source stream file", "SRCSTMF", 'K', 39}}},
     {"CRTSQLCBL", "Compile COBOL with SQL", 2, {
@@ -6901,6 +7244,40 @@ static int screen_number_ok(const char *text, uint32_t length)
     return 1;
 }
 
+/*
+ * After Enter on a list with SELECT: the first option typed on a row that
+ * shows a record goes into the opt variable and that record's first field
+ * (its first 32 characters when the file has no fields) into the key
+ * variable; with no option typed both become empty. options[k] is the
+ * character typed on list row k, or 0. 1, or SCRIPT_ERROR.
+ */
+static int screen_pick_finish(const char *options)
+{
+    if (screen_pick_rows == 0) return 1;
+    uint32_t first = screen_list_page * screen_pick_rows;
+    for (uint32_t k = 0; k < screen_pick_rows; ++k) {
+        const uint8_t *record = screen_list_record(first + k);
+        char option = options[k];
+        if (option == 0 || option == ' ' || option == '_' || record == 0) continue;
+        uint32_t offset = 0, length = record_file.rcdlen;
+        if (record_file_field_count() != 0) {
+            const char *name;
+            char type;
+            record_file_field(0, &name, &type, &length, &offset);
+        }
+        if (length > SCRIPT_VAR_VALUE_BYTES) length = SCRIPT_VAR_VALUE_BYTES;
+        while (length > 0 && record[offset + length - 1U] == ' ') --length;
+        if (script_store_index((uint32_t)screen_pick_opt, &option, 1U) != 1 ||
+            script_store_index((uint32_t)screen_pick_key, (const char *)record + offset, length) != 1)
+            return SCRIPT_ERROR;
+        return 1;
+    }
+    if (script_store_index((uint32_t)screen_pick_opt, "", 0U) != 1 ||
+        script_store_index((uint32_t)screen_pick_key, "", 0U) != 1)
+        return SCRIPT_ERROR;
+    return 1;
+}
+
 /* F7 / F8: moves the list a page if it can and redraws it; 1 if it moved. */
 static int screen_page(int key, int list)
 {
@@ -6957,6 +7334,10 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
     screen_list_page = 0;
     if (list >= 0 && !pf_load(user_id, screen_list_file, screen_list_length))
         return SCRIPT_ERROR;
+    if (screen_pick_rows != 0 && read_input && !block && !tn5250_active()) {
+        console_failure(OPEN400I_MSG_INPUT, "A list with SELECT needs MODE(*BLOCK) on this console.\n");
+        return SCRIPT_ERROR;
+    }
     console_write_bytes("\x1b[2J", 4);
     for (uint32_t i = 0; i < (uint32_t)count; ++i) screen_draw(i);
     const char *key = "ENTER";
@@ -6967,11 +7348,14 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
         uint32_t lengths[SCREEN_MAX_ITEMS], item[SCREEN_MAX_ITEMS];
         uint32_t fields = 0;
         for (uint32_t i = 0; i < (uint32_t)count; ++i) {
-            if (screen_kind[i] != 'I') continue;
-            uint32_t index = (uint32_t)screen_var[i];
-            uint32_t n = script_var_lengths[index] < screen_length[i]
-                ? script_var_lengths[index] : screen_length[i];
-            for (uint32_t c = 0; c < n; ++c) values[fields][c] = script_var_values[index][c];
+            if (screen_kind[i] != 'I' && screen_kind[i] != 'P') continue;
+            uint32_t n = 0;
+            if (screen_kind[i] == 'I') {
+                uint32_t index = (uint32_t)screen_var[i];
+                n = script_var_lengths[index] < screen_length[i]
+                    ? script_var_lengths[index] : screen_length[i];
+            }
+            for (uint32_t c = 0; c < n; ++c) values[fields][c] = script_var_values[(uint32_t)screen_var[i]][c];
             rows[fields] = screen_row[i];
             cols[fields] = screen_col[i];
             widths[fields] = screen_length[i];
@@ -6986,6 +7370,8 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
             }
             if (read == SCREEN_F7 || read == SCREEN_F8) {
                 (void)screen_page(read, list);
+                for (uint32_t f = 0; f < fields; ++f)
+                    if (screen_kind[item[f]] == 'P') lengths[f] = 0;
                 continue;
             }
             int bad = -1;
@@ -6996,7 +7382,13 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
                 screen_message("Value must be a whole number (digits, optional -).");
                 continue;
             }
+            char options[SCREEN_MAX_ITEMS];
+            for (uint32_t k = 0; k < SCREEN_MAX_ITEMS; ++k) options[k] = 0;
             for (uint32_t f = 0; f < fields; ++f) {
+                if (screen_kind[item[f]] == 'P') {
+                    if (lengths[f] != 0) options[item[f] - screen_pick_first] = values[f][0];
+                    continue;
+                }
                 if (lengths[f] == 0) continue; /* an empty field keeps its value */
                 if (script_store_index((uint32_t)screen_var[item[f]], values[f], lengths[f]) != 1) {
                     screen_cursor(24U, 1U);
@@ -7004,6 +7396,7 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
                     return SCRIPT_ERROR;
                 }
             }
+            if (screen_pick_finish(options) != 1) return SCRIPT_ERROR;
             break;
         }
         read_input = 2; /* done: skip the console readers below */
@@ -7014,11 +7407,14 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
         uint32_t typed_length[SCREEN_MAX_ITEMS];
         int current = -1;
         for (uint32_t i = 0; i < (uint32_t)count; ++i) {
-            if (screen_kind[i] != 'I') continue;
-            uint32_t index = (uint32_t)screen_var[i];
-            uint32_t n = script_var_lengths[index] < screen_length[i]
-                ? script_var_lengths[index] : screen_length[i];
-            for (uint32_t c = 0; c < n; ++c) typed[i][c] = script_var_values[index][c];
+            if (screen_kind[i] != 'I' && screen_kind[i] != 'P') continue;
+            uint32_t n = 0;
+            if (screen_kind[i] == 'I') {
+                uint32_t index = (uint32_t)screen_var[i];
+                n = script_var_lengths[index] < screen_length[i]
+                    ? script_var_lengths[index] : screen_length[i];
+                for (uint32_t c = 0; c < n; ++c) typed[i][c] = script_var_values[index][c];
+            }
             typed_length[i] = n;
             if (current < 0) current = (int)i;
         }
@@ -7032,12 +7428,15 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
             }
             if (read == SCREEN_F7 || read == SCREEN_F8) {
                 (void)screen_page(read, list);
+                for (uint32_t f = 0; f < (uint32_t)count; ++f)
+                    if (screen_kind[f] == 'P') typed_length[f] = 0;
                 continue;
             }
             if (read == SCREEN_NEXT || read == SCREEN_PREV) {
                 uint32_t step = read == SCREEN_NEXT ? 1U : (uint32_t)count - 1U;
                 uint32_t next = i;
-                do next = (next + step) % (uint32_t)count; while (screen_kind[next] != 'I');
+                do next = (next + step) % (uint32_t)count;
+                while (screen_kind[next] != 'I' && screen_kind[next] != 'P');
                 current = (int)next;
                 continue;
             }
@@ -7051,7 +7450,13 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
                 current = bad;
                 continue;
             }
+            char options[SCREEN_MAX_ITEMS];
+            for (uint32_t k = 0; k < SCREEN_MAX_ITEMS; ++k) options[k] = 0;
             for (uint32_t f = 0; f < (uint32_t)count; ++f) {
+                if (screen_kind[f] == 'P') {
+                    if (typed_length[f] != 0) options[f - screen_pick_first] = typed[f][0];
+                    continue;
+                }
                 if (screen_kind[f] != 'I') continue;
                 if (script_store_index((uint32_t)screen_var[f], typed[f], typed_length[f]) != 1) {
                     screen_cursor(24U, 1U);
@@ -7059,6 +7464,7 @@ static int script_screen(uint32_t user_id, const char *arguments, int read_input
                     return SCRIPT_ERROR;
                 }
             }
+            if (screen_pick_finish(options) != 1) return SCRIPT_ERROR;
             break;
         }
     }
@@ -7331,6 +7737,8 @@ static int pf_check_numbers(const uint8_t *slot)
  * zeros (and '-' first when negative). Fills slot; 1, or 0 after printing
  * why. *matched says whether the text was a VALUES() list at all.
  */
+static int pf_decimal_input(char *value, uint32_t *used, uint32_t places);
+
 static int pf_values(uint8_t *slot, const char *text, int *matched)
 {
     static const char keyword[] = "VALUES(";
@@ -7404,6 +7812,14 @@ static int pf_values(uint8_t *slot, const char *text, int *matched)
             }
         }
         int fits = used <= length;
+        if (type == 'S' && !pf_decimal_input(value, &used, record_file_field_places(index))) {
+            uint32_t name_used = 0;
+            while (name_used < 10U && field_name[name_used] != ' ') ++name_used;
+            console_write_text("Value for ");
+            console_write_bytes(field_name, name_used);
+            console_failure(OPEN400I_MSG_INPUT, " has more decimal places than the field.\n");
+            return 0;
+        }
         if (type == 'S') {
             /* Digits with an optional sign; right-aligned, zero-filled. */
             uint32_t start = used != 0 && (value[0] == '-' || value[0] == '+') ? 1U : 0U;
@@ -7519,13 +7935,16 @@ static int pf_parse_unique(const char *arguments, int otherwise)
  * is set, codes[0 .. *key_count) (field index, + 0x80 descending) for an
  * O4PF0004 file, unique when *unique is set.
  */
+/* Decimal places of the fields pf_parse_fields() read last. */
+static uint8_t pf_new_places[8];
+
 static uint32_t pf_parse_fields(const char *arguments, char names[80], char types[8],
                                 uint8_t lengths[8], uint32_t *key_fields,
                                 uint8_t codes[8], uint32_t *key_count, int *unique,
                                 int *keyed)
 {
     static const char usage[] =
-        "Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name [*DESCEND] ...)] [UNIQUE(*YES|*NO)]: up to 8 fields, A 1-128, S 1-9 digits, L a date, T a time, Z a timestamp, 128 in all; up to 8 key fields\n";
+        "Usage: CRTPF library/file FIELDS(name:An|Sn|Sn.p|L|T|Z ...) [KEYFLD(name [*DESCEND] ...)] [UNIQUE(*YES|*NO)]: up to 8 fields, A 1-128, S 1-9 digits (.p of them after the decimal point), L a date, T a time, Z a timestamp, 128 in all; up to 8 key fields\n";
     char raw[176];
     int got = script_keyword_value(arguments, "FIELDS", raw, sizeof(raw));
     if (got <= 0) {
@@ -7535,6 +7954,7 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
     uint32_t count = 0;
     const char *p = raw;
     int bad = 0;
+    for (uint32_t i = 0; i < 8U; ++i) pf_new_places[i] = 0;
     for (;;) {
         while (*p == ' ') ++p;
         if (*p == '\0') break;
@@ -7560,9 +7980,18 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
         if (type == 'L' && digits == 0) { length = 10U; digits = 1U; } /* a date */
         if (type == 'T' && digits == 0) { length = 8U; digits = 1U; }  /* a time */
         if (type == 'Z' && digits == 0) { length = 19U; digits = 1U; } /* a timestamp */
+        uint32_t places = 0;
+        if (type == 'S' && digits != 0 && *p == '.') {
+            /* Sn.p (2026-12-10): p of the n digits are decimal places. */
+            ++p;
+            if (*p < '0' || *p > '9' || (p[1] >= '0' && p[1] <= '9')) { bad = 1; break; }
+            places = (uint32_t)(*p++ - '0');
+            if (places > length) { bad = 1; break; }
+        }
         if (digits == 0 || (*p != ' ' && *p != '\0') || length > 255U) { bad = 1; break; }
         types[count] = type;
         lengths[count] = (uint8_t)length;
+        pf_new_places[count] = (uint8_t)places;
         ++count;
     }
     *key_fields = 0;
@@ -7606,6 +8035,58 @@ static uint32_t pf_parse_fields(const char *arguments, char names[80], char type
         return 0;
     }
     return count;
+}
+
+/*
+ * A typed number for an S field with `places` decimal places, such as
+ * "-12.5" for 2 places, rewritten in place as its digits ("-1250"). 1, or 0
+ * when it has more decimal places than the field (2026-12-10). Text that is
+ * no number is left for the caller's check.
+ */
+static int pf_decimal_input(char *value, uint32_t *used, uint32_t places)
+{
+    uint32_t point = *used;
+    for (uint32_t n = 0; n < *used; ++n)
+        if (value[n] == '.') point = n;
+    if (places == 0 || point == *used) {
+        /* No point: whole units, so places zeros follow. */
+        if (places == 0 || *used == 0) return 1;
+        for (uint32_t k = 0; k < places && *used < OPEN400I_RECORD_MAX_LENGTH; ++k) value[(*used)++] = '0';
+        return 1;
+    }
+    uint32_t fraction = *used - point - 1U;
+    if (fraction > places) return 0;
+    for (uint32_t n = point; n + 1U < *used; ++n) value[n] = value[n + 1U];
+    --*used;
+    for (uint32_t k = fraction; k < places && *used < OPEN400I_RECORD_MAX_LENGTH; ++k) value[(*used)++] = '0';
+    if (*used == 1U && value[0] == '-') value[(*used)++] = '0';
+    return 1;
+}
+
+/* An S field's digits as text: no leading zeros, a decimal point before the
+ * last `places` digits ("-0012.50"); its length. */
+static uint32_t pf_decimal_text(const uint8_t *data, uint32_t length, uint32_t places, char *out)
+{
+    uint32_t n = 0, at = 0;
+    int negative = length != 0 && data[0] == '-';
+    if (negative) at = 1;
+    while (at < length && data[at] == '0' && length - at > places + 1U) ++at;
+    int zero = 1;
+    for (uint32_t k = at; k < length; ++k) if (data[k] != '0') zero = 0;
+    if (negative && !zero) out[n++] = '-';
+    uint32_t digits = length - at;
+    if (digits <= places) {
+        out[n++] = '0';
+        if (places != 0) out[n++] = '.';
+        for (uint32_t k = digits; k < places; ++k) out[n++] = '0';
+        while (at < length) out[n++] = (char)data[at++];
+        return n;
+    }
+    for (uint32_t k = 0; at < length; ++k) {
+        if (places != 0 && k == digits - places) out[n++] = '.';
+        out[n++] = (char)data[at++];
+    }
+    return n;
 }
 
 /* Parses an RRN token; prints why and returns 0 if it names no live record. */
@@ -7910,6 +8391,13 @@ static void command_authorization_list(uint32_t user_id, const char *arguments, 
  * of two different saves never mix. A part name needs room for ".n", so a
  * multi-part save file's name is at most 13 characters.
  *
+ * Several libraries (2026-12-11): SAVLIB LIB(a b ...) saves up to 8 into
+ * one save file, format "O4SF0003": library count (1), three zero bytes,
+ * the library names (16 each), object count (4), then the entries as in
+ * O4SF0001 except that the third byte is the entry's library (0-7). One
+ * library is still saved as O4SF0001. RSTLIB SAVF() [LIB(a ...)] restores
+ * all of them, or those named; RSTLIB(lib) works when one is restored.
+ *
  * Differences from IBM i: the save file is an ordinary object (no CRTSAVF,
  * no tape or optical devices), there is no SAVOBJ, members, or change
  * dates; private authorities and authorization lists are not saved, and
@@ -7923,6 +8411,10 @@ static void command_authorization_list(uint32_t user_id, const char *arguments, 
 static uint8_t savf_buffer[SAVF_IMAGE_MAX];
 static uint8_t savf_part[OPEN400I_OBJECT_MAX_BYTES];
 static uint32_t savf_loaded_parts;
+#define SAVF_LIBRARY_MAX 8U
+/* What savf_load found: the libraries, the objects and where they start. */
+static uint32_t savf_library_count, savf_object_count, savf_entries_at;
+static char savf_libraries[SAVF_LIBRARY_MAX][16];
 
 /* lib/name.N for part N (2-8) of a save file; 0 if the name gets too long. */
 static int savf_part_name(const char *savf, uint32_t savf_length, uint32_t part,
@@ -8007,6 +8499,42 @@ static int savf_keyword_name(const char *arguments, const char *keyword, char *o
     return 1;
 }
 
+/*
+ * LIB(a b ...) or another keyword's list of up to 8 library names, folded
+ * to uppercase: the count, -1 when the keyword is absent, 0 when it is not
+ * valid (a name repeated, too long, or a system library).
+ */
+static int savf_keyword_libraries(const char *arguments, const char *keyword,
+                                  char names[SAVF_LIBRARY_MAX][16])
+{
+    char raw[SAVF_LIBRARY_MAX * 16U + 2U];
+    int got = script_keyword_value(arguments, keyword, raw, sizeof(raw));
+    if (got == -1) return -1;
+    if (got <= 0) return 0;
+    uint32_t count = 0;
+    for (uint32_t i = 0; raw[i] != '\0';) {
+        while (raw[i] == ' ') ++i;
+        if (raw[i] == '\0') break;
+        if (count >= SAVF_LIBRARY_MAX) return 0;
+        uint32_t n = 0;
+        while (raw[i] != '\0' && raw[i] != ' ') {
+            char c = raw[i++];
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            if (c == '/' || n >= 15U) return 0;
+            names[count][n++] = c;
+        }
+        names[count][n] = '\0';
+        if (is_system_library(names[count], n)) return 0;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t same = 0;
+            while (same <= n && names[k][same] == names[count][same]) ++same;
+            if (same > n) return 0;
+        }
+        ++count;
+    }
+    return (int)count;
+}
+
 /* Loads and checks a save file into savf_buffer; returns its length or 0. */
 static uint32_t savf_load(uint32_t user_id, const char *name, uint32_t length)
 {
@@ -8027,21 +8555,40 @@ static uint32_t savf_load(uint32_t user_id, const char *name, uint32_t length)
         for (uint32_t i = 0; i < size; ++i) savf_buffer[i] = savf_part[i];
     }
     int ok = size >= SAVF_HEADER_BYTES + 4U;
-    for (uint32_t i = 0; ok && i < 8U; ++i) ok = savf_buffer[i] == (uint8_t)magic[i];
+    for (uint32_t i = 0; ok && i < 7U; ++i) ok = savf_buffer[i] == (uint8_t)magic[i];
+    int several = ok && savf_buffer[7] == '3';
+    ok = ok && (savf_buffer[7] == '1' || several);
     ok = ok && job_queue_checksum(savf_buffer, size - 4U) ==
                    job_log_get_be32(savf_buffer, size - 4U);
+    /* The libraries: one at offset 8 (O4SF0001), or a list (O4SF0003). */
+    uint32_t libraries = 1, count_at = 24;
+    if (ok && several) {
+        libraries = savf_buffer[8];
+        count_at = 12U + 16U * libraries;
+        ok = libraries >= 2U && libraries <= SAVF_LIBRARY_MAX && count_at + 8U <= size;
+    }
+    for (uint32_t l = 0; ok && l < libraries; ++l) {
+        uint32_t from = several ? 12U + 16U * l : 8U;
+        ok = savf_buffer[from] != 0;
+        for (uint32_t i = 0; i < 16U; ++i) savf_libraries[l][i] = (char)savf_buffer[from + i];
+        savf_libraries[l][15] = '\0';
+    }
     /* Walk the entries: they must end exactly at the checksum. */
-    uint32_t at = SAVF_HEADER_BYTES;
-    uint32_t count = ok ? job_log_get_be32(savf_buffer, 24) : 0U;
+    uint32_t at = count_at + 4U;
+    savf_entries_at = at;
+    savf_library_count = libraries;
+    uint32_t count = ok ? job_log_get_be32(savf_buffer, count_at) : 0U;
+    savf_object_count = count;
     for (uint32_t i = 0; ok && i < count; ++i) {
         if (at + 8U > size - 4U) { ok = 0; break; }
         uint32_t name_length = savf_buffer[at];
         uint32_t value_length = job_log_get_be32(savf_buffer, at + 4U);
         if (name_length == 0 || name_length > 15U || value_length > size ||
+            savf_buffer[at + 2U] >= libraries ||
             at + 8U + name_length + value_length > size - 4U) { ok = 0; break; }
         at += 8U + name_length + value_length;
     }
-    if (!ok || at != size - 4U || savf_buffer[8] == 0) {
+    if (!ok || at != size - 4U) {
         console_failure(OPEN400I_MSG_DAMAGED, "Not a save file, or the save file is damaged.\n");
         return 0;
     }
@@ -8051,44 +8598,74 @@ static uint32_t savf_load(uint32_t user_id, const char *name, uint32_t length)
 static void command_save_restore(uint32_t user_id, const char *arguments, int which)
 {
     static const char usage[] =
-        "Usage: SAVLIB LIB(lib) SAVF(lib/name), RSTLIB SAVF(lib/name) [RSTLIB(lib)], DSPSAVF SAVF(lib/name)\n";
+        "Usage: SAVLIB LIB(lib ...) SAVF(lib/name), RSTLIB SAVF(lib/name) [LIB(lib ...)] [RSTLIB(lib)], DSPSAVF SAVF(lib/name)\n";
     char savf[OPEN400I_OBJECT_NAME_BYTES], library[OPEN400I_OBJECT_NAME_BYTES];
     uint32_t savf_length = 0, library_length = 0;
     if (savf_keyword_name(arguments, "SAVF", savf, &savf_length, 0) != 1) {
         console_write_text(usage);
         return;
     }
-    int got_library = savf_keyword_name(arguments, which == 0 ? "LIB" : "RSTLIB",
-                                        library, &library_length, 1);
-    if (got_library == 0 || (which == 0 && got_library != 1) || (which == 2 && got_library != -1)) {
+    /* SAVLIB: the libraries to save; RSTLIB: those to restore (all if none). */
+    static char chosen[SAVF_LIBRARY_MAX][16];
+    int chosen_count = which == 2 ? -1 : savf_keyword_libraries(arguments, "LIB", chosen);
+    int got_library = which == 1
+        ? savf_keyword_name(arguments, "RSTLIB", library, &library_length, 1) : -1;
+    if (got_library == 0 || chosen_count == 0 || (which == 0 && chosen_count < 0) ||
+        (which == 2 && (script_keyword_value(arguments, "LIB", library, sizeof(library)) != -1 ||
+                        script_keyword_value(arguments, "RSTLIB", library, sizeof(library)) != -1)) ||
+        (which == 0 && script_keyword_value(arguments, "RSTLIB", library, sizeof(library)) != -1)) {
         console_write_text(usage);
         return;
     }
     if (which == 0) {
-        if (!library_exists_for_user(user_id, library, library_length)) {
-            console_failure(OPEN400I_MSG_NOTFOUND, "Library not found, or not yours.\n");
-            return;
+        for (int l = 0; l < chosen_count; ++l) {
+            uint32_t n = 0;
+            while (chosen[l][n] != '\0') ++n;
+            if (!library_exists_for_user(user_id, chosen[l], n)) {
+                console_failure(OPEN400I_MSG_NOTFOUND, "Library not found, or not yours: ");
+                console_write_text(chosen[l]);
+                console_write_text(".\n");
+                return;
+            }
         }
         int count = object_store_list_as(user_id, savf_objects, sizeof(savf_objects));
         if (count < 0) {
             console_failure(OPEN400I_MSG_STORAGE, "Object list failed.\n");
             return;
         }
-        for (uint32_t i = 0; i < SAVF_HEADER_BYTES; ++i) savf_buffer[i] = 0;
+        /* One library: O4SF0001; several: O4SF0003 with the list. */
+        uint32_t several = chosen_count > 1 ? 1U : 0U;
+        uint32_t count_at = several ? 12U + 16U * (uint32_t)chosen_count : 24U;
+        for (uint32_t i = 0; i < count_at + 4U; ++i) savf_buffer[i] = 0;
         static const char magic[8] = {'O','4','S','F','0','0','0','1'};
         for (uint32_t i = 0; i < 8U; ++i) savf_buffer[i] = (uint8_t)magic[i];
-        for (uint32_t i = 0; i < library_length; ++i) savf_buffer[8U + i] = (uint8_t)library[i];
-        uint32_t at = SAVF_HEADER_BYTES, saved = 0;
+        if (several) {
+            savf_buffer[7] = '3';
+            savf_buffer[8] = (uint8_t)chosen_count;
+        }
+        for (int l = 0; l < chosen_count; ++l)
+            for (uint32_t i = 0; chosen[l][i] != '\0'; ++i)
+                savf_buffer[(several ? 12U + 16U * (uint32_t)l : 8U) + i] = (uint8_t)chosen[l][i];
+        for (library_length = 0; chosen[0][library_length] != '\0'; ++library_length)
+            library[library_length] = chosen[0][library_length];
+        uint32_t at = count_at + 4U, saved = 0;
         for (int i = 0; i < count; ++i) {
             const char *name = (const char *)(savf_objects +
                 (uint32_t)i * OPEN400I_OBJECT_LIST_ENTRY_BYTES);
             uint32_t length = 0;
             while (length < OPEN400I_OBJECT_NAME_BYTES && name[length] != '\0') ++length;
-            if (length <= library_length + 1U || name[library_length] != '/' ||
-                is_library_marker(name, length)) continue;
-            uint32_t n = 0;
-            while (n < library_length && name[n] == library[n]) ++n;
-            if (n != library_length) continue;
+            if (is_library_marker(name, length)) continue;
+            /* Which of the chosen libraries holds it, if any. */
+            int index = -1;
+            for (int l = 0; l < chosen_count && index < 0; ++l) {
+                uint32_t n = 0;
+                while (chosen[l][n] != '\0' && n < length && name[n] == chosen[l][n]) ++n;
+                if (chosen[l][n] == '\0' && n + 1U < length && name[n] == '/') {
+                    index = l;
+                    library_length = n;
+                }
+            }
+            if (index < 0) continue;
             if (length == savf_length || (length == savf_length + 2U &&
                                           name[savf_length] == '.' &&
                                           name[savf_length + 1U] >= '2' &&
@@ -8101,7 +8678,7 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             if (object_store_get_authority(name, length, &owner, &group, &flags) != 0)
                 continue;
             /* The value is read straight into its place in the image, so
-             * objects of up to 64 KiB (2026-12-06) need no second buffer. */
+             * objects of up to 128 KiB (2026-12-10) need no second buffer. */
             uint32_t short_length = length - library_length - 1U;
             uint32_t value_at = at + 8U + short_length;
             int value = value_at + 4U < sizeof(savf_buffer)
@@ -8115,7 +8692,7 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             if (value < 0) continue; /* not readable by you: not saved */
             savf_buffer[at] = (uint8_t)short_length;
             savf_buffer[at + 1U] = (uint8_t)flags;
-            savf_buffer[at + 2U] = 0;
+            savf_buffer[at + 2U] = (uint8_t)index;
             savf_buffer[at + 3U] = 0;
             job_log_put_be32(savf_buffer, at + 4U, (uint32_t)value);
             at += 8U;
@@ -8124,8 +8701,10 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             at += (uint32_t)value;
             ++saved;
         }
-        job_log_put_be32(savf_buffer, 24, saved);
+        job_log_put_be32(savf_buffer, count_at, saved);
         job_log_put_be32(savf_buffer, at, job_queue_checksum(savf_buffer, at));
+        for (library_length = 0; chosen[0][library_length] != '\0'; ++library_length)
+            library[library_length] = chosen[0][library_length];
         uint32_t savf_library = 0;
         while (savf_library < savf_length && savf[savf_library] != '/') ++savf_library;
         uint32_t existing_owner = 0;
@@ -8182,7 +8761,13 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
                 (void)object_store_delete_as(user_id, part_name, part_length);
         command_completed = 1;
         console_write_u32(saved);
-        console_write_text(" object(s) saved, ");
+        console_write_text(" object(s)");
+        if (several) {
+            console_write_text(" from ");
+            console_write_u32((uint32_t)chosen_count);
+            console_write_text(" libraries");
+        }
+        console_write_text(" saved, ");
         console_write_u32(image);
         console_write_text(" bytes");
         if (parts > 1U) {
@@ -8195,19 +8780,16 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
     }
     uint32_t size = savf_load(user_id, savf, savf_length);
     if (size == 0) return;
-    if (got_library == -1) {
-        for (library_length = 0; library_length < 15U && savf_buffer[8U + library_length] != 0;
-             ++library_length)
-            library[library_length] = (char)savf_buffer[8U + library_length];
-        library[library_length] = '\0';
-    }
-    uint32_t count = job_log_get_be32(savf_buffer, 24);
+    uint32_t count = savf_object_count;
     if (which == 2) {
         command_completed = 1;
         console_write_text("Save file ");
         console_write_bytes(savf, savf_length);
-        console_write_text(": library ");
-        console_write_bytes(library, library_length);
+        console_write_text(savf_library_count > 1U ? ": libraries " : ": library ");
+        for (uint32_t l = 0; l < savf_library_count; ++l) {
+            if (l != 0) console_write_text(" ");
+            console_write_text(savf_libraries[l]);
+        }
         console_write_text(", ");
         console_write_u32(count);
         console_write_text(" object(s)");
@@ -8217,42 +8799,104 @@ static void command_save_restore(uint32_t user_id, const char *arguments, int wh
             console_write_text(" parts");
         }
         console_write_text("\n");
-        uint32_t at = SAVF_HEADER_BYTES;
+        uint32_t at = savf_entries_at;
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t name_length = savf_buffer[at];
             uint32_t value_length = job_log_get_be32(savf_buffer, at + 4U);
             console_write_text("  ");
+            uint32_t shown = name_length;
+            if (savf_library_count > 1U) {
+                /* Several libraries: LIB/NAME. */
+                const char *owner_library = savf_libraries[savf_buffer[at + 2U]];
+                console_write_text(owner_library);
+                console_write_text("/");
+                for (uint32_t n = 0; owner_library[n] != '\0'; ++n) ++shown;
+                ++shown;
+            }
             console_write_bytes((const char *)savf_buffer + at + 8U, name_length);
-            for (uint32_t pad = name_length; pad < 16U; ++pad) console_write_bytes(" ", 1);
+            for (uint32_t pad = shown; pad < (savf_library_count > 1U ? 24U : 16U); ++pad)
+                console_write_bytes(" ", 1);
             console_write_u32(value_length);
             console_write_text(" bytes\n");
             at += 8U + name_length + value_length;
         }
         return;
     }
-    /* RSTLIB: the target library must be yours, or is created. */
-    char marker[OPEN400I_OBJECT_NAME_BYTES];
-    uint32_t marker_length = 0;
-    if (!make_library_marker(library, library_length, marker, &marker_length)) {
-        console_write_text(usage);
+    /* RSTLIB: which saved libraries; each target must be yours, or is created. */
+    uint32_t wanted = 0; /* bit per saved library */
+    if (chosen_count < 0) {
+        wanted = (1U << savf_library_count) - 1U;
+    } else {
+        for (int c = 0; c < chosen_count; ++c) {
+            uint32_t found = SAVF_LIBRARY_MAX;
+            for (uint32_t l = 0; l < savf_library_count && found == SAVF_LIBRARY_MAX; ++l) {
+                uint32_t n = 0;
+                while (chosen[c][n] != '\0' && savf_libraries[l][n] == chosen[c][n]) ++n;
+                if (chosen[c][n] == '\0' && savf_libraries[l][n] == '\0') found = l;
+            }
+            if (found == SAVF_LIBRARY_MAX) {
+                console_failure(OPEN400I_MSG_NOTFOUND, "Library not in the save file: ");
+                console_write_text(chosen[c]);
+                console_write_text(".\n");
+                return;
+            }
+            wanted |= 1U << found;
+        }
+    }
+    uint32_t wanted_count = 0;
+    for (uint32_t l = 0; l < savf_library_count; ++l) wanted_count += (wanted >> l) & 1U;
+    if (got_library == 1 && wanted_count != 1U) {
+        console_failure(OPEN400I_MSG_INPUT, "RSTLIB(lib) restores one library; name it with LIB().\n");
         return;
     }
-    if (!library_exists_for_user(user_id, library, library_length)) {
-        uint32_t other = 0;
-        if (object_store_get_owner(marker, marker_length, &other) == 0) {
-            console_write_text("The library belongs to another profile.\n");
+    char targets[SAVF_LIBRARY_MAX][16];
+    for (uint32_t l = 0; l < savf_library_count; ++l) {
+        if (((wanted >> l) & 1U) == 0) continue;
+        if (got_library != 1) {
+            for (library_length = 0; savf_libraries[l][library_length] != '\0'; ++library_length)
+                library[library_length] = savf_libraries[l][library_length];
+            library[library_length] = '\0';
+        }
+        for (uint32_t i = 0; i <= library_length; ++i) targets[l][i] = library[i];
+        char marker[OPEN400I_OBJECT_NAME_BYTES];
+        uint32_t marker_length = 0;
+        if (!make_library_marker(library, library_length, marker, &marker_length)) {
+            console_write_text(usage);
             return;
         }
-        uint8_t signature[12];
-        build_library_signature(signature, user_id);
-        if (object_store_put_as(user_id, marker, marker_length, signature, sizeof(signature)) != 0) {
-            console_failure(OPEN400I_MSG_STORAGE, "Library creation failed.\n");
-            return;
+        if (!library_exists_for_user(user_id, library, library_length)) {
+            uint32_t other = 0;
+            if (object_store_get_owner(marker, marker_length, &other) == 0) {
+                console_write_text("The library belongs to another profile: ");
+                console_write_text(library);
+                console_write_text(".\n");
+                return;
+            }
+            uint8_t signature[12];
+            build_library_signature(signature, user_id);
+            if (object_store_put_as(user_id, marker, marker_length, signature, sizeof(signature)) != 0) {
+                console_failure(OPEN400I_MSG_STORAGE, "Library creation failed.\n");
+                return;
+            }
+            console_write_text(savf_library_count > 1U ? "Library created: " : "Library created.\n");
+            if (savf_library_count > 1U) {
+                console_write_text(library);
+                console_write_text(".\n");
+            }
         }
-        console_write_text("Library created.\n");
     }
-    uint32_t at = SAVF_HEADER_BYTES, restored = 0, skipped = 0;
+    uint32_t at = savf_entries_at, restored = 0, skipped = 0;
     for (uint32_t i = 0; i < count; ++i) {
+        uint32_t entry_library = savf_buffer[at + 2U];
+        if (((wanted >> entry_library) & 1U) == 0) {
+            at += 8U + savf_buffer[at] + job_log_get_be32(savf_buffer, at + 4U);
+            continue;
+        }
+        library_length = 0;
+        while (targets[entry_library][library_length] != '\0') {
+            library[library_length] = targets[entry_library][library_length];
+            ++library_length;
+        }
         uint32_t name_length = savf_buffer[at];
         uint32_t flags = savf_buffer[at + 1U];
         uint32_t value_length = job_log_get_be32(savf_buffer, at + 4U);
@@ -8444,8 +9088,323 @@ static void command_logical_file(uint32_t user_id, const char *arguments, int cr
     }
 }
 
+static void job_yield(void);
+
+uint32_t open400i_job_now(void)
+{
+    return console_capture_active ? script_job_number : 0U;
+}
+
+/* Record locks wait this long in scripts (2026-12-10). */
+#define RECORD_LOCK_WAIT_SECONDS 10
+
+static void record_lock_report(const char *name, uint32_t length, uint32_t rrn, uint32_t holder)
+{
+    console_write_text("Record ");
+    console_write_u32(rrn);
+    console_write_text(" of ");
+    console_write_bytes(name, length);
+    console_write_text(" is locked by job ");
+    console_write_u32(holder);
+    console_failure(OPEN400I_MSG_LOCKED, ".\n");
+}
+
+/*
+ * Before a job changes or deletes record rrn of the loaded file: waits (up
+ * to `seconds`, giving way to the other jobs) while another job holds it,
+ * reloading the file each time. 1 when the job may go on; 0 when the lock
+ * stayed or the record went away (reported).
+ */
+static int record_lock_wait(uint32_t user_id, const char *name, uint32_t length,
+                            uint32_t rrn, uint32_t seconds)
+{
+    uint32_t job = open400i_job_now();
+    uint64_t start = console_timebase();
+    for (;;) {
+        uint32_t holder = record_lock_holder(name, length, rrn);
+        if (holder == 0 || holder == job) return 1;
+        if (job == 0 || console_timebase() - start >= open400i_timebase_hz * (uint64_t)seconds) {
+            record_lock_report(name, length, rrn, holder);
+            return 0;
+        }
+        uint64_t poll_start = console_timebase();
+        while (console_timebase() - poll_start < open400i_timebase_hz / 20U) job_yield();
+        if (!pf_load(user_id, name, length)) return 0;
+        if (rrn > pf_slots || pf_slot(rrn)[0] != 1U) {
+            console_write_text("Record ");
+            console_write_u32(rrn);
+            console_failure(OPEN400I_MSG_NODATA, " not found.\n");
+            return 0;
+        }
+    }
+}
+
+/*
+ * Message files (2026-12-11): an object holding message descriptions, each
+ * an ID (three letters, four digits), a severity (0-99) and a text of up
+ * to 80 characters in which &1 to &9 stand for the words of the message
+ * data. CRTMSGF lib/name creates one; ADDMSGD MSGID() MSGF() MSG() [SEV()]
+ * adds a description (CHG(*YES) replaces one), RMVMSGD MSGID() MSGF()
+ * removes it and DSPMSGD MSGF() [MSGID()] lists them. Scripts use them with
+ * SNDUSRMSG MSGID() MSGF() [MSGDTA()] and RTVMSG. Unlike IBM i there is no
+ * second-level text, no replies or defaults kept in the description, no
+ * message data types (the data is words) and no CCSID.
+ * Layout: the line "O4MF0001", then one line per description,
+ * "ID SEV text" (SEV two digits), in the order they were added.
+ */
+static int message_id_valid(char *text);
+#define MSGF_TEXT_MAX 80U
+#define MSGF_ENTRY_MAX 100U
+static char msgf_buffer[OPEN400I_OBJECT_MAX_BYTES];
+static uint32_t msgf_used;
+static const char msgf_magic[] = "O4MF0001\n";
+
+/* Loads a message file; 0, or a negative result after printing why. */
+static int msgf_load(uint32_t user_id, const char *name, uint32_t length, int quiet)
+{
+    int result = object_store_get_as(user_id, name, length, msgf_buffer,
+                                     sizeof(msgf_buffer) - 1U);
+    if (result < 0) {
+        if (!quiet) {
+            if (result == -2)
+                console_failure(OPEN400I_MSG_NOTFOUND, "Message file not found.\n");
+            else if (result == -13 || result == -1)
+                console_failure(OPEN400I_MSG_AUTH, "Not authorized to the message file.\n");
+            else
+                console_failure(OPEN400I_MSG_STORAGE, "Message file could not be read.\n");
+        }
+        return result;
+    }
+    int valid = result >= 9;
+    for (uint32_t i = 0; valid && i < 9U; ++i)
+        if (msgf_buffer[i] != msgf_magic[i]) valid = 0;
+    if (!valid) {
+        if (!quiet) console_failure(OPEN400I_MSG_DAMAGED, "Not a message file, or it is damaged.\n");
+        return -74;
+    }
+    msgf_used = (uint32_t)result;
+    msgf_buffer[msgf_used] = '\0';
+    return 0;
+}
+
+/* The offset of ID's line in the loaded file, or -1. */
+static int msgf_find(const char *id)
+{
+    for (uint32_t at = 9U; at < msgf_used;) {
+        uint32_t i = 0;
+        while (i < 7U && msgf_buffer[at + i] == id[i]) ++i;
+        if (i == 7U && msgf_buffer[at + 7U] == ' ') return (int)at;
+        while (at < msgf_used && msgf_buffer[at] != '\n') ++at;
+        ++at;
+    }
+    return -1;
+}
+
+static uint32_t msgf_line_length(uint32_t at)
+{
+    uint32_t n = 0;
+    while (at + n < msgf_used && msgf_buffer[at + n] != '\n') ++n;
+    return n;
+}
+
+/*
+ * The text of message ID in a message file, with &1..&9 replaced by the
+ * words of data (cut at 95 characters), and its severity. 1 if found; 0
+ * after printing why.
+ */
+static int msgf_text(uint32_t user_id, const char *file, const char *id, const char *data,
+                     char out[96], uint32_t *severity)
+{
+    uint32_t file_length = 0;
+    while (file[file_length] != '\0') ++file_length;
+    if (msgf_load(user_id, file, file_length, 0) != 0) return 0;
+    int at = msgf_find(id);
+    if (at < 0) {
+        console_failure(OPEN400I_MSG_NODATA, "Message ");
+        console_write_text(id);
+        console_write_text(" is not in ");
+        console_write_text(file);
+        console_write_text(".\n");
+        return 0;
+    }
+    uint32_t line = msgf_line_length((uint32_t)at);
+    const char *text = msgf_buffer + at;
+    *severity = (uint32_t)(text[8] - '0') * 10U + (uint32_t)(text[9] - '0');
+    /* The data's words. */
+    const char *words[9];
+    uint32_t word_lengths[9], word_count = 0;
+    for (uint32_t i = 0; data != 0 && data[i] != '\0' && word_count < 9U;) {
+        while (data[i] == ' ') ++i;
+        if (data[i] == '\0') break;
+        words[word_count] = data + i;
+        uint32_t n = 0;
+        while (data[i] != '\0' && data[i] != ' ') ++i, ++n;
+        word_lengths[word_count++] = n;
+    }
+    uint32_t length = 0;
+    for (uint32_t i = 11U; i < line && length < 95U; ++i) {
+        if (text[i] == '&' && i + 1U < line && text[i + 1U] >= '1' && text[i + 1U] <= '9') {
+            uint32_t w = (uint32_t)(text[i + 1U] - '1');
+            for (uint32_t n = 0; w < word_count && n < word_lengths[w] && length < 95U; ++n)
+                out[length++] = words[w][n];
+            ++i;
+            continue;
+        }
+        out[length++] = text[i];
+    }
+    out[length] = '\0';
+    return 1;
+}
+
+static void command_message_file(uint32_t user_id, const char *arguments, int which)
+{
+    static const char usage[] =
+        "Usage: CRTMSGF library/name; ADDMSGD MSGID(abcnnnn) MSGF(library/name) MSG(text) [SEV(0-99)] [CHG(*YES)];\n"
+        "  RMVMSGD MSGID(abcnnnn) MSGF(library/name); DSPMSGD MSGF(library/name) [MSGID(abcnnnn)]\n";
+    char name[OPEN400I_OBJECT_NAME_BYTES];
+    uint32_t length;
+    if (which == 0) {
+        const char *cursor = arguments;
+        length = command_object_name(&cursor, name);
+        if (length == 0) return;
+        while (*cursor == ' ') ++cursor;
+        if (*cursor != '\0') {
+            console_failure(OPEN400I_MSG_INPUT, usage);
+            return;
+        }
+        uint32_t slash = 0, owner = 0;
+        while (name[slash] != '/') ++slash;
+        if (!library_exists_for_user(user_id, name, slash)) {
+            console_failure(OPEN400I_MSG_NOTFOUND, "Library not found or access denied.\n");
+            return;
+        }
+        if (object_store_get_owner(name, length, &owner) == 0) {
+            console_failure(OPEN400I_MSG_EXISTS, "An object with that name already exists.\n");
+            return;
+        }
+        if (object_store_put_as(user_id, name, length, msgf_magic, 9U) != 0) {
+            console_failure(OPEN400I_MSG_STORAGE, "Message file could not be created.\n");
+            return;
+        }
+        command_completed = 1;
+        console_write_text("Message file created.\n");
+        return;
+    }
+    char raw[OPEN400I_OBJECT_NAME_BYTES + 2U];
+    int got = script_keyword_value(arguments, "MSGF", raw, sizeof(raw));
+    if (got <= 0) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return;
+    }
+    const char *cursor = raw;
+    length = command_object_name(&cursor, name);
+    if (length == 0) return;
+    char id[12];
+    got = script_keyword_value(arguments, "MSGID", id, sizeof(id));
+    if ((got == -1 && which != 3) || (got != -1 && (got <= 0 || !message_id_valid(id)))) {
+        console_failure(OPEN400I_MSG_INPUT, "MSGID() takes three letters and four digits, as USR0001.\n");
+        return;
+    }
+    if (got == -1) id[0] = '\0';
+    if (msgf_load(user_id, name, length, 0) != 0) return;
+    int at = id[0] != '\0' ? msgf_find(id) : -1;
+    if (which == 3) {
+        console_write_text("Message file ");
+        console_write_text(name);
+        console_write_text(":\n  ID       SEV  TEXT\n");
+        uint32_t shown = 0;
+        for (uint32_t p = 9U; p < msgf_used;) {
+            uint32_t line = msgf_line_length(p);
+            if (id[0] == '\0' || (int)p == at) {
+                console_write_text("  ");
+                console_write_bytes(msgf_buffer + p, 7U);
+                console_write_text("  ");
+                console_write_bytes(msgf_buffer + p + 8U, 2U);
+                console_write_text("   ");
+                console_write_bytes(msgf_buffer + p + 11U, line - 11U);
+                console_write_text("\n");
+                ++shown;
+            }
+            p += line + 1U;
+        }
+        if (id[0] != '\0' && shown == 0) {
+            console_failure(OPEN400I_MSG_NODATA, "No such message in the file.\n");
+            return;
+        }
+        if (shown == 0) console_write_text("  (no message descriptions)\n");
+        command_completed = 1;
+        return;
+    }
+    if (which == 2) {
+        if (at < 0) {
+            console_failure(OPEN400I_MSG_NODATA, "No such message in the file.\n");
+            return;
+        }
+        uint32_t line = msgf_line_length((uint32_t)at) + 1U;
+        for (uint32_t i = (uint32_t)at; i + line < msgf_used; ++i)
+            msgf_buffer[i] = msgf_buffer[i + line];
+        msgf_used -= line;
+    } else {
+        char text[MSGF_TEXT_MAX + 2U], severity_text[8], change[8];
+        got = script_keyword_value(arguments, "MSG", text, sizeof(text));
+        if (got == -2) {
+            console_failure(OPEN400I_MSG_TOOLONG, "MSG() takes up to 80 characters.\n");
+            return;
+        }
+        int32_t severity = 0;
+        int got_severity = script_keyword_value(arguments, "SEV", severity_text, sizeof(severity_text));
+        int got_change = script_keyword_value(arguments, "CHG", change, sizeof(change));
+        int replace = got_change > 0 && command_equals(change, "*YES");
+        if (got <= 0 || (got_severity != -1 && (got_severity <= 0 ||
+            !script_parse_integer(severity_text, &severity) || severity < 0 || severity > 99)) ||
+            (got_change != -1 && !replace && !(got_change > 0 && command_equals(change, "*NO")))) {
+            console_failure(OPEN400I_MSG_INPUT, usage);
+            return;
+        }
+        for (int32_t i = 0; i < got; ++i)
+            if (text[i] == '\n' || (uint8_t)text[i] < 0x20U) text[i] = ' ';
+        if (at >= 0 && !replace) {
+            console_failure(OPEN400I_MSG_EXISTS, "The message is already in the file (CHG(*YES) replaces it).\n");
+            return;
+        }
+        if (at >= 0) {
+            uint32_t line = msgf_line_length((uint32_t)at) + 1U;
+            for (uint32_t i = (uint32_t)at; i + line < msgf_used; ++i)
+                msgf_buffer[i] = msgf_buffer[i + line];
+            msgf_used -= line;
+        }
+        uint32_t entries = 0;
+        for (uint32_t i = 9U; i < msgf_used; ++i) entries += msgf_buffer[i] == '\n';
+        if (entries >= MSGF_ENTRY_MAX) {
+            console_failure(OPEN400I_MSG_FULL, "The message file holds 100 descriptions.\n");
+            return;
+        }
+        char *line = msgf_buffer + msgf_used;
+        for (uint32_t i = 0; i < 7U; ++i) line[i] = id[i];
+        line[7] = ' ';
+        line[8] = (char)('0' + severity / 10);
+        line[9] = (char)('0' + severity % 10);
+        line[10] = ' ';
+        for (int32_t i = 0; i < got; ++i) line[11 + i] = text[i];
+        line[11 + got] = '\n';
+        msgf_used += 12U + (uint32_t)got;
+    }
+    if (object_store_put_as(user_id, name, length, msgf_buffer, msgf_used) != 0) {
+        console_failure(OPEN400I_MSG_AUTH, "Message file update failed (no authority or storage error).\n");
+        return;
+    }
+    command_completed = 1;
+    console_write_text(which == 2 ? "Message description removed.\n"
+                       : at >= 0 ? "Message description replaced.\n"
+                                 : "Message description added.\n");
+}
+
 static void command_record_file(uint32_t user_id, const char *arguments, int which)
 {
+    if (which >= 22) {
+        command_message_file(user_id, arguments, which - 22);
+        return;
+    }
     if (which == 19) {
         /* A script job's statements belong to that job; the console's to 0. */
         uint32_t session = console_capture_active ? script_job_number : 0U;
@@ -8511,9 +9470,20 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
             console_failure(OPEN400I_MSG_EXISTS, "An object with that name already exists.\n");
             return;
         }
-        if (keyed)
+        int any_places = 0;
+        for (uint32_t i = 0; with_fields && i < field_count; ++i)
+            if (pf_new_places[i] != 0) any_places = 1;
+        if (any_places && !keyed) {
+            /* Decimal places live in the O4PF0004 header: the same key there. */
+            for (uint32_t k = 0; k < key_fields; ++k) key_codes[k] = (uint8_t)k;
+            key_count = key_fields;
+            keyed = 1;
+        }
+        if (keyed) {
+            record_file_next_places(pf_new_places, field_count);
             record_file_start_keyed(field_count, field_names, field_types, field_lengths,
                                     key_codes, key_count, unique);
+        }
         else if (with_fields)
             record_file_start_fields(field_count, field_names, field_types,
                                      field_lengths, key_fields);
@@ -8577,6 +9547,11 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
                 console_write_u32(place & 0x7FU);
                 if ((place & 0x80U) != 0) console_write_text(" descending");
             }
+            if (record_file_field_places(i) != 0) {
+                console_write_text(place != 0 ? "  " : "   ");
+                console_write_u32(record_file_field_places(i));
+                console_write_text(" decimal place(s)");
+            }
             console_write_text("\n");
         }
         if (record_file_version() >= 4U) {
@@ -8613,6 +9588,7 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
     } else if (which == 2 || which == 3) {
         uint32_t rrn = pf_rrn(&cursor);
         if (rrn == 0) return;
+        if (!record_lock_wait(user_id, name, length, rrn, RECORD_LOCK_WAIT_SECONDS)) return;
         while (*cursor == ' ') ++cursor;
         if (which == 2) {
             if (!pf_fill_record(pf_slot(rrn), cursor)) return;
@@ -8632,6 +9608,7 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
             pf_slot(rrn)[0] = 0U;
         }
         if (!pf_save(user_id, name, length)) return;
+        record_lock_release(name, length, rrn, open400i_job_now());
         command_completed = 1;
         console_write_text("Record ");
         console_write_u32(rrn);
@@ -8695,6 +9672,13 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
             console_failure(OPEN400I_MSG_INPUT, "CLRPFM clears a physical file; this is a logical file.\n");
             return;
         }
+        uint32_t holder = record_lock_other_holder(name, length, open400i_job_now());
+        if (holder != 0) {
+            console_write_text("A record of the file is locked by job ");
+            console_write_u32(holder);
+            console_failure(OPEN400I_MSG_LOCKED, ".\n");
+            return;
+        }
         uint32_t cleared = pf_slots;
         pf_slots = 0;
         if (!pf_save(user_id, name, length)) return;
@@ -8739,7 +9723,7 @@ static int script_retrieve_record(uint32_t user_id, const char *arguments)
         (by_rrn > 0 && (script_substitute(raw_rrn, number) != 0 ||
                         !script_parse_integer(number, &rrn) || rrn < 1)) ||
         (by_key >= 0 && script_substitute(raw_key, key) != 0)) {
-        console_failure(OPEN400I_MSG_INPUT, "Usage: RTVRCD FILE(library/file) RRN(n)|KEY(k)|KEYGT(k) VAR(&name)\n");
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RTVRCD FILE(library/file) RRN(n)|KEY(k)|KEYGT(k) VAR(&name) [LOCK(*YES) [WAIT(s)]]\n");
         return SCRIPT_ERROR;
     }
     uint32_t file_length = 0;
@@ -8748,42 +9732,86 @@ static int script_retrieve_record(uint32_t user_id, const char *arguments)
         console_failure(OPEN400I_MSG_INPUT, "Usage: RTVRCD FILE(library/file) RRN(n) VAR(&name)\n");
         return SCRIPT_ERROR;
     }
-    if (!pf_load(user_id, file, file_length)) return SCRIPT_COMMAND_FAILED;
-    if (by_key >= 0) {
-        if (pf_keylen == 0) {
-            console_write_text("KEY() and KEYGT() need a keyed file (CRTPF ... KEYLEN(n)).\n");
+    /* LOCK(*YES) (2026-12-10): hold the record for this job; WAIT(0-60)
+     * seconds (10 if not given) while another job holds it. */
+    char raw_lock[8];
+    int lock = 0;
+    int got_lock = script_keyword_value(arguments, "LOCK", raw_lock, sizeof(raw_lock));
+    if (got_lock != -1) {
+        if (got_lock == 4 && raw_lock[0] == '*' && script_upper(raw_lock[1]) == 'Y' &&
+            script_upper(raw_lock[2]) == 'E' && script_upper(raw_lock[3]) == 'S') lock = 1;
+        else if (!(got_lock == 3 && raw_lock[0] == '*' && script_upper(raw_lock[1]) == 'N' &&
+                   script_upper(raw_lock[2]) == 'O')) {
+            console_failure(OPEN400I_MSG_INPUT, "RTVRCD LOCK takes *YES or *NO.\n");
             return SCRIPT_ERROR;
         }
-        /* The wanted key (key fields one after another), blank-padded. */
-        static uint8_t wanted[PF_MAX_RCDLEN];
-        uint32_t n = 0;
-        while (key[n] != '\0' && n < pf_keylen) { wanted[n] = (uint8_t)key[n]; ++n; }
-        if (key[n] != '\0') {
-            console_failure(OPEN400I_MSG_TOOLONG, "Key is longer than KEYLEN.\n");
-            return SCRIPT_COMMAND_FAILED;
-        }
-        for (; n < pf_keylen; ++n) wanted[n] = ' ';
-        /* KEY: the first record with it; KEYGT: the first with a higher key
-         * (any key when KEYGT() is empty). */
-        rrn = (int32_t)record_file_position(!next ? OPEN400I_RECORD_EQ
-                                            : key[0] == '\0' ? OPEN400I_RECORD_FIRST
-                                            : OPEN400I_RECORD_GT, wanted, 0U, 0U);
-        if (rrn == 0) {
-            console_write_text(next ? "No higher key.\n" : "Key not found.\n");
-            return SCRIPT_COMMAND_FAILED;
-        }
     }
-    if ((uint32_t)rrn > pf_slots || pf_slot((uint32_t)rrn)[0] != 1U) {
-        console_write_text("Record ");
-        console_write_u32((uint32_t)rrn);
-        console_failure(OPEN400I_MSG_NODATA, " not found.\n");
-        return SCRIPT_COMMAND_FAILED;
+    char raw_wait[8];
+    int32_t wait_seconds = RECORD_LOCK_WAIT_SECONDS;
+    int got_wait = script_keyword_value(arguments, "WAIT", raw_wait, sizeof(raw_wait));
+    if (got_wait != -1 && (!lock || got_wait <= 0 || !script_parse_integer(raw_wait, &wait_seconds) ||
+                           wait_seconds < 0 || wait_seconds > 60)) {
+        console_failure(OPEN400I_MSG_INPUT, "RTVRCD WAIT(seconds) goes with LOCK(*YES): 0-60.\n");
+        return SCRIPT_ERROR;
+    }
+    uint64_t lock_start = console_timebase();
+    for (;;) {
+        if (!pf_load(user_id, file, file_length)) return SCRIPT_COMMAND_FAILED;
+        if (by_key >= 0) {
+            if (pf_keylen == 0) {
+                console_write_text("KEY() and KEYGT() need a keyed file (CRTPF ... KEYLEN(n)).\n");
+                return SCRIPT_ERROR;
+            }
+            /* The wanted key (key fields one after another), blank-padded. */
+            static uint8_t wanted[PF_MAX_RCDLEN];
+            uint32_t n = 0;
+            while (key[n] != '\0' && n < pf_keylen) { wanted[n] = (uint8_t)key[n]; ++n; }
+            if (key[n] != '\0') {
+                console_failure(OPEN400I_MSG_TOOLONG, "Key is longer than KEYLEN.\n");
+                return SCRIPT_COMMAND_FAILED;
+            }
+            for (; n < pf_keylen; ++n) wanted[n] = ' ';
+            /* KEY: the first record with it; KEYGT: the first with a higher key
+             * (any key when KEYGT() is empty). */
+            rrn = (int32_t)record_file_position(!next ? OPEN400I_RECORD_EQ
+                                                : key[0] == '\0' ? OPEN400I_RECORD_FIRST
+                                                : OPEN400I_RECORD_GT, wanted, 0U, 0U);
+            if (rrn == 0) {
+                console_write_text(next ? "No higher key.\n" : "Key not found.\n");
+                return SCRIPT_COMMAND_FAILED;
+            }
+        }
+        if ((uint32_t)rrn > pf_slots || pf_slot((uint32_t)rrn)[0] != 1U) {
+            console_write_text("Record ");
+            console_write_u32((uint32_t)rrn);
+            console_failure(OPEN400I_MSG_NODATA, " not found.\n");
+            return SCRIPT_COMMAND_FAILED;
+        }
+        if (!lock) break;
+        uint32_t holder = record_lock_holder(file, file_length, (uint32_t)rrn);
+        if (holder == 0 || holder == open400i_job_now()) break;
+        if (console_timebase() - lock_start >= open400i_timebase_hz * (uint64_t)wait_seconds) {
+            record_lock_report(file, file_length, (uint32_t)rrn, holder);
+            return SCRIPT_COMMAND_FAILED;
+        }
+        uint64_t poll_start = console_timebase();
+        while (console_timebase() - poll_start < open400i_timebase_hz / 20U) job_yield();
+    }
+    if (lock) {
+        if (open400i_job_now() == 0) {
+            console_failure(OPEN400I_MSG_INPUT, "LOCK(*YES) works in a job (SBMJOB, RUNJOB).\n");
+            return SCRIPT_ERROR;
+        }
+        if (record_lock_take(file, file_length, (uint32_t)rrn, open400i_job_now()) != 0) {
+            console_failure(OPEN400I_MSG_FULL, "16 records are locked already; release one first.\n");
+            return SCRIPT_COMMAND_FAILED;
+        }
     }
     const char *data = (const char *)pf_slot((uint32_t)rrn) + 1;
     uint32_t used = pf_rcdlen;
     char field[16];
     int by_field = script_keyword_value(arguments, "FIELD", field, sizeof(field));
-    char number_text[12];
+    char number_text[16];
     if (by_field != -1) {
         /* FIELD(name): only that field; a number loses its leading zeros. */
         int index = by_field > 0 ? record_file_find_field(field, (uint32_t)by_field) : -1;
@@ -8800,14 +9828,9 @@ static int script_retrieve_record(uint32_t user_id, const char *arguments)
         data += offset;
         used = field_length;
         if (type == 'S') {
-            uint32_t at = 0, n = 0;
-            if (data[0] == '-') number_text[n++] = '-';
-            at = n;
-            while (at + 1U < used && data[at] == '0') ++at;
-            while (at < used) number_text[n++] = data[at++];
-            if (n == 2U && number_text[0] == '-' && number_text[1] == '0') n = 1U, number_text[0] = '0';
+            used = pf_decimal_text((const uint8_t *)data, used,
+                                   record_file_field_places((uint32_t)index), number_text);
             data = number_text;
-            used = n;
         }
     }
     while (used != 0 && data[used - 1U] == ' ') --used;
@@ -8821,6 +9844,28 @@ static int script_retrieve_record(uint32_t user_id, const char *arguments)
 }
 
 static void job_yield(void);
+
+/* RLSRCD FILE(library/file) (2026-12-10, scripts): gives up the job's lock
+ * on a record of the file, if it holds one. */
+static int script_release_record(uint32_t user_id, const char *arguments)
+{
+    char raw_file[OPEN400I_OBJECT_NAME_BYTES];
+    char file[96];
+    if (script_keyword_value(arguments, "FILE", raw_file, sizeof(raw_file)) <= 0 ||
+        script_substitute(raw_file, file) != 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RLSRCD FILE(library/file)\n");
+        return SCRIPT_ERROR;
+    }
+    uint32_t file_length = 0;
+    while (file[file_length] != '\0') ++file_length;
+    if (file_length == 0 || file_length >= OPEN400I_OBJECT_NAME_BYTES) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RLSRCD FILE(library/file)\n");
+        return SCRIPT_ERROR;
+    }
+    if (!pf_load(user_id, file, file_length)) return SCRIPT_COMMAND_FAILED;
+    record_lock_release(file, file_length, 0, open400i_job_now());
+    return 0;
+}
 
 /*
  * RCVDTAQ DTAQ(library/name) VAR(&name) [KEY(k) [ORDER(*EQ|*NE|*GT|*GE|*LT|
@@ -9250,9 +10295,16 @@ static int script_send_user_message(const char *arguments)
     static const char usage[] =
         "Usage: SNDUSRMSG MSG(text) [MSGID(abcnnnn)] [VALUES(a b ...)] [DFT(v)] [MSGRPY(&var)]\n";
     char raw[96], message[96], values[96], fallback[96];
-    if (script_keyword_value(arguments, "MSG", raw, sizeof(raw)) <= 0 ||
-        script_substitute(raw, message) != 0) {
+    char file_raw[OPEN400I_OBJECT_NAME_BYTES + 2U], file[96];
+    int got_file = script_keyword_value(arguments, "MSGF", file_raw, sizeof(file_raw));
+    if (got_file == -1 && (script_keyword_value(arguments, "MSG", raw, sizeof(raw)) <= 0 ||
+                           script_substitute(raw, message) != 0)) {
         console_write_text(usage);
+        return SCRIPT_ERROR;
+    }
+    if (got_file != -1 && (got_file <= 0 || script_substitute(file_raw, file) != 0 ||
+                           script_keyword_value(arguments, "MSG", raw, sizeof(raw)) != -1)) {
+        console_write_text("MSGF() takes library/name, with MSGID() and without MSG().\n");
         return SCRIPT_ERROR;
     }
     values[0] = '\0';
@@ -9273,6 +10325,18 @@ static int script_send_user_message(const char *arguments)
     else if (got <= 0 || !message_id_valid(id)) {
         console_write_text(usage);
         return SCRIPT_ERROR;
+    }
+    uint32_t file_severity = 0;
+    if (got_file != -1) {
+        char data[96];
+        data[0] = '\0';
+        got = script_keyword_value(arguments, "MSGDTA", raw, sizeof(raw));
+        if (id[0] == '\0' || got == -2 || (got > 0 && script_substitute(raw, data) != 0)) {
+            console_write_text("MSGF() needs MSGID(); MSGDTA() gives the words for &1 to &9.\n");
+            return SCRIPT_ERROR;
+        }
+        if (!msgf_text(script_job_user_id, file, id, data, message, &file_severity))
+            return SCRIPT_COMMAND_FAILED;
     }
     char variable[16];
     got = script_keyword_value(arguments, "MSGRPY", variable, sizeof(variable));
@@ -9319,6 +10383,11 @@ static int script_send_user_message(const char *arguments)
     if (id[0] != '\0') {
         console_write_text(id);
         console_write_text(" ");
+    }
+    if (got_file != -1) {
+        console_write_text("(severity ");
+        console_write_u32(file_severity);
+        console_write_text(") ");
     }
     console_write_text("from job ");
     console_write_bytes(number, number_length);
@@ -9440,6 +10509,38 @@ static int script_receive_message(const char *arguments)
         return 0;
     }
     return 1;
+}
+
+/*
+ * RTVMSG MSGID(id) MSGF(library/name) [MSGDTA(words)] [MSG(&name)]
+ * [SEV(&name)] (2026-12-11): a message description's text, with &1..&9
+ * filled from MSGDTA, and its severity. A text longer than the variable is
+ * an error, as for other values. Returns 0, or a SCRIPT_* stop reason.
+ */
+static int script_retrieve_message(const char *arguments)
+{
+    char raw[96], id[12], file[96], data[96];
+    data[0] = '\0';
+    int got_id = script_keyword_value(arguments, "MSGID", id, sizeof(id));
+    int got_file = script_keyword_value(arguments, "MSGF", raw, sizeof(raw));
+    if (got_id <= 0 || !message_id_valid(id) || got_file <= 0 ||
+        script_substitute(raw, file) != 0) {
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RTVMSG MSGID(abcnnnn) MSGF(library/name) [MSGDTA(words)] [MSG(&name)] [SEV(&name)]\n");
+        return SCRIPT_ERROR;
+    }
+    int got = script_keyword_value(arguments, "MSGDTA", raw, sizeof(raw));
+    if (got == -2 || (got > 0 && script_substitute(raw, data) != 0)) return SCRIPT_ERROR;
+    char text[96];
+    uint32_t severity = 0;
+    if (!msgf_text(script_job_user_id, file, id, data, text, &severity))
+        return SCRIPT_COMMAND_FAILED;
+    uint32_t text_length = 0;
+    while (text[text_length] != '\0') ++text_length;
+    if (script_store_keyword(arguments, "MSG", text, text_length) < 0) return SCRIPT_ERROR;
+    char number[12];
+    uint32_t number_length = script_format_integer((int32_t)severity, number);
+    if (script_store_keyword(arguments, "SEV", number, number_length) < 0) return SCRIPT_ERROR;
+    return 0;
 }
 
 /*
@@ -9957,12 +11058,16 @@ static int script_execute(uint32_t user_id, const char *command,
         return script_retrieve_time(arguments) ? 0 : SCRIPT_ERROR;
     if ((arguments = command_argument(command, "RTVRCD")) != 0)
         return script_retrieve_record(user_id, arguments);
+    if ((arguments = command_argument(command, "RLSRCD")) != 0)
+        return script_release_record(user_id, arguments);
     if ((arguments = command_argument(command, "RCVDTAQ")) != 0)
         return script_receive_data_queue(user_id, arguments);
     if ((arguments = command_argument(command, "SNDUSRMSG")) != 0)
         return script_send_user_message(arguments);
     if ((arguments = command_argument(command, "RCVMSG")) != 0)
         return script_receive_message(arguments) ? 0 : SCRIPT_ERROR;
+    if ((arguments = command_argument(command, "RTVMSG")) != 0)
+        return script_retrieve_message(arguments);
     if ((arguments = command_argument(command, "CHGJOB")) != 0)
         return script_change_job(arguments) ? 0 : SCRIPT_ERROR;
     if ((arguments = command_argument(command, "SNDRCVF")) != 0)
@@ -10639,13 +11744,21 @@ static int script_call_script(uint32_t user_id, const char *arguments,
 }
 
 static int script_job_run(uint32_t user_id, uint32_t job_id,
-                          const char *script_name,
+                          const char *queued_name,
                           const struct open400i_program_entry *programs,
                           uint32_t program_count)
 {
+    /* A copy: the queue entry the name came from can be reloaded while the
+     * job runs (a compile step reads the job queue), and the job log and
+     * completion message must still name this script. */
+    char script_name[OPEN400I_PROGRAM_NAME_BYTES + 1U];
     uint32_t name_length = 0;
     while (name_length < OPEN400I_PROGRAM_NAME_BYTES &&
-           script_name[name_length] != '\0') ++name_length;
+           queued_name[name_length] != '\0') {
+        script_name[name_length] = queued_name[name_length];
+        ++name_length;
+    }
+    script_name[name_length] = '\0';
     console_write_text("Running queued job ");
     console_write_u32(job_id);
     console_write_text(" (script ");
@@ -10677,6 +11790,7 @@ static int script_job_run(uint32_t user_id, uint32_t job_id,
         exit_status = script_run_body(user_id, length, programs, program_count,
                                       &commands, &monitored, &cleanup_failed);
     sql_session_end(job_id); /* an open SQL transaction ends with the job */
+    record_lock_release_job(job_id); /* and so do its record locks */
     console_write_u32(commands);
     console_write_text(" command(s) run.\n");
     console_write_elapsed(job_start); /* captured, so DSPJOB shows it too */
@@ -10810,6 +11924,7 @@ static uint32_t job_context_move(uint32_t slot, int save)
  * is not per job). */
 static void job_yield(void)
 {
+    sql_service_tick(1); /* between steps and in waits (2026-12-11) */
     if (job_current >= JOB_SLOTS || script_call_depth != 0) return;
     ++jobs_switches;
     open400i_fiber_switch(&job_stack_pointer[job_current],
@@ -11263,7 +12378,7 @@ static void command_netstat(void)
     console_write_text(", UDP echoed: ");
     console_write_u32(counts.udp_echoed);
     console_write_text("\n  Services: ICMP echo, UDP echo (port 7), remote console (TCP port 23),\n"
-                       "    5250 sessions (TCP port 5250)\n");
+                       "    5250 sessions (TCP port 5250), SQL service (TCP port 4400)\n");
     console_write_text("  Remote console: ");
     int mode = net_remote_mode();
     if (mode == 2) console_write_text("5250 session");
@@ -11271,7 +12386,20 @@ static void command_netstat(void)
     else console_write_text("not connected");
     console_write_text(", connections so far: ");
     console_write_u32(net_remote_connections());
-    console_write_text("\n");
+    uint32_t signed_on = 0, open = 0;
+    for (uint32_t slot = 0; slot < NET_SERVICE_SLOTS; ++slot) {
+        if (net_service_connected(slot)) ++open;
+        if (sql_clients[slot].stage == 3) ++signed_on;
+    }
+    console_write_text("\n  SQL service: ");
+    console_write_u32(open);
+    console_write_text(" of ");
+    console_write_u32(NET_SERVICE_SLOTS);
+    console_write_text(" connections open, ");
+    console_write_u32(signed_on);
+    console_write_text(" signed on, ");
+    console_write_u32(sql_service_waited);
+    console_write_text(" statement(s) waited for a command\n");
 }
 
 /* Parses a.b.c.d; returns the text after it, or 0. */
@@ -11421,7 +12549,14 @@ static void command_display_system_status(void)
     }
     console_write_text("  Program time limit: ");
     console_write_u32(open400i_user_time_limit_seconds);
-    console_write_text(" s\n");
+    console_write_text(" s\n");    /* Waits for a key that slept until the next tick (2026-12-11). */
+    console_write_text("  Idle sleeps: ");
+    console_write_u32((uint32_t)open400i_idle_cedes);
+    console_write_text(", device interrupts: ");
+    console_write_u32((uint32_t)open400i_interrupts_taken());
+    console_write_text(" (from ");
+    console_write_u32((uint32_t)(device_interrupts > 0 ? device_interrupts : 0));
+    console_write_text(" device(s))\n");
 }
 
 /* Minimal CL-like command loop for objects, jobs, profiles, and signoff. */
@@ -12441,13 +13576,22 @@ static int command_create_cobol_program(const char *arguments, uint32_t user_id,
                                         const struct open400i_program_entry *programs,
                                         uint32_t program_count)
 {
-    static const char usage[] = "Usage: CRTBNDCBL PGM(name) SRCSTMF(file)\n";
-    char program[16], source[STREAM_FILE_NAME_BYTES];
+    static const char usage[] = "Usage: CRTBNDCBL PGM(name) SRCSTMF(file) [DEBUG(*YES)]\n";
+    char program[16], source[STREAM_FILE_NAME_BYTES], debug[8];
     if (keyword_value(arguments, "PGM", program, sizeof(program)) == 0 ||
         keyword_value(arguments, "SRCSTMF", source, sizeof(source)) == 0) {
         console_failure(OPEN400I_MSG_INPUT, usage);
         return -1;
     }
+    /* DEBUG(*YES) (2026-12-10): cobc -debug, its run-time checks
+     * (subscripts, numeric data, ...); an error then names the source line,
+     * the item and the last statement. */
+    int debug_on = keyword_value(arguments, "DEBUG", debug, sizeof(debug)) != 0;
+    if (debug_on && !command_equals(debug, "*YES") && !command_equals(debug, "*NO")) {
+        console_failure(OPEN400I_MSG_INPUT, "DEBUG takes *YES or *NO.\n");
+        return -1;
+    }
+    debug_on = debug_on && command_equals(debug, "*YES");
     cobol_program_file_length = stream_program_file(program, cobol_program_file);
     if (cobol_program_file_length == 0) {
         console_failure(OPEN400I_MSG_INPUT, "Program names have 1-10 of A-Z, 0-9 and _.\n");
@@ -12482,8 +13626,14 @@ static int command_create_cobol_program(const char *arguments, uint32_t user_id,
     output_option[1] = 'o';
     for (uint32_t i = 0; i <= cobol_c_file_length; ++i) output_option[2U + i] = cobol_c_file[i];
     user_program_clear_parameters();
-    (void)user_program_add_parameter("-x", 2);
-    (void)user_program_add_parameter("-C", 2);
+    /* At most 4 parameters: with DEBUG, -x and -C go together. */
+    if (debug_on) {
+        (void)user_program_add_parameter("-xC", 3);
+        (void)user_program_add_parameter("-debug", 6);
+    } else {
+        (void)user_program_add_parameter("-x", 2);
+        (void)user_program_add_parameter("-C", 2);
+    }
     (void)user_program_add_parameter(output_option, cobol_c_file_length + 2U);
     (void)user_program_add_parameter(source, source_length);
     stream_program_call_name[0] = 'C';
@@ -12698,6 +13848,82 @@ static int sql_compile_step(void)
     return STREAM_PROGRAM_SELECTION;
 }
 
+static int cobol_next_step(const struct open400i_program_entry *programs,
+                           uint32_t program_count);
+
+/*
+ * A compile command as a script step (2026-12-10), so SBMJOB SCRIPT can
+ * compile in batch: the same steps as on the command line (CRTBNDC,
+ * CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG), each program run here, one
+ * after the other, inside the script's job. Returns SCRIPT_NOT_COMPILE when
+ * `command` is no compile command, 0 when the program was made, or a
+ * SCRIPT_ stop reason.
+ */
+static int script_compile(uint32_t user_id, const char *command,
+                          const struct open400i_program_entry *programs,
+                          uint32_t program_count)
+{
+    const char *arguments;
+    int selection;
+    if ((arguments = command_argument(command, "CRTSQLRPG")) != 0)
+        selection = command_create_sql_program(arguments, user_id, programs, program_count, 1);
+    else if ((arguments = command_argument(command, "CRTSQLCBL")) != 0)
+        selection = command_create_sql_program(arguments, user_id, programs, program_count, 0);
+    else if ((arguments = command_argument(command, "CRTBNDRPG")) != 0)
+        selection = command_create_rpg_program(arguments, user_id, programs, program_count);
+    else if ((arguments = command_argument(command, "CRTBNDCBL")) != 0)
+        selection = command_create_cobol_program(arguments, user_id, programs, program_count);
+    else if ((arguments = command_argument(command, "CRTBNDC")) != 0)
+        selection = command_create_c_program(arguments, programs, program_count);
+    else
+        return SCRIPT_NOT_COMPILE;
+    if (selection <= 0) return SCRIPT_CALL_FAILED;
+    uint32_t saved_limit = open400i_job_time_limit_seconds;
+    /* A failed compile stops the job like a failed CALL (MONMSG can catch it). */
+    int result = SCRIPT_CALL_FAILED;
+    while (selection > 0) {
+        uint8_t *image = (uint8_t *)OPEN400I_PROGRAM_STAGING;
+        uint64_t size = 0;
+        if (selection == STREAM_PROGRAM_SELECTION) {
+            char file[STREAM_FILE_NAME_BYTES];
+            uint32_t file_length = stream_program_file(stream_program_call_name, file);
+            int read = file_length == 0 ? -22 :
+                stream_file_read(user_id, file, file_length, 0, image, (uint32_t)OPEN400I_PROGRAM_MAX);
+            int whole = file_length == 0 ? -22 : stream_file_size(user_id, file, file_length);
+            if (read <= 0 || read != whole) {
+                console_failure(OPEN400I_MSG_STORAGE, "Compiler stream file not loaded.\n");
+                break;
+            }
+            size = (uint64_t)read;
+        } else if (vscsi_load_program((uint32_t)selection - 1U, image, OPEN400I_PROGRAM_MAX, &size) != 0) {
+            console_failure(OPEN400I_MSG_STORAGE, "Program load failed.\n");
+            break;
+        }
+        int run_status = user_program_run(image, size);
+        if (!open400i_user_cleanup_ok) {
+            console_write_text("Program cleanup failed; stopping the system.\n");
+            result = SCRIPT_CLEANUP_FAILED;
+            break;
+        }
+        if (!cobol_step_pending) {
+            /* The last step: the program file is made when it ended well. */
+            if (!open400i_user_exit_valid || open400i_user_exit_status != 0 || run_status != 0) {
+                console_failure(OPEN400I_MSG_CALL, "Compile failed: see the messages above.\n");
+            } else {
+                console_write_text("Compile step finished.\n");
+                result = 0;
+            }
+            break;
+        }
+        selection = cobol_next_step(programs, program_count);
+    }
+    cobol_step_pending = 0;
+    sql_step = 0;
+    user_program_clear_parameters();
+    open400i_job_time_limit_seconds = saved_limit;
+    return result;
+}
+
 /* Step 2 of CRTBNDCBL, after cobc ended: OCC, or a message when cobc failed. */
 static int cobol_next_step(const struct open400i_program_entry *programs,
                            uint32_t program_count)
@@ -12786,10 +14012,12 @@ static int boot_menu_select_program(
             console_write_bytes("\n", 1);
         }
         static const char commands[] =
-            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, WRKSPLF, DSPSPLF, DLTSPLF, CPYSPLF, PRTSPLF, STRPRTWTR, ENDPRTWTR, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
+            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, CRTMSGF, ADDMSGD, RMVMSGD, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, WRKSPLF, DSPSPLF, DLTSPLF, CPYSPLF, PRTSPLF, STRPRTWTR, ENDPRTWTR, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
         console_write_bytes(commands, sizeof(commands) - 1U);
         console_write_bytes("Open400i> ", 10);
+        sql_service_idle = 1;
         (void)console_read_command(command, sizeof(command));
+        sql_service_idle = 0;
         }
         if (spool_start(command) < 0) continue;
         if (command_equals(command, "MENU") || command_equals(command, "GO MAIN")) {
@@ -12815,8 +14043,9 @@ static int boot_menu_select_program(
                 "CRTAUTL list makes an authorization list; ADDAUTLE list profile [*USE|*CHANGE],\n"
                 "  RMVAUTLE list profile, DLTAUTL list, DSPAUTL [list]; GRTOBJAUT object\n"
                 "  AUTL(list) secures an object with it, RVKOBJAUT object AUTL releases it.\n"
-                "SAVLIB LIB(lib) SAVF(lib/name) saves a library's objects into one object;\n"
-                "  RSTLIB SAVF(lib/name) [RSTLIB(lib)] restores them; DSPSAVF SAVF(...) lists it.\n"
+                "SAVLIB LIB(lib ...) SAVF(lib/name) saves up to 8 libraries' objects into one\n"
+                "  object; RSTLIB SAVF(lib/name) [LIB(lib ...)] [RSTLIB(lib)] restores them;\n"
+                "  DSPSAVF SAVF(...) lists it.\n"
                 "CRTPF library/file RCDLEN(n) [KEYLEN(k)] makes a record file (keyed:\n"
                 "  the first k characters are a unique key); ADDRCD file text,\n"
                 "  CHGRCD file rrn text, DLTRCD file rrn, DSPPFM file, CLRPFM file.\n"
@@ -12868,6 +14097,9 @@ static int boot_menu_select_program(
                 "NETSTAT shows the network interface; PING a.b.c.d [COUNT(1-10)] pings.\n"
                 "MENU (or GO MAIN) shows the numbered menus; F3 leaves them.\n"
                 "DSPMSGD lists the message IDs and severities of command failures.\n"
+                "CRTMSGF lib/name makes a message file; ADDMSGD MSGID(USR0001) MSGF(lib/name)\n"
+                "  MSG('Order &1 is late') [SEV(0-99)] [CHG(*YES)] adds to it, RMVMSGD MSGID() MSGF()\n"
+                "  removes, DSPMSGD MSGF(lib/name) [MSGID()] lists.\n"
                 "WRKRPYLE shows the system reply list, which answers inquiries of jobs\n"
                 "  that ran CHGJOB INQMSGRPY(*SYSRPYL).\n"
                 "DSPAUDLOG [n] (administrators) lists sign-ons and security changes.\n"
@@ -12925,6 +14157,7 @@ static int boot_menu_select_program(
                 "Command scripts (run with SBMJOB SCRIPT library/name, then RUNJOB):\n"
                 "  Steps are separated by ';' or line ends, up to 95 characters each.\n"
                 "  Allowed: CALL program, SNDMSG, CRTLIB, CRTOBJ, ADDLINE, DSPOBJ, DLTOBJ, DLTLIB,\n"
+                "    the compile commands (CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG),\n"
                 "    CHGOBJOWN, WRKOBJ, WRKLIB, SBMJOB (queues a later job), and the\n"
                 "    statements below.\n"
                 "  DCL VAR(&name) [TYPE(*CHAR|*DEC|*LGL)] [LEN(n)] [VALUE(v)]  (16 max);\n"
@@ -12942,6 +14175,8 @@ static int boot_menu_select_program(
                 "  RTVTIME DATE(&d) TIME(&t): UTC date YYYY-MM-DD, time HH:MM:SS\n"
                 "  RTVRCD FILE(lib/file) RRN(n)|KEY(k)|KEYGT(k) VAR(&v): read a record\n"
                 "    (KEYGT: next higher key, KEYGT() the lowest; fails if none)\n"
+                "    LOCK(*YES) [WAIT(s)]: hold it until changed, deleted, RLSRCD FILE()\n"
+                "    or the job ends; other jobs wait to change it\n"
                 "  RCVDTAQ DTAQ(lib/name) VAR(&v) [KEY(k) [ORDER(*GE)]]: take the oldest\n"
                 "    (matching) entry; fails if there is none\n"
                 "  SNDUSRMSG MSG(text) [MSGID(USR0001)] [VALUES(Y N)] [DFT(N)] [MSGRPY(&r)]:\n"
@@ -12950,7 +14185,9 @@ static int boot_menu_select_program(
                 "    look in the system reply list (WRKRPYLE) first\n"
                 "  SNDRCVF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]: show a display file\n"
                 "    and read its IN fields (lines TEXT r c 'text', IN var r c An|Sn,\n"
-                "    OUT var r c An|Sn, each with an optional HI/RI/UL, SFL row rows file);\n"
+                "    OUT var r c An|Sn, each with an optional HI/RI/UL, SFL row rows file\n"
+                "    [SELECT opt key]: an option field per row, Enter puts the first\n"
+                "    option typed in &opt and that record's first field in &key);\n"
                 "    *BLOCK: Tab/arrows move, Enter submits all; F7/F8 page the list;\n"
                 "    F3/F12 end it; SNDF DSPF(lib/name) only shows it\n"
                 "  DLYJOB DLY(seconds): wait 1-60 seconds\n"
@@ -13211,6 +14448,7 @@ static int boot_menu_select_program(
                 "  OPN0003  30   a called program or script failed\n"
                 "  OPN0005  50   storage error\n"
                 "  OPN0013  40   not authorized\n"
+                "  OPN0016  20   record locked by another job\n"
                 "  OPN0017  20   already exists\n"
                 "  OPN0022  30   command input not valid\n"
                 "  OPN0028  40   file, queue, table or list is full\n"
@@ -14108,7 +15346,7 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
     /* Make early boot observable before adding drivers and a shell. */
     /* These constants are packed in display order for the PAPR hcall ABI. */
     console_write_word(0x4F70656E34303069ULL, 8); /* "Open400i" */
-    console_write_word(0x20302E382E302062ULL, 8); /* " 0.8.0 b" (VERSION) */
+    console_write_word(0x20302E382E332062ULL, 8); /* " 0.8.3 b" (VERSION) */
     console_write_word(0x6F6F746564206F6EULL, 8); /* "ooted on" */
     console_write_word(0x2051454D55207073ULL, 8); /* " QEMU ps" */
     console_write_word(0x65726965730D0A00ULL, 7); /* "eries\r\n" */
@@ -14233,6 +15471,17 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
         console_write_text("Network: virtual LAN up, address 10.0.2.15\n");
     else if (net_status < 0)
         console_write_text("Network: virtual LAN setup failed\n");
+    {
+        /* Device interrupts end the idle wait (2026-12-11, see user.c). */
+        uint32_t irqs[2];
+        uint64_t units[2] = {0, 0};
+        irqs[0] = net_fdt_vio_irq(open400i_fdt_address, "vty@", &units[0]);
+        irqs[1] = net_status == 1 ? net_fdt_vio_irq(open400i_fdt_address, "l-lan@", &units[1]) : 0U;
+        device_interrupts = open400i_interrupts_start(
+            parse_fdt_node_cell(open400i_fdt_address, 1, "ibm,set-xive", 12, 0),
+            parse_fdt_node_cell(open400i_fdt_address, 1, "ibm,int-on", 10, 0),
+            irqs, units, 2);
+    }
     int storage_status = vscsi_block_smoke(open400i_fdt_address,
                                             programs,
                                             OPEN400I_MAX_PROGRAMS,

@@ -73,7 +73,8 @@ does not matter outside quotes, and an optional `**FREE` line comes first.
   record file made with `CRTPF ... FIELDS()`, or a logical file made with
   `CRTLF` (its physical file's fields, its own key). rpgc reads the file's field
   list while compiling (the RECORD_DESCRIBE system call) and declares one
-  variable per field: `An` fields become `CHAR(n)`, `Sn` fields `ZONED(n:0)`,
+  variable per field: `An` fields become `CHAR(n)`, `Sn` fields `ZONED(n:0)`
+  (`ZONED(n:p)` for a field with decimal places, `Sn.p`; examples/prices.rpgle),
   `L`, `T` and `Z` fields `CHAR(10)`, `CHAR(8)` and `CHAR(19)`.
 - `DCL-F name WORKSTN EXTFILE('LIB/NAME');` names a display file, the
   screen objects that scripts show with `SNDRCVF` (see the main README,
@@ -81,8 +82,12 @@ does not matter outside quotes, and an optional `**FREE` line comes first.
   variable per `IN` or `OUT` field: `An` becomes `CHAR(n)`, `Sn` a whole
   number of n digits. `EXFMT name;` shows the screen with the variables'
   values, waits for the operator and puts what was typed back into them;
-  `*IN03` or `*IN12` is on when F3 or F12 ended it. There are no record
-  formats, indicators on fields or subfiles. examples/ordscr.rpgle is an
+  `*IN03` or `*IN12` is on when F3 or F12 ended it. A list line
+  `SFL row rows LIB/FILE SELECT OPT KEY` declares OPT as `CHAR(1)` and KEY
+  like the list file's first field: after EXFMT they hold the option typed
+  next to a record and that record's first field (examples/pick.rpgle,
+  `make check-pick-list`). There are no record formats, indicators on
+  fields or input-capable subfiles. examples/ordscr.rpgle is an
   order-entry screen; on the host (check-rpg-model) EXFMT prints the values
   and reads `NAME=value` lines until `ENTER`, `F3` or `F12`, and the display
   file is examples/LIB.NAME.dspf.
@@ -247,7 +252,7 @@ The RPG cycle (a program runs its main part once; `*INLR` is accepted and
 ignored), fixed-form specifications, pointers, edit code `Y`, `TIME` and
 `TIMESTAMP` as types of their own, calling procedures in other programs
 (`EXTPROC`), printer files, and display files beyond one screen per
-`EXFMT` (no record formats, subfiles or field indicators).
+`EXFMT` (no record formats, input-capable subfiles or field indicators).
 
 ## How it works
 

@@ -28,6 +28,9 @@ static int find(const char *name, uint32_t length)
     return -1;
 }
 
+/* Record locks (2026-12-10): no script job runs here. */
+uint32_t open400i_job_now(void) { return 0; }
+
 int object_store_get_as(uint32_t user_id, const char *name, uint32_t name_length,
                         void *data, uint32_t capacity)
 {

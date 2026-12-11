@@ -5,7 +5,8 @@
  * LIB/FILE is the text file LIB.FILE.pf in $RPG_HOST_FILES (or the current
  * folder). Its first line describes the file, one word each:
  *
- *   NAME:TYPE:LENGTH   a field, in record order (TYPE A, S, L, T or Z)
+ *   NAME:TYPE:LENGTH   a field, in record order (TYPE A, S, L, T or Z);
+ *                      S:7.2 is 7 digits, 2 of them decimal places
  *   6                  a key: the leading 6 bytes (the older form)
  *   key=CUST,AMOUNT-   a key: these fields in this order; '-' descending;
  *                      S key fields then sort by value
@@ -35,6 +36,7 @@ typedef struct {
     char fname[RPG_HOST_FIELDS][11]; /* blank-padded */
     char ftype[RPG_HOST_FIELDS];
     int flen[RPG_HOST_FIELDS], foff[RPG_HOST_FIELDS];
+    int fplaces[RPG_HOST_FIELDS];
     int part_field[RPG_HOST_PARTS], part_desc[RPG_HOST_PARTS];
 } RpgHostFile;
 
@@ -105,6 +107,8 @@ static int rpg_host_open(const char *name, RpgHostFile *h)
         memcpy(h->fname[i], tok, (size_t)(c1 - tok) > 10 ? 10 : (size_t)(c1 - tok));
         h->ftype[i] = c1[1];
         h->flen[i] = atoi(c2 + 1);
+        const char *point = strchr(c2 + 1, '.');
+        h->fplaces[i] = point ? atoi(point + 1) : 0;
         h->foff[i] = h->rcdlen;
         h->rcdlen += h->flen[i];
     }
@@ -151,7 +155,7 @@ static int rpg_host_describe(const RpgHostFile *h, int slots, unsigned char *out
         e[11] = (unsigned char)h->flen[i];
         e[12] = (unsigned char)(h->foff[i] >> 8);
         e[13] = (unsigned char)h->foff[i];
-        e[14] = 0;
+        e[14] = (unsigned char)h->fplaces[i];
         e[15] = 0;
         if (h->modern)
             for (int k = 0; k < h->nparts; ++k)

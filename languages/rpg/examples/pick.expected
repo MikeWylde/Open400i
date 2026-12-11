@@ -1,0 +1,4 @@
+EXFMT  DEMO/PICKSCR:OPT= PARTKEY= MSG=Type 5 next to a part. 
+EXFMT  DEMO/PICKSCR:OPT=5 PARTKEY=NUT MSG=NUT: 300 in stock 
+EXFMT  DEMO/PICKSCR:OPT=9 PARTKEY=BOLT MSG=Option 9 is not valid here. 
+DSPLY  Last message: Option 9 is not valid here.

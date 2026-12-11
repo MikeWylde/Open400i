@@ -633,6 +633,15 @@ void record_file_start_fields(uint32_t count, const char *names, const char *typ
  * then the key as codes (field index, + 0x80 descending), key_count 0-8,
  * and whether the key is unique. The caller has checked the fields.
  */
+/* Decimal places for the next record_file_start_keyed() (2026-12-10). */
+static uint8_t next_places[OPEN400I_RECORD_MAX_FIELDS];
+
+void record_file_next_places(const uint8_t *places, uint32_t count)
+{
+    for (uint32_t i = 0; i < OPEN400I_RECORD_MAX_FIELDS; ++i)
+        next_places[i] = i < count ? places[i] : 0U;
+}
+
 void record_file_start_keyed(uint32_t count, const char *names, const char *types,
                              const uint8_t *lengths, const uint8_t *codes,
                              uint32_t key_fields, int unique)
@@ -647,8 +656,10 @@ void record_file_start_keyed(uint32_t count, const char *names, const char *type
         field[10] = (uint8_t)types[i];
         field[11] = lengths[i];
         for (uint32_t n = 12; n < FIELD4_BYTES; ++n) field[n] = 0;
+        field[12] = types[i] == 'S' ? next_places[i] : 0U;
         rcdlen += lengths[i];
     }
+    for (uint32_t i = 0; i < OPEN400I_RECORD_MAX_FIELDS; ++i) next_places[i] = 0;
     put_be32(file_buffer + 20, count);
     put_be32(file_buffer + 24, key_fields);
     put_be32(file_buffer + 28, unique ? 1U : 0U);
@@ -758,11 +769,16 @@ static int check_physical(int result)
             types[i] = (char)field[10];
             lengths[i] = field[11];
             total += field[11];
-            if (field[12] != 0) valid = 0; /* decimal places: not yet */
+            /* Decimal places (2026-12-10): S fields only, at most their digits. */
+            if (field[12] != 0 && (field[10] != 'S' || field[12] > field[11])) valid = 0;
         }
         valid = valid && total == get_be32(file_buffer + 8) &&
                 record_file_fields_ok(count, names, types, lengths, 0U);
         if (valid) record_file.header = v4_header(count, logicals);
+        /* The key comes from the header (parse_layout); not the last file's
+         * (2026-12-11: a short file could fail to load as damaged right
+         * after one with a longer key; found by tests/sql_fuzz.c). */
+        record_file.keylen = 0;
     } else {
         valid = 0;
     }
@@ -1057,13 +1073,17 @@ int record_file_update_as(uint32_t user_id, const char *name, uint32_t length,
     int result = record_file_load_as(user_id, name, length);
     if (result != 0) return result;
     if (rrn == 0 || rrn > record_file.slots || record_file_slot(rrn)[0] != 1U) return -61;
+    uint32_t holder = record_lock_holder(name, length, rrn);
+    if (holder != 0 && holder != open400i_job_now()) return -16; /* locked */
     if (data_length > record_file.rcdlen) return -90;
     uint8_t *slot = record_file_slot(rrn);
     for (uint32_t n = 0; n < record_file.rcdlen; ++n)
         slot[1U + n] = n < data_length ? (uint8_t)data[n] : (uint8_t)' ';
     if (record_file_check_fields(slot) != 0) return -22;
     if (record_file_find_key(slot, rrn) != 0) return -17;
-    return record_file_save_as(user_id, name, length);
+    result = record_file_save_as(user_id, name, length);
+    if (result == 0) record_lock_release(name, length, rrn, open400i_job_now());
+    return result;
 }
 
 /* Deletes live record rrn; its RRN is not reused. 0 on success. */
@@ -1073,8 +1093,12 @@ int record_file_delete_as(uint32_t user_id, const char *name, uint32_t length,
     int result = record_file_load_as(user_id, name, length);
     if (result != 0) return result;
     if (rrn == 0 || rrn > record_file.slots || record_file_slot(rrn)[0] != 1U) return -61;
+    uint32_t holder = record_lock_holder(name, length, rrn);
+    if (holder != 0 && holder != open400i_job_now()) return -16; /* locked */
     record_file_slot(rrn)[0] = 0U;
-    return record_file_save_as(user_id, name, length);
+    result = record_file_save_as(user_id, name, length);
+    if (result == 0) record_lock_release(name, length, rrn, open400i_job_now());
+    return result;
 }
 
 /* Appends a record (blank-padded); returns its RRN. */
@@ -1270,4 +1294,108 @@ int record_file_before_delete(const char *name, uint32_t length)
     parse_layout();
     result = record_file_save_as(0U, physical, physical_len);
     return result == 0 ? 0 : -5;
+}
+
+/*
+ * Record locks (2026-12-10). A script job that reads a record with
+ * RTVRCD ... LOCK(*YES) holds it until it changes or deletes it, releases
+ * it (RLSRCD), locks another record of the same file, or ends. While it is
+ * held, other jobs cannot change or delete that record (scripts wait for
+ * it, SQL and programs are refused). Locks name the physical file, so a
+ * logical file over it shares them. Jobs are the only holders: outside a
+ * job (open400i_job_now() is 0) nothing is locked and nothing waits. The
+ * table is in memory only; a restart drops it with the jobs.
+ */
+#define RECORD_LOCKS 16U
+
+struct record_lock {
+    char name[OPEN400I_OBJECT_NAME_BYTES];
+    uint32_t length;
+    uint32_t rrn;
+    uint32_t job; /* 0: a free entry */
+};
+
+static struct record_lock record_locks[RECORD_LOCKS];
+
+static char lock_upper(char c)
+{
+    return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+}
+
+/* The physical file of the loaded file `name` (a logical file's own). */
+static void lock_target(const char **name, uint32_t *length)
+{
+    if (via_logical) {
+        *name = physical_name;
+        *length = physical_length;
+    }
+}
+
+static int lock_same_file(const struct record_lock *lock, const char *name, uint32_t length)
+{
+    if (lock->job == 0 || lock->length != length) return 0;
+    for (uint32_t n = 0; n < length; ++n)
+        if (lock->name[n] != lock_upper(name[n])) return 0;
+    return 1;
+}
+
+/* The job holding record rrn of the loaded file `name`, or 0. */
+uint32_t record_lock_holder(const char *name, uint32_t length, uint32_t rrn)
+{
+    lock_target(&name, &length);
+    for (uint32_t i = 0; i < RECORD_LOCKS; ++i)
+        if (lock_same_file(&record_locks[i], name, length) && record_locks[i].rrn == rrn)
+            return record_locks[i].job;
+    return 0;
+}
+
+/* A job other than `job` holding any record of the loaded file, or 0. */
+uint32_t record_lock_other_holder(const char *name, uint32_t length, uint32_t job)
+{
+    lock_target(&name, &length);
+    for (uint32_t i = 0; i < RECORD_LOCKS; ++i)
+        if (lock_same_file(&record_locks[i], name, length) && record_locks[i].job != job)
+            return record_locks[i].job;
+    return 0;
+}
+
+/* Releases job's lock on the loaded file `name` (rrn 0: whichever record). */
+void record_lock_release(const char *name, uint32_t length, uint32_t rrn, uint32_t job)
+{
+    if (job == 0) return;
+    lock_target(&name, &length);
+    for (uint32_t i = 0; i < RECORD_LOCKS; ++i)
+        if (lock_same_file(&record_locks[i], name, length) && record_locks[i].job == job &&
+            (rrn == 0 || record_locks[i].rrn == rrn))
+            record_locks[i].job = 0;
+}
+
+/*
+ * job locks record rrn of the loaded file `name`, giving up the record of
+ * that file it held before. 0, -16 if another job holds it, -28 if 16
+ * records are locked already.
+ */
+int record_lock_take(const char *name, uint32_t length, uint32_t rrn, uint32_t job)
+{
+    uint32_t holder = record_lock_holder(name, length, rrn);
+    if (holder != 0 && holder != job) return -16;
+    record_lock_release(name, length, 0, job);
+    lock_target(&name, &length);
+    for (uint32_t i = 0; i < RECORD_LOCKS; ++i) {
+        struct record_lock *lock = &record_locks[i];
+        if (lock->job != 0) continue;
+        for (uint32_t n = 0; n < length; ++n) lock->name[n] = lock_upper(name[n]);
+        lock->length = length;
+        lock->rrn = rrn;
+        lock->job = job;
+        return 0;
+    }
+    return -28;
+}
+
+/* Everything job holds, when it ends. */
+void record_lock_release_job(uint32_t job)
+{
+    for (uint32_t i = 0; i < RECORD_LOCKS; ++i)
+        if (record_locks[i].job == job) record_locks[i].job = 0;
 }

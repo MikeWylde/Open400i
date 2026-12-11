@@ -24,7 +24,9 @@ the [supported QEMU settings](qemu-settings.md), the
 Release 0.8.0 adds the compilers that run inside Open400i (C, COBOL, RPG
 and embedded SQL), keyed record files shared by them, help, spooled output
 and printing, and screens for programs: MI call 32, RPG `EXFMT` and COBOL
-`CALL "O4SCREEN"`.
+`CALL "O4SCREEN"`. Release 0.8.3 adds pick lists, batch compiles,
+COBOL debugging, decimal places in record files and SQL, record locks,
+objects up to 128 KiB and the SQL service on TCP port 4400.
 For continuation in another coding assistant, see the
 [Claude handoff](claude-handoff.md).
 
@@ -86,7 +88,7 @@ from before 2026-12-06 simply has no stream files).
 Expected kernel lines include:
 
 ```text
-Open400i 0.8.0 booted on QEMU pseries
+Open400i 0.8.3 booted on QEMU pseries
 FDT found
 RAM map found
 Timebase: 512000000 Hz
@@ -147,13 +149,44 @@ order, each after the previous one finished. `DSPSYSSTS` shows
 `Disk queue:` (transfers with more than one command in flight, the most in
 flight at once, and answers that overtook an earlier command). Partitions,
 interrupt-driven completion, and I/O that overlaps program execution are not
-implemented. Storage errors (2026-12-06): when a disk read or write fails,
+implemented. While the console waits for a key (2026-12-11) the processor
+sleeps with `H_CEDE` until the next decrementer tick, at most 10 ms, instead
+of spinning; the network and the SQL service are polled after each tick.
+`DSPSYSSTS` counts these sleeps (`Idle sleeps:`). Since the same day the
+LAN's interrupt goes through the XICS interrupt controller (RTAS
+`ibm,set-xive` and `ibm,int-on`, `H_VIO_SIGNAL`), so an arriving frame ends
+the sleep at once; the interrupt is let through (CPPR) only during the
+sleep, and the 0x500 code accepts and ends it (`H_XIRR`, `H_EOI`). QEMU's
+console refuses `H_VIO_SIGNAL`, so keys are still found by the tick; the
+disk is still polled. `DSPSYSSTS` shows `device interrupts:` and how many
+devices raise them (`make check-sql-service` checks the LAN's). Storage errors (2026-12-06): when a disk read or write fails,
 that one operation fails, and the next object-store call mounts the store
 again from disk, exactly as a boot does. A half-written record is ignored and
 later overwritten, and nothing kept before the error is lost. Reads keep
 working even while the disk refuses writes. `DSPSYSSTS` shows `Storage
 recoveries:` since boot. `make check-storage-error` makes QEMU's `blkdebug`
-driver fail one write and checks that the system carries on. If another QEMU process holds
+driver fail one write and checks that the system carries on.
+
+Host fuzz tests (2026-12-11): `make check-fuzz` builds the code that reads
+network input for the host, with the address and undefined-behaviour
+sanitizers when the compiler has them, and feeds it seeded random input.
+`check-net-fuzz` (tests/net_fuzz.c) includes `kernel/net.c` with
+`OPEN400I_HOST_TEST`, so its hypervisor calls and time base come from the
+test; it plays four peers sending ARP, ICMP, UDP and TCP (handshakes and
+data in order, plus damaged and random frames) and checks every frame the
+stack sends. `check-tn5250-fuzz` plays a 5250 emulator against
+`kernel/tn5250.c` and checks every record sent. `check-sql-fuzz` runs
+generated and damaged SQL statements through `kernel/sql.c` and
+`kernel/record_file.c` over an object store in memory, and checks that every
+stored table still loads. Each prints its counts; a failure prints the
+generator's state, and a seed can be given as the test's second argument
+(`build/sql-fuzz-test 30000 7`). `FUZZ_STEPS=10` runs ten times as long.
+They found and fixed: a receive-queue bounds check that could wrap around,
+half-open TCP handshakes that kept a connection slot for good (they now
+end after 3 s), a 5250 cursor address one past a full field (off the
+screen in column 80), a `CREATE TABLE` argument buffer too short for eight
+long key columns, and a stale key length that could make a table fail to
+open as damaged right after a file with a longer key. If another QEMU process holds
 the default test image open, select a separate image with
 `make check-boot QEMU_TEST_DISK=/tmp/open400i-test-disk.img`.
 

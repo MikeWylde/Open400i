@@ -470,9 +470,14 @@ static void send_screen(void)
         if (field->col + field->width <= COLS) put(0x20); /* end the underline */
     }
     if (field_count != 0) {
-        put(0x13); /* insert cursor */
+        /* Insert cursor after the text, or on the last position of a full
+         * field (2026-12-11: it used to go one past, off the screen for a
+         * full field ending in column 80; found by tests/tn5250_fuzz.c). */
+        uint32_t at = fields[0].length < fields[0].width ? fields[0].length
+                      : fields[0].width != 0 ? fields[0].width - 1U : 0U;
+        put(0x13);
         put((uint8_t)fields[0].row);
-        put((uint8_t)(fields[0].col + fields[0].length));
+        put((uint8_t)(fields[0].col + at));
     }
     finish_screen();
 }
@@ -620,6 +625,7 @@ int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
     if (width > COLS - 1U) width = COLS - 1U;
     if (row == 1U && col == 1U) col = 2U;
     if (col + width > COLS + 1U) width = COLS + 1U - col;
+    if (*length > width) *length = width;
     uint32_t connection = net_remote_connections();
     for (;;) {
         fields[0].row = row;
@@ -697,7 +703,7 @@ int tn5250_read_fields(const uint32_t *rows, const uint32_t *cols, const uint32_
         }
         for (uint32_t f = 0; f < count; ++f) {
             if (!changed[f]) continue;
-            for (uint32_t i = 0; i < answer_length[f] && i < widths[f]; ++i)
+            for (uint32_t i = 0; i < answer_length[f] && i < widths[f] && i < sizeof(texts[f]); ++i)
                 texts[f][i] = answers[f][i];
             uint32_t n = answer_length[f];
             while (n > 0 && texts[f][n - 1U] == ' ') --n;

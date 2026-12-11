@@ -115,11 +115,21 @@ Open400i> CALL CUSTFILE
   field does not hold its type (letters in a number field)
   (tests/file_status.cob).
 - Limits are the record files': records up to 128 bytes, 8 fields,
-  64 KiB per file. Each operation is one system call; files are not
-  locked between programs.
+  128 KiB per file. Each operation is one system call; programs do not
+  lock records (a record a script job holds with `RTVRCD ... LOCK(*YES)`
+  cannot be rewritten or deleted).
 
 Embedded SQL (`EXEC SQL ... END-EXEC`, compiled with `CRTSQLCBL`) is
 described in [languages/sql](../sql/README.md).
+
+## Finding mistakes
+
+`CRTBNDCBL PGM(name) SRCSTMF(file) DEBUG(*YES)` compiles with cobc's
+run-time checks (`-debug`): subscripts and reference modification out of
+range, bad numeric data and the like stop the program with the source file
+and line, the item, and the last statement run, instead of reading or
+writing past the item. examples/dbgtest.cob reads past its table;
+`make check-cobol-debug` checks the message.
 
 ## Screens
 
@@ -138,7 +148,9 @@ the item that holds its value. The values are shown, the operator edits the
 input fields, and what was typed comes back into the items. A last item
 without a name gets the key that ended the screen: 0 Enter, 3 F3, 12 F12.
 `RETURN-CODE` is 0, or -2 (no such display file), -13 (not authorized) or
--22 (not valid). examples/ordscr.cob is an order-entry screen, checked over
+-22 (not valid). A list line `SFL row rows LIB/FILE SELECT OPT KEY` adds two
+names to pass, OPT and KEY: the option typed next to a record and that
+record's first field. examples/ordscr.cob is an order-entry screen, checked over
 5250 by `make check-cobol-screen`. The SCREEN SECTION is not supported.
 
 ## Building it

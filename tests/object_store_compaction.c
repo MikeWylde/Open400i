@@ -963,7 +963,7 @@ static int verify_rewrite_during_compaction(void)
  */
 
 /*
- * Values in parts (2026-12-06): up to 64 KiB under one name, written as a
+ * Values in parts (2026-12-06): up to 128 KiB (64 KiB before 2026-12-10) under one name, written as a
  * group of 16 KiB records; parts are hidden and follow their object.
  */
 static uint8_t multi_list[OPEN400I_OBJECT_LIST_MAX_BYTES];
@@ -1014,7 +1014,7 @@ static int verify_multipart_values(void)
         multi_put("MP/A", OPEN400I_OBJECT_LARGE_MAX_BYTES, 3) != 0 ||
         object_store_init() != 0 || !multi_check("MP/A", OPEN400I_OBJECT_LARGE_MAX_BYTES, 3) ||
         object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
-        objects != 4U || object_store_delete("MP/A", 4) != 0 ||
+        objects != 8U || object_store_delete("MP/A", 4) != 0 ||
         object_store_get("MP/A", 4, crash_read, sizeof(crash_read)) != -2 ||
         object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
         objects != 0U || object_store_init() != 0 ||

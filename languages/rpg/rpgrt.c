@@ -1662,6 +1662,7 @@ static void file_error(RpgFile *f, const char *what, int code)
     if (code == -2) text = "the record file does not exist";
     else if (code == -13) text = "not authorized to the record file";
     else if (code == -17) { id = "RPG1021"; text = "a record with that key already exists"; }
+    else if (code == -16) { id = "RPG1218"; text = "the record is locked by another job"; }
     else if (code == -22) text = "the record does not fit the file's fields";
     else if (code == -28) text = "the record file is full";
     else if (code == -74) text = "not a record file";

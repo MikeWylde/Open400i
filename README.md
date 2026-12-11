@@ -24,9 +24,9 @@ sudo apt install qemu-system-ppc
 `make release`): check it and unpack it.
 
 ```bash
-sha256sum open400i-0.8.0.tar.gz   # compare with the published checksum
-tar xzf open400i-0.8.0.tar.gz
-cd open400i-0.8.0
+sha256sum open400i-0.8.3.tar.gz   # compare with the published checksum
+tar xzf open400i-0.8.3.tar.gz
+cd open400i-0.8.3
 sha256sum -c SHA256SUMS
 ```
 

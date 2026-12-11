@@ -3,8 +3,9 @@
 This review covers the three areas named by the M7 milestone:
 authorization boundaries, disk corruption handling, and paths that take
 malformed input. It describes Open400i 0.6.0. It was done by reading the
-code and running the existing checks. There was no outside audit and no
-fuzzing.
+code and running the existing checks. There was no outside audit. Host
+fuzz tests of the network, 5250 and SQL code followed on 2026-12-11 (see
+Malformed input).
 
 **Verdict.** Open400i is a learning system. Do not use it for data that
 matters, and do not make its network ports reachable from other machines.
@@ -63,10 +64,10 @@ Findings:
 
 | Input | Handling | Status |
 |---|---|---|
-| Ethernet, ARP, IPv4, ICMP, UDP, TCP (`kernel/net.c`) | Every length is checked against the frame before it is read. IPv4 and TCP checksums are verified. Fragments are dropped and IP options are skipped. Echo replies are at most 1400 bytes. The receive ring is 1 KiB and data past it is dropped. | Reviewed. No overflow found. |
-| Telnet and 5250 records (`kernel/tn5250.c`) | Records are capped at the buffer size and subnegotiations at 64 bytes. Answer fields are matched to known fields by position and cut to the field width. Display-file fields are at most 32 wide and the copy buffers hold 40. | Reviewed. One display bug fixed (an input field at row 1, column 1 now starts at column 2, because a 5250 field needs an attribute position before it). |
+| Ethernet, ARP, IPv4, ICMP, UDP, TCP (`kernel/net.c`) | Every length is checked against the frame before it is read. IPv4 and TCP checksums are verified. Fragments are dropped and IP options are skipped. Echo replies are at most 1400 bytes. The receive ring is 1 KiB and data past it is dropped. | Reviewed. Fuzzed on the host since 2026-12-11 (`make check-net-fuzz`): fixed a receive-queue bounds check that could wrap around (the device's length is trusted less now), and half-open handshakes that held a connection slot for good (see N5). |
+| Telnet and 5250 records (`kernel/tn5250.c`) | Records are capped at the buffer size and subnegotiations at 64 bytes. Answer fields are matched to known fields by position and cut to the field width. Display-file fields are at most 32 wide and the copy buffers hold 40. | Reviewed. One display bug fixed (an input field at row 1, column 1 now starts at column 2, because a 5250 field needs an attribute position before it). Fuzzed on the host since 2026-12-11 (`make check-tn5250-fuzz`): fixed the cursor address of a full field ending in column 80 (it pointed off the screen). |
 | Console lines, commands and script steps | Fixed-capacity readers. Characters past the capacity are ignored, and so are control characters. | Covered by the command checks. |
-| SQL text | One statement of at most 191 characters (95 in a script), parsed into fixed tables. Bad statements fail with a message. | Reviewed by reading; not fuzzed. |
+| SQL text | One statement of at most 191 characters (95 in a script), parsed into fixed tables. Bad statements fail with a message. | Fuzzed on the host since 2026-12-11 (`make check-sql-fuzz`): fixed an argument buffer that eight long key columns overflowed, and a table that could fail to open as damaged right after a file with a longer key. |
 | ELF programs | The loader checks headers, segment bounds and flags before mapping. | `check-user-fault`, the program-catalog checks |
 
 Network findings:
@@ -77,10 +78,10 @@ Network findings:
 | N2 | High | Nothing is encrypted. Passwords and data cross the connection in clear text. | By design for this version; use only on 127.0.0.1. |
 | N3 | Medium | Initial TCP sequence numbers come from the timebase and are predictable, so a peer on the same network could inject data into a connection. | Open. QEMU's user-mode network keeps other machines off that network. |
 | N4 | Low | ARP replies addressed to the guest are believed, so a peer on the same network could redirect the guest's traffic. | Accepted; the same limit applies as for N3. |
-| N5 | Low | There is no limit on connection attempts or packets per second. A peer can keep the one TCP connection busy and lock others out. | Accepted for a single-user learning system. |
+| N5 | Low | There is no limit on connection attempts or packets per second. A peer can keep the console connection, or the 3 SQL service connections (port 4400, 2026-12-10), busy and lock others out. The SQL service counts failed passwords like the console's sign-on, so guessing disables a non-administrator profile. | Accepted for a single-user learning system. Since 2026-12-11 a handshake that is not finished within 3 s frees its connection, so SYNs alone no longer hold the slots. |
 
 ## Next steps
 
-1. Fuzz the network, 5250 and SQL parsers on the host with the kernel
-   sources built for the host, as the record-file and object-store models
-   already are.
+1. Done 2026-12-11: `make check-fuzz` (network, 5250 and SQL code built
+   for the host with sanitizers). Coverage-guided fuzzing (libFuzzer or
+   AFL) of the same harnesses would go further.

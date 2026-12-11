@@ -46,17 +46,32 @@ use. Anything else is untested, so treat it as unsupported.
   QEMU's user-mode network: `-nic user,model=spapr-vlan`. Other network
   back ends (tap, bridge) are untested and would need the same addresses.
 - Services: ICMP echo, UDP echo on port 7, the plain-text remote console on
-  TCP port 23, and 5250 sessions on TCP port 5250. Only one TCP connection
-  is open at a time.
+  TCP port 23, 5250 sessions on TCP port 5250 (one of these two at a time),
+  and the SQL service on TCP port 4400 (2026-12-10; up to 3 connections
+  besides the console's).
 - To reach the guest from the host, forward the ports to 127.0.0.1 only:
 
 ```sh
--nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250
+-nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250,hostfwd=tcp:127.0.0.1:4400-:4400
 ```
 
+The SQL service is a line protocol a program or `nc 127.0.0.1 4400` can
+use: the guest asks for a profile and its password, then takes one SQL
+statement per line and ends each answer with `OK.` or `FAILED OPNnnnn.`
+(`QUIT` ends the connection). Each connection is its own SQL session: a
+`BEGIN` there is rolled back if the connection closes before `COMMIT`.
+Statements run while the console waits at its command line or profile
+prompt. While a console command or job runs (2026-12-11), the service
+still takes connections and signs clients on, and a statement sent then
+waits: the client gets `Waiting: the system is running a command; the
+statement runs when it ends.` and the answer follows once the console is
+free. `NETSTAT` counts the statements that waited. A program that computes
+for a long time without output or system calls still holds everything up.
+`tools/sql_service_check.py` drives it from the host.
+
 Nothing on the network is encrypted or rate-limited. A password typed on
-the remote console or in a 5250 session crosses the connection in clear
-text. Never forward these ports to an address that other machines can
+the remote console, in a 5250 session or to the SQL service crosses the
+connection in clear text. Never forward these ports to an address that other machines can
 reach (see [security review](security-review.md)).
 
 ## Timing

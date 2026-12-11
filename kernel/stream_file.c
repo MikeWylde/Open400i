@@ -1,7 +1,7 @@
 /*
  * Open400i stream files (2026-12-06).
  *
- * Objects hold at most 64 KiB, which is too small for C source files with
+ * Objects hold at most 128 KiB, which is too small for C source files with
  * their headers and for the programs the in-system C compiler writes. Stream
  * files are plain byte files of up to STREAM_FILE_MAX_BYTES (32 MiB) under a name
  * such as "hello.c" or "src/demo.c", kept in their own disk area after the

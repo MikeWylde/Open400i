@@ -97,7 +97,9 @@ an unkeyed file, or one longer than KEYLEN, gives -22. A missing or deleted
 record, or an unknown key, gives -61 (ENODATA). Add appends at the next
 RRN and gives -17 (EEXIST) for a duplicate key, -90 for data longer than
 RCDLEN, and -28 when the file is full. Reading needs read authority to
-the file; adding, updating and deleting need change authority.
+the file; adding, updating and deleting need change authority. Updating
+or deleting a record that another script job holds (`RTVRCD ...
+LOCK(*YES)`, 2026-12-10) gives -16 (EBUSY) at once; programs do not wait.
 
 Calls 15-17 were added the same day. Read-next returns the live record
 whose key is the smallest one greater than the given key (a key length of
@@ -127,7 +129,7 @@ count (1 byte), the slot count (2 bytes: records ever added, deleted ones
 included, so a program reading by RRN knows where the file ends; zero before
 2026-12-07), then per field its name (10, blank-padded), type
 (`A`, `S`, `L`, `T` or `Z`), length, offset in the record (2), decimal
-places (0 for now) and, for an `O4PF0004` file or a logical file, the
+places (2026-12-10: set for an `S` field made as `Sn.p`, else 0) and, for an `O4PF0004` file or a logical file, the
 field's place in the key (from 1, plus 0x80 when it sorts descending; 0
 when it is not a key field; always 0 for older files, whose key is the
 leading key-length bytes).

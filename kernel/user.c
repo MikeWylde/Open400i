@@ -95,6 +95,8 @@ extern char __stack_top[];
 extern void open400i_syscall_vector_handler(void);
 extern void open400i_program_vector_handler(void);
 extern void open400i_timeout_vector_handler(void);
+extern const uint32_t open400i_external_trampoline[];
+extern const uint32_t open400i_external_trampoline_end[];
 extern const uint32_t open400i_timeout_trampoline[];
 extern const uint32_t open400i_timeout_trampoline_end[];
 extern void open400i_data_vector_handler(void);
@@ -329,6 +331,162 @@ static int install_exception_vectors(void)
  * A program run installs its own stack and puts this back when it ends.
  */
 static uint8_t kernel_exception_stack[8192] __attribute__((aligned(16)));
+
+/*
+ * Idle (2026-12-11): instead of spinning while it waits for a key, the
+ * kernel gives the processor back with H_CEDE until the decrementer
+ * fires. H_CEDE returns with MSR[EE] set, so the tick is taken at once by
+ * the ordinary 0x900 handler; SPRG0 points at idle_frame meanwhile, whose
+ * huge chunk count makes that handler reload DEC and resume (it touches
+ * only the frame's gpr[29..31] slots, which here hold nothing). EE is
+ * cleared again right after. The decrementer of a program waiting in a
+ * system call keeps counting: what it had left, less the time asleep, is
+ * put back.
+ */
+static struct user_syscall_frame idle_frame;
+volatile uint64_t open400i_idle_cedes;
+
+/*
+ * Device interrupts (2026-12-11), through the XICS interrupt controller
+ * that QEMU pseries offers with a POWER8 processor. At boot the virtual
+ * devices' interrupts are routed to this processor (RTAS ibm,set-xive and
+ * ibm,int-on) and the devices are told to raise them (H_VIO_SIGNAL); a
+ * device that refuses (QEMU's console does) is left to the tick. The
+ * processor's priority (CPPR) lets them through only while
+ * open400i_idle_wait sleeps, so an arriving LAN frame ends the sleep at
+ * once instead of at the next tick; the 0x500 code (syscall.S) accepts and
+ * ends each one. Everywhere else the kernel still polls, as before.
+ */
+static uint64_t external_save[20] __attribute__((aligned(16)));
+static int interrupts_ready;
+
+static long user_hcall2(uint64_t opcode, uint64_t a0, uint64_t a1)
+{
+    register uint64_t r3 __asm__("r3") = opcode;
+    register uint64_t r4 __asm__("r4") = a0;
+    register uint64_t r5 __asm__("r5") = a1;
+    __asm__ volatile("sc 1"
+                     : "+r"(r3), "+r"(r4), "+r"(r5)
+                     :
+                     : "memory", "r0", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
+                       "cr0", "ctr", "xer", "lr");
+    return (long)r3;
+}
+
+/* An RTAS call with up to 3 arguments and one result; the status or -1. */
+static int32_t user_rtas(uint32_t token, uint32_t nargs, uint32_t a0, uint32_t a1, uint32_t a2)
+{
+    static uint32_t args[8] __attribute__((aligned(16)));
+    args[0] = token;
+    args[1] = nargs;
+    args[2] = 1;
+    args[3] = a0;
+    args[4] = a1;
+    args[5] = a2;
+    args[3U + nargs] = 0xFFFFFFFFU;
+    if (user_hcall2(0xF000, (uint64_t)(uintptr_t)args, 0) != 0) return -1; /* KVMPPC_H_RTAS */
+    return (int32_t)args[3U + nargs];
+}
+
+static int install_external_vector(uintptr_t vector_store)
+{
+    uintptr_t save = (uintptr_t)external_save;
+    if (save > 0xFFFFFFFFULL) return 0;
+    uint32_t count = (uint32_t)(((uintptr_t)open400i_external_trampoline_end -
+                                 (uintptr_t)open400i_external_trampoline) / 4U);
+    if (count == 0 || count > 64U) return 0; /* 0x500 to 0x5FF */
+    volatile uint32_t *vector = (volatile uint32_t *)vector_store;
+    int patched = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t word = open400i_external_trampoline[i];
+        if (word == 0x3D800000U && patched == 0) { /* lis 12,0 */
+            word |= (uint32_t)((save >> 16) & 0xFFFFU);
+            patched = 1;
+        } else if (word == 0x618C0000U && patched == 1) { /* ori 12,12,0 */
+            word |= (uint32_t)(save & 0xFFFFU);
+            patched = 2;
+        }
+        vector[i] = word;
+    }
+    if (patched != 2) return 0;
+    for (uint32_t i = 0; i < count; i += 8U) {
+        uintptr_t line = vector_store + (uintptr_t)i * 4U;
+        __asm__ volatile("dcbst 0,%0\n\tsync\n\ticbi 0,%0" :: "r"(line) : "memory");
+    }
+    __asm__ volatile("sync\n\tisync" ::: "memory");
+    return 1;
+}
+
+int open400i_interrupts_start(uint32_t set_xive_token, uint32_t int_on_token,
+                              const uint32_t *irqs, const uint64_t *units, uint32_t count)
+{
+    if (!exception_vectors_installed || set_xive_token == 0 || int_on_token == 0) return 0;
+    if (!install_external_vector(0x500) || !install_external_vector(0x400500)) return 0;
+    (void)user_hcall2(0x68, 0, 0); /* H_CPPR 0: nothing gets through yet */
+    uint32_t started = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (irqs[i] == 0) continue;
+        /* H_VIO_SIGNAL first: a device that cannot signal stays off. */
+        if (user_hcall2(0x104, units[i], 1) != 0) continue; /* H_VIO_SIGNAL: on */
+        if (user_rtas(set_xive_token, 3, irqs[i], 0, 5) != 0 || /* server 0, priority 5 */
+            user_rtas(int_on_token, 1, irqs[i], 0, 0) != 0) {
+            (void)user_hcall2(0x104, units[i], 0);
+            continue;
+        }
+        ++started;
+    }
+    interrupts_ready = started != 0;
+    return (int)started;
+}
+
+uint64_t open400i_interrupts_taken(void)
+{
+    return external_save[18];
+}
+
+void open400i_idle_wait(uint64_t max_ticks)
+{
+    if (!exception_vectors_installed || max_ticks == 0) return;
+    int64_t left;
+    __asm__ volatile("mfspr %0,22" : "=r"(left));
+    left = (int32_t)left;
+    if (left <= 1) return;
+    uint64_t sleep = max_ticks < (uint64_t)left ? max_ticks : (uint64_t)left;
+    if (sleep > 0x7FFFFFFFULL) sleep = 0x7FFFFFFFULL;
+    uintptr_t saved_frame;
+    __asm__ volatile("mfspr %0,272" : "=r"(saved_frame));
+    idle_frame.timeout_chunks = 1ULL << 40;
+    uint64_t start, end;
+    __asm__ volatile("mftb %0" : "=r"(start));
+    __asm__ volatile("mtspr 272,%0\n\t"
+                     "mtspr 22,%1\n\t"
+                     "isync"
+                     :: "r"((uintptr_t)&idle_frame), "r"(sleep) : "memory");
+    if (interrupts_ready) (void)user_hcall2(0x68, 0xFF, 0); /* H_CPPR: let them in */
+    register uint64_t r3 __asm__("r3") = 0xE0; /* H_CEDE */
+    __asm__ volatile("sc 1"
+                     : "+r"(r3)
+                     :
+                     : "memory", "r0", "r4", "r5", "r6", "r7", "r8", "r9", "r10",
+                       "r11", "r12", "cr0", "ctr", "xer", "lr");
+    /* Masked again; then the decrementer as it would have been. */
+    __asm__ volatile("mfmsr 0\n\t"
+                     "li 9,1\n\t"
+                     "sldi 9,9,15\n\t"
+                     "andc 0,0,9\n\t"
+                     "mtmsrd 0,1\n\t"
+                     "isync"
+                     ::: "r0", "r9", "memory");
+    if (interrupts_ready) (void)user_hcall2(0x68, 0, 0); /* H_CPPR: held again */
+    __asm__ volatile("mftb %0" : "=r"(end));
+    int64_t remaining = left - (int64_t)(end - start);
+    if (remaining < 1) remaining = 1;
+    __asm__ volatile("mtspr 22,%0\n\t"
+                     "mtspr 272,%1\n\t"
+                     "isync"
+                     :: "r"((uint64_t)remaining), "r"(saved_frame) : "memory");
+    ++open400i_idle_cedes;
+}
 
 int open400i_exception_context_install(void)
 {

@@ -1116,10 +1116,11 @@ static void parse_workstn(File *f, Tok *n)
         while (*end && *end != ';' && *end != '\n') ++end;
         char saved = *end;
         *end = 0;
-        /* The first five words: kind, name, row, col, An|Sn. */
-        char words[5][16];
+        /* The first words: kind, name, row, col, An|Sn (IN, OUT), or
+         * SFL row rows lib/file SELECT opt key. */
+        char words[7][16];
         int count = 0;
-        for (char *p = line; *p && count < 5;) {
+        for (char *p = line; *p && count < 7;) {
             while (*p == ' ') ++p;
             if (!*p) break;
             int w = 0;
@@ -1129,10 +1130,37 @@ static void parse_workstn(File *f, Tok *n)
             }
             words[count++][w] = 0;
         }
-        if (count == 5 && (same(words[0], "IN") || same(words[0], "OUT"))) {
-            char *uname = upper_n(words[1], (int)strlen(words[1]));
-            int width = atoi(words[4] + 1);
-            char ftype = words[4][0] == 'a' ? 'A' : words[4][0] == 's' ? 'S' : words[4][0];
+        /* Up to two variables to declare from this line. */
+        char *names[2] = {0, 0};
+        char types[2] = {0, 0};
+        int widths[2] = {0, 0};
+        if (count >= 5 && (same(words[0], "IN") || same(words[0], "OUT"))) {
+            names[0] = upper_n(words[1], (int)strlen(words[1]));
+            widths[0] = atoi(words[4] + 1);
+            types[0] = words[4][0] == 'a' ? 'A' : words[4][0] == 's' ? 'S' : words[4][0];
+        } else if (count == 7 && same(words[0], "SFL") && same(words[4], "SELECT")) {
+            /* The option (CHAR(1)) and the key: the list file's first field. */
+            names[0] = upper_n(words[5], (int)strlen(words[5]));
+            types[0] = 'A';
+            widths[0] = 1;
+            unsigned char desc[8 + 16 * MAX_FIELDS];
+            char *list = upper_n(words[3], (int)strlen(words[3]));
+            int got = describe_file(list, desc, (int)sizeof(desc));
+            if (got < 0) fail(n->line, "the list file %s of display file %s cannot be described (code %d)", list, f->ext, got);
+            names[1] = upper_n(words[6], (int)strlen(words[6]));
+            if (got > 0) {
+                types[1] = desc[8 + 10] == 'S' ? 'S' : 'A';
+                widths[1] = desc[8 + 11];
+            } else {
+                types[1] = 'A';
+                widths[1] = ((desc[0] << 8) | desc[1]) < 32 ? ((desc[0] << 8) | desc[1]) : 32;
+            }
+            if (types[1] == 'A' && widths[1] > 32) widths[1] = 32;
+        }
+        for (int v = 0; v < 2 && names[v]; ++v) {
+            char *uname = names[v];
+            int width = widths[v];
+            char ftype = types[v];
             int known = 0;
             for (int i = 0; i < f->nfields; ++i)
                 if (same(f->fname[i], uname)) known = 1;
@@ -1215,6 +1243,7 @@ static void parse_dcl_f(void)
         if (f->ftype[i] == 'S') {
             s->t.kind = TY_NUM;
             s->t.len = f->flen[i];
+            s->t.scale = e[14] <= f->flen[i] ? e[14] : 0; /* decimal places (2026-12-10) */
         } else {
             s->t.kind = TY_CHAR;
             s->t.len = f->flen[i];
@@ -1225,7 +1254,7 @@ static void parse_dcl_f(void)
         if (old) {
             if (old->kind != SY_VAR || old->t.kind != s->t.kind || old->t.len != s->t.len ||
                 old->t.date != s->t.date ||
-                old->t.scale != 0 || old->t.dim)
+                old->t.scale != s->t.scale || old->t.dim)
                 fail(n->line, "field %s of %s does not match the earlier declaration (line %d)",
                      s->name, f->ext, old->line);
             f->fsym[i] = old;

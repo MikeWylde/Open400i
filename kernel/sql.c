@@ -4,7 +4,7 @@
  *
  *   CREATE TABLE lib/t (col type [PRIMARY KEY], ... [, PRIMARY KEY (cols)])
  *     types CHAR(n) / VARCHAR(n) (stored fixed, 1-128), INT / INTEGER (9
- *     digits), SMALLINT (5), DECIMAL(p) / NUMERIC(p) (p 1-9, no places),
+ *     digits), SMALLINT (5), DECIMAL(p[,s]) / NUMERIC(p[,s]) (p 1-9, s 0-p decimal places),
  *     DATE, TIME, TIMESTAMP; the key must be the leading columns.
  *   DROP TABLE lib/t
  *   CREATE [UNIQUE] INDEX lib/ix ON lib/t (col [ASC|DESC], ...), DROP INDEX
@@ -44,6 +44,7 @@
 
 #define MSG_NOTFOUND 2U
 #define MSG_AUTH 13U
+#define MSG_LOCKED 16U
 #define MSG_EXISTS 17U
 #define MSG_INPUT 22U
 #define MSG_FULL 28U
@@ -54,7 +55,7 @@
 #define MAX_TOKENS 96U
 #define MAX_ITEMS 8U
 #define MAX_CONDITIONS 8U
-#define MAX_ROWS 32768U
+#define MAX_ROWS 65536U /* a 128 KiB table of 1-byte rows has fewer */
 
 enum { TK_END, TK_WORD, TK_NUMBER, TK_STRING, TK_SYMBOL };
 
@@ -62,6 +63,7 @@ struct token {
     int kind;
     const char *text;
     uint32_t length;
+    int has_point; /* a number with a decimal point */
 };
 
 static struct token tokens[MAX_TOKENS];
@@ -166,14 +168,21 @@ static int tokenize(const char *text)
         if (token_count + 1U >= MAX_TOKENS) return fail(MSG_INPUT, "SQL statement too long.\n");
         struct token *t = &tokens[token_count++];
         t->text = text + i;
+        t->has_point = 0;
         if (is_letter(text[i])) {
             t->kind = TK_WORD;
             while (is_letter(text[i]) || is_digit(text[i]) || text[i] == '/') ++i;
         } else if (is_digit(text[i])) {
             t->kind = TK_NUMBER;
             while (is_digit(text[i])) ++i;
+            if (text[i] == '.' && is_digit(text[i + 1U])) {
+                /* Decimal places (2026-12-10): digits, a point, digits. */
+                t->has_point = 1;
+                ++i;
+                while (is_digit(text[i])) ++i;
+            }
             if (text[i] == '.' || is_letter(text[i]))
-                return fail(MSG_INPUT, "SQL numbers are whole numbers.\n");
+                return fail(MSG_INPUT, "A number is digits, with a decimal point and more digits if it has places.\n");
         } else if (text[i] == '\'') {
             t->kind = TK_STRING;
             ++i;
@@ -259,6 +268,7 @@ static uint32_t table_length;
 struct column {
     char type;
     uint32_t length;
+    uint32_t places; /* decimal places of an S column */
     uint32_t offset;
     const char *name; /* 10 bytes, blank-padded */
 };
@@ -332,8 +342,11 @@ static int load_columns(void)
     if (column_count == 0)
         return fail(MSG_DAMAGED, "SQL needs a file with fields (CRTPF ... FIELDS(...)).\n");
     for (uint32_t i = 0; i < column_count; ++i)
+    {
         record_file_field(i, &columns[i].name, &columns[i].type, &columns[i].length,
                           &columns[i].offset);
+        columns[i].places = columns[i].type == 'S' ? record_file_field_places(i) : 0U;
+    }
     return 1;
 }
 
@@ -415,7 +428,8 @@ static int column_at_cursor(void)
 
 struct literal {
     int is_text;
-    int64_t number;
+    int64_t number;     /* all its digits: 12.50 is 1250 ... */
+    uint32_t scale;     /* ... with 2 decimal places */
     const char *text;   /* raw, with '' for quotes */
     uint32_t length;
 };
@@ -426,16 +440,26 @@ static int parse_literal(struct literal *out)
     const struct token *t = &tokens[at];
     if (t->kind == TK_STRING && !negative) {
         out->is_text = 1;
+        out->scale = 0;
         out->text = t->text;
         out->length = t->length;
         ++at;
         return 1;
     }
-    if (t->kind != TK_NUMBER || t->length > 15U)
+    if (t->kind != TK_NUMBER || t->length > (t->has_point ? 16U : 15U))
         return syntax("A value (a number or 'text') was expected.\n");
     int64_t value = 0;
-    for (uint32_t i = 0; i < t->length; ++i) value = value * 10 + (t->text[i] - '0');
+    uint32_t scale = 0;
+    for (uint32_t i = 0; i < t->length; ++i) {
+        if (t->text[i] == '.') {
+            scale = t->length - i - 1U;
+            continue;
+        }
+        value = value * 10 + (t->text[i] - '0');
+    }
+    if (scale > 9U) return fail(MSG_INPUT, "A number has at most 9 decimal places.\n");
     out->is_text = 0;
+    out->scale = scale;
     out->number = negative ? -value : value;
     out->text = t->text;
     out->length = t->length;
@@ -474,6 +498,34 @@ static int64_t column_number(const uint8_t *record, const struct column *c)
     return negative ? -value : value;
 }
 
+/* value with `from` decimal places as `to` places: extra places are cut
+ * (toward zero). 0 when it does not fit in 64 bits. */
+static int rescale(int64_t value, uint32_t from, uint32_t to, int64_t *out)
+{
+    while (from > to) {
+        value /= 10;
+        --from;
+    }
+    while (from < to) {
+        if (value > INT64_MAX / 10 || value < -(INT64_MAX / 10)) return 0;
+        value *= 10;
+        ++from;
+    }
+    *out = value;
+    return 1;
+}
+
+/* Compares a (pa places) with b (pb places) by value: -1, 0 or 1. */
+static int compare_scaled(int64_t a, uint32_t pa, int64_t b, uint32_t pb)
+{
+    uint32_t common = pa > pb ? pa : pb;
+    int64_t x = 0, y = 0;
+    /* A value that no longer fits is the larger one in size. */
+    if (!rescale(a, pa, common, &x)) return a < 0 ? -1 : 1;
+    if (!rescale(b, pb, common, &y)) return b < 0 ? 1 : -1;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
 static int set_number(uint8_t *record, const struct column *c, int64_t value)
 {
     uint64_t magnitude = value < 0 ? (uint64_t)(-value) : (uint64_t)value;
@@ -494,7 +546,11 @@ static int set_value(uint8_t *record, const struct column *c, const struct liter
     if (c->type == 'S') {
         if (value->is_text)
             return fail_name(MSG_INPUT, "Column ", c->name, 10, " takes a number.\n");
-        if (!set_number(record, c, value->number))
+        int64_t scaled = 0;
+        if (value->scale > c->places)
+            return fail_name(MSG_INPUT, "Value has more decimal places than column ", c->name, 10, ".\n");
+        if (!rescale(value->number, value->scale, c->places, &scaled) ||
+            !set_number(record, c, scaled))
             return fail_name(MSG_TOOLONG, "Value has more digits than column ", c->name, 10, ".\n");
         return 1;
     }
@@ -606,8 +662,7 @@ static int compare_column(const uint8_t *record, const struct column *c,
                           const struct literal *value)
 {
     if (c->type == 'S') {
-        int64_t left = column_number(record, c);
-        return left < value->number ? -1 : (left > value->number ? 1 : 0);
+        return compare_scaled(column_number(record, c), c->places, value->number, value->scale);
     }
     char text[OPEN400I_RECORD_MAX_LENGTH + 1U];
     int length = literal_text(value, text, sizeof(text));
@@ -645,6 +700,21 @@ static int matches(const uint8_t *record)
     return any || all;
 }
 
+/* Refuses (0) when a row the statement would change is locked by another
+ * job (record locks, 2026-12-10); SQL does not wait for it. */
+static int rows_unlocked(void)
+{
+    uint32_t job = open400i_job_now();
+    for (uint32_t rrn = 1; rrn <= record_file.slots; ++rrn) {
+        const uint8_t *slot = record_file_slot(rrn);
+        if (slot[0] != 1U || !matches(slot + 1U)) continue;
+        uint32_t holder = record_lock_holder(table_name, table_length, rrn);
+        if (holder != 0 && holder != job)
+            return fail(MSG_LOCKED, "A row is locked by another job (RTVRCD ... LOCK(*YES)).\n");
+    }
+    return 1;
+}
+
 static int statement_end(const char *usage)
 {
     if (tokens[at].kind != TK_END) return syntax(usage);
@@ -655,7 +725,7 @@ static int statement_end(const char *usage)
 
 static const char create_usage[] =
     "Usage: SQL CREATE TABLE lib/name (col type [PRIMARY KEY], ...) with types CHAR(n),\n"
-    "  INT, SMALLINT, DECIMAL(p), DATE, TIME, TIMESTAMP; PRIMARY KEY (cols) last.\n";
+    "  INT, SMALLINT, DECIMAL(p[,s]), DATE, TIME, TIMESTAMP; PRIMARY KEY (cols) last.\n";
 
 static int create_table(uint32_t user_id)
 {
@@ -663,7 +733,10 @@ static int create_table(uint32_t user_id)
     if (name->kind != TK_WORD || name->length >= OPEN400I_OBJECT_NAME_BYTES)
         return syntax(create_usage);
     ++at;
-    static char arguments[256];
+    /* At most 31 + 8 + 8 x 16 + 1 + 8 + 8 x 11 + 1 + 1 = 266 bytes (2026-12-11:
+     * it was 256, too short for eight long columns that are all the key;
+     * found by tests/sql_fuzz.c). */
+    static char arguments[320];
     uint32_t n = 0;
     for (uint32_t i = 0; i < name->length; ++i) arguments[n++] = name->text[i];
     static const char fields[] = " FIELDS(";
@@ -697,12 +770,12 @@ static int create_table(uint32_t user_id)
         ++at;
         names[count] = column;
         char type = 0;
-        uint32_t length = 0;
+        uint32_t length = 0, places = 0;
         if (accept_word("CHAR") || accept_word("CHARACTER") || accept_word("VARCHAR")) {
             type = 'A';
             length = 1;
             if (accept_symbol("(")) {
-                if (tokens[at].kind != TK_NUMBER || tokens[at].length > 3U) return syntax(create_usage);
+                if (tokens[at].kind != TK_NUMBER || tokens[at].has_point || tokens[at].length > 3U) return syntax(create_usage);
                 length = 0;
                 for (uint32_t i = 0; i < tokens[at].length; ++i)
                     length = length * 10U + (uint32_t)(tokens[at].text[i] - '0');
@@ -719,21 +792,24 @@ static int create_table(uint32_t user_id)
             type = 'S';
             length = 5;
             if (accept_symbol("(")) {
-                if (tokens[at].kind != TK_NUMBER || tokens[at].length > 2U) return syntax(create_usage);
+                if (tokens[at].kind != TK_NUMBER || tokens[at].has_point || tokens[at].length > 2U) return syntax(create_usage);
                 length = 0;
                 for (uint32_t i = 0; i < tokens[at].length; ++i)
                     length = length * 10U + (uint32_t)(tokens[at].text[i] - '0');
                 ++at;
                 if (accept_symbol(",")) {
-                    if (tokens[at].kind != TK_NUMBER || tokens[at].length != 1U ||
-                        tokens[at].text[0] != '0')
-                        return fail(MSG_INPUT, "Columns with decimal places are not supported yet.\n");
+                    /* Decimal places (2026-12-10): 0-9, at most the precision. */
+                    if (tokens[at].kind != TK_NUMBER || tokens[at].has_point || tokens[at].length != 1U)
+                        return syntax(create_usage);
+                    places = (uint32_t)(tokens[at].text[0] - '0');
                     ++at;
                 }
                 if (!accept_symbol(")")) return syntax(create_usage);
             }
             if (length < 1U || length > 9U)
                 return fail(MSG_INPUT, "DECIMAL precision is 1-9 here.\n");
+            if (places > length)
+                return fail(MSG_INPUT, "DECIMAL scale is at most its precision.\n");
         } else if (accept_word("DATE")) {
             type = 'L';
         } else if (accept_word("TIMESTAMP")) {
@@ -762,6 +838,10 @@ static int create_table(uint32_t user_id)
             if (length >= 100U) arguments[n++] = (char)('0' + length / 100U);
             if (length >= 10U) arguments[n++] = (char)('0' + length / 10U % 10U);
             arguments[n++] = (char)('0' + length % 10U);
+        }
+        if (places != 0) {
+            arguments[n++] = '.';
+            arguments[n++] = (char)('0' + places);
         }
         ++count;
         if (accept_symbol(")")) break;
@@ -950,6 +1030,7 @@ static int update(uint32_t user_id, uint32_t session)
         if (!accept_symbol(",")) break;
     }
     if (!parse_where() || !statement_end(usage)) return 0;
+    if (!rows_unlocked()) return 0;
     uint32_t changed = 0;
     uint8_t before[OPEN400I_RECORD_MAX_LENGTH];
     for (uint32_t rrn = 1; rrn <= record_file.slots; ++rrn) {
@@ -967,8 +1048,10 @@ static int update(uint32_t user_id, uint32_t session)
             const struct column *source = &columns[a->from_column];
             if (a->op == 0) {
                 /* Same type: copy (text cut or padded to the target's length). */
+                int64_t copied = 0;
                 if (target->type == 'S') {
-                    if (!set_number(record, target, column_number(before, source)))
+                    if (!rescale(column_number(before, source), source->places, target->places, &copied) ||
+                        !set_number(record, target, copied))
                         return fail_name(MSG_TOOLONG, "Value has more digits than column ",
                                          target->name, 10, ".\n");
                 } else {
@@ -985,11 +1068,24 @@ static int update(uint32_t user_id, uint32_t session)
                 continue;
             }
             int64_t left = column_number(before, source), right = a->value.number;
+            uint32_t places = source->places;
+            if (a->op != '*') {
+                /* + and -: both to the same decimal places first. */
+                uint32_t common = places > a->value.scale ? places : a->value.scale;
+                if (!rescale(left, places, common, &left) ||
+                    !rescale(right, a->value.scale, common, &right))
+                    return fail(MSG_TOOLONG, "Result too large.\n");
+                places = common;
+            } else {
+                places += a->value.scale;
+            }
             int64_t result = a->op == '+' ? left + right
                            : a->op == '-' ? left - right : left * right;
             if (a->op == '*' && right != 0 && (result / right != left))
                 return fail(MSG_TOOLONG, "Result too large.\n");
-            if (!set_number(record, target, result))
+            /* Places beyond the column's are cut, as in a script's *DEC. */
+            if (!rescale(result, places, target->places, &result) ||
+                !set_number(record, target, result))
                 return fail_name(MSG_TOOLONG, "Value has more digits than column ",
                                  target->name, 10, ".\n");
         }
@@ -1013,6 +1109,7 @@ static int delete_rows(uint32_t user_id, uint32_t session)
     static const char usage[] = "Usage: SQL DELETE FROM lib/name [WHERE ...]\n";
     if (!accept_word("FROM")) return syntax(usage);
     if (!open_table(user_id, session) || !parse_where() || !statement_end(usage)) return 0;
+    if (!rows_unlocked()) return 0;
     uint32_t deleted = 0;
     for (uint32_t rrn = 1; rrn <= record_file.slots; ++rrn) {
         uint8_t *slot = record_file_slot(rrn);
@@ -1112,6 +1209,25 @@ static uint32_t format_i64(int64_t value, char *out)
     return length;
 }
 
+/* value with `places` decimal places as text ("-0.50"); its length. */
+static uint32_t format_decimal(int64_t value, uint32_t places, char *out)
+{
+    if (places == 0) return format_i64(value, out);
+    char digits[24];
+    uint32_t n = 0, length = 0;
+    uint64_t magnitude = value < 0 ? (uint64_t)(-value) : (uint64_t)value;
+    do {
+        digits[n++] = (char)('0' + magnitude % 10U);
+        magnitude /= 10U;
+    } while (magnitude != 0 || n <= places);
+    if (value < 0) out[length++] = '-';
+    while (n != 0) {
+        if (n == places) out[length++] = '.';
+        out[length++] = digits[--n];
+    }
+    return length;
+}
+
 /* An aggregate's value over the selected rows, as text; its length. */
 static uint32_t aggregate_value(const struct item *it, uint32_t count, char *out)
 {
@@ -1128,21 +1244,13 @@ static uint32_t aggregate_value(const struct item *it, uint32_t count, char *out
             sum += v;
             if (it->kind == ITEM_MIN ? v < best : v > best) best = v;
         }
-        if (it->kind == ITEM_SUM) return format_i64(sum, out);
-        if (it->kind != ITEM_AVG) return format_i64(best, out);
-        /* Two decimal places, rounded half away from zero. */
+        if (it->kind == ITEM_SUM) return format_decimal(sum, c->places, out);
+        if (it->kind != ITEM_AVG) return format_decimal(best, c->places, out);
+        /* Two more decimal places than the column, rounded half away from zero. */
         int64_t scaled = sum * 100;
         int64_t q = scaled / (int64_t)count, r = scaled % (int64_t)count;
         if ((r < 0 ? -r : r) * 2 >= (int64_t)count) q += scaled < 0 ? -1 : 1;
-        int64_t whole = q / 100, cents = q % 100;
-        uint32_t n = 0;
-        if (q < 0 && whole == 0) out[n++] = '-';
-        n += format_i64(whole, out + n);
-        out[n++] = '.';
-        if (cents < 0) cents = -cents;
-        out[n++] = (char)('0' + cents / 10);
-        out[n++] = (char)('0' + cents % 10);
-        return n;
+        return format_decimal(q, c->places + 2U, out);
     }
     /* MIN / MAX of text, dates and times: by bytes. */
     const uint8_t *best = record_file_slot(rows[0]) + 1U + c->offset;
@@ -1160,6 +1268,7 @@ static uint32_t aggregate_value(const struct item *it, uint32_t count, char *out
 static uint32_t column_width(const struct column *c)
 {
     uint32_t width = c->length, label = name_length(c->name);
+    if (c->type == 'S' && c->places != 0) width += c->places == c->length ? 2U : 1U;
     return width > label ? width : label;
 }
 
@@ -1246,7 +1355,7 @@ static int select_rows(uint32_t user_id, uint32_t session)
     }
     uint32_t limit = 0xFFFFFFFFU;
     if (accept_word("FETCH")) {
-        if (!accept_word("FIRST") || tokens[at].kind != TK_NUMBER || tokens[at].length > 5U)
+        if (!accept_word("FIRST") || tokens[at].kind != TK_NUMBER || tokens[at].has_point || tokens[at].length > 5U)
             return syntax(select_usage);
         limit = 0;
         for (uint32_t i = 0; i < tokens[at].length; ++i)
@@ -1280,7 +1389,7 @@ static int select_rows(uint32_t user_id, uint32_t session)
             for (uint32_t i = 0; i < item_count; ++i) {
                 const struct column *c = &columns[items[i].column];
                 if (c->type == 'S') {
-                    program_value(number, format_i64(column_number(record, c), number));
+                    program_value(number, format_decimal(column_number(record, c), c->places, number));
                 } else {
                     uint32_t n = c->length;
                     while (n > 0 && record[c->offset + n - 1U] == ' ') --n;
@@ -1334,7 +1443,7 @@ static int select_rows(uint32_t user_id, uint32_t session)
             const struct column *c = &columns[items[i].column];
             uint32_t width = column_width(c);
             if (c->type == 'S') {
-                uint32_t n = format_i64(column_number(record, c), number);
+                uint32_t n = format_decimal(column_number(record, c), c->places, number);
                 line_pad(start + width - n);
                 line_put(number, n);
             } else {

@@ -38,8 +38,8 @@
  * crash is dropped, and the next append starts where it began.
  *
  * A value larger than one record (OBJECT_PART_BYTES) is stored as the
- * object itself holding the first 16 KiB and hidden parts NAME#2..NAME#4
- * holding the rest, all written as one group (with deletes of parts a
+ * object itself holding the first 16 KiB and hidden parts NAME#2..NAME#8
+ * (NAME#4 until 2026-12-10) holding the rest, all written as one group (with deletes of parts a
  * smaller value no longer needs). '#' is not a name character for
  * callers, so parts are reachable only through their object: reads, the
  * authority checks, deletes and listings all go through the object. Parts
@@ -257,7 +257,7 @@ static int part_name(const char *canonical, uint32_t part,
     return 1;
 }
 
-/* Is this a hidden part (name ends in #2..#4)? */
+/* Is this a hidden part (name ends in #2..#8)? */
 static int is_part_name(const char *name)
 {
     uint32_t n = 0;
@@ -293,7 +293,7 @@ static uint32_t total_size(uint32_t entry)
     return size;
 }
 
-/* A name replay accepts: canonical, or a canonical name followed by #2..#4. */
+/* A name replay accepts: canonical, or a canonical name followed by #2..#8. */
 static int stored_name_ok(const char *name, uint32_t length)
 {
     char canonical[OPEN400I_OBJECT_NAME_BYTES] = {0};

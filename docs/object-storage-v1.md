@@ -15,10 +15,14 @@ system calls are Open400i interfaces; they are not IBM i object formats or MI.
 - The store holds at most 128 live objects (32 before 2026-12-06;
   `OPEN400I_OBJECT_MAX_COUNT`). The disk format is unchanged. Each value is at most 16384
   bytes (4096 before selector format 3, 2026-12-06). Each append-only bank supports up to 1024 committed operations.
-- Kernel callers may store values of up to 65536 bytes under one name
-  (selector format 4, 2026-12-06): the object holds the first 16384 bytes
-  and hidden parts `NAME#2` to `NAME#4` the rest (see "Record groups"
-  below). MI programs still see the 16384-byte limit.
+- Kernel callers may store values of up to 131072 bytes under one name
+  (selector format 4; 65536 from 2026-12-06, 131072 since 2026-12-10): the
+  object holds the first 16384 bytes and hidden parts `NAME#2` to `NAME#8`
+  (`NAME#4` before 2026-12-10) the rest (see "Record groups" below). Each
+  hidden part takes one of the 128 places in the store. Kernels before
+  2026-12-10 do not accept parts `#5` to `#8`, so a disk with a value over
+  65536 bytes needs this kernel or a later one. MI programs still see the
+  16384-byte limit.
   Delete records consume log space; the kernel compacts live objects into the
   inactive bank when the active bank fills.
 - The kernel rebuilds an in-memory index by scanning the log at every boot.
@@ -43,7 +47,7 @@ bank: the kernel compacts first when it does not, so a group never spans a
 compaction. At most 8 records form a group.
 
 A value larger than 16384 bytes is written as one group: parts
-`NAME#2`, `NAME#3`, `NAME#4` (16384 bytes each, the last shorter), deletes
+`NAME#2` to `NAME#8` (16384 bytes each, the last shorter), deletes
 of parts a shorter value no longer needs, and the object `NAME` itself, last,
 with the first 16384 bytes and the object's owner, group and authority.
 Parts belong to owner 0 and carry no authority; `#` is not a name

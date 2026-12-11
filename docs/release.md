@@ -21,10 +21,11 @@ A release of Open400i is one source version and one archive built from it:
 with the M5 database and networking work and the M6 5250 sessions; 0.8
 adds the compilers inside Open400i (C, COBOL, RPG, embedded SQL), keyed
 record files and the M6 usability work up to screens for programs (there
-was no 0.7). The patch number counts fixes to that state.
+was no 0.7). The patch number counts fixes and smaller additions to that
+state: 0.8.3 (2026-12-11) gathers the work after 0.8.0.
 
 The kernel prints the version on its first line
-(`Open400i 0.8.0 booted on QEMU pseries`). That text is in
+(`Open400i 0.8.3 booted on QEMU pseries`). That text is in
 `include/open400i.h` (`OPEN400I_VERSION`) and in the boot line in
 `kernel/kernel.c`, written as packed words. `make release` refuses to run
 when `VERSION` and `OPEN400I_VERSION` differ. `make check-boot` checks the
@@ -44,7 +45,7 @@ boot line against `VERSION`.
    the archives byte for byte.
 5. Run `make release`. It prints the archive's SHA-256. Write that hash
    next to the version wherever the archive is published.
-6. Tag the source with the version (`git tag v0.8.0`) when it is kept in
+6. Tag the source with the version (`git tag v0.8.3`) when it is kept in
    git.
 
 The archive also holds `LICENSE` (MIT) and `THIRD_PARTY_NOTICES.md`. It

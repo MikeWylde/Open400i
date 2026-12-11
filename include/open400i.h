@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OPEN400I_NAME       "Open400i"
-#define OPEN400I_VERSION    "0.8.0"
+#define OPEN400I_VERSION    "0.8.3"
 /* Shown by SUPPORT (main menu option 9); put the donation page here. */
 /* The project's source repository, shown by ABOUT. */
 #define OPEN400I_SOURCE_URL "https://github.com/MikeWylde/Open400i"
@@ -95,6 +95,14 @@ int vscsi_store_write(uint32_t lba, const void *buffer);
 /* Installs the exception vectors and the kernel's exception context; a
  * kernel-state fault then reports and stops the system (2026-12-06). */
 int open400i_exception_context_install(void);
+/* Sleeps until the next timer tick, at most max_ticks (2026-12-11). */
+void open400i_idle_wait(uint64_t max_ticks);
+extern volatile uint64_t open400i_idle_cedes;
+/* Device interrupts (2026-12-11): wake the idle wait on input. */
+int open400i_interrupts_start(uint32_t set_xive_token, uint32_t int_on_token,
+                              const uint32_t *irqs, const uint64_t *units, uint32_t count);
+uint64_t open400i_interrupts_taken(void);
+uint32_t net_fdt_vio_irq(uintptr_t fdt_address, const char *prefix, uint64_t *unit);
 /* Multi-block object-store I/O (2026-12-06): 1 to VSCSI_STORE_MAX_BLOCKS
  * consecutive sectors per call. Since the queued-I/O step one call issues up
  * to 4 disk commands of 8 sectors and has them all in flight at once. */
@@ -142,6 +150,13 @@ int net_remote_read(uint8_t *byte);
 int net_remote_mode(void);
 void net_remote_send_raw(const char *bytes, uint64_t length);
 int net_remote_recv_raw(uint8_t *byte);
+/* The SQL service's TCP connections (port 4400, 2026-12-10). */
+#define NET_SERVICE_SLOTS 3U
+int net_service_connected(uint32_t slot);
+int net_service_event(uint32_t slot, uint8_t peer_ip[4]);
+void net_service_write(uint32_t slot, const char *bytes, uint64_t length);
+int net_service_read(uint32_t slot, uint8_t *byte);
+void net_service_close(uint32_t slot);
 /* 5250 terminal sessions (kernel/tn5250.c, TCP port 5250). */
 void tn5250_output(const char *bytes, uint64_t length);
 int tn5250_input_char(uint8_t *byte);
@@ -165,11 +180,12 @@ void tn5250_counts(uint32_t *screens, uint32_t *records, const char **type);
 void net_remote_close(void);
 extern uint64_t open400i_timebase_hz;
 /*
- * Largest value the kernel can store under one name (2026-12-06): up to
- * four 16 KiB records written as one group (see object_store.c). MI
- * programs still see OPEN400I_OBJECT_MAX_BYTES.
+ * Largest value the kernel can store under one name: up to eight 16 KiB
+ * records written as one group (see object_store.c; 128 KiB since
+ * 2026-12-10, 64 KiB from 2026-12-06). MI programs still see
+ * OPEN400I_OBJECT_MAX_BYTES.
  */
-#define OPEN400I_OBJECT_LARGE_MAX_BYTES 65536U
+#define OPEN400I_OBJECT_LARGE_MAX_BYTES 131072U
 /*
  * Largest disk the kernel uses (2026-12-07: 256 MiB; 64 MiB on 2026-12-06,
  * 12 MiB before). The program catalog and the object banks keep their places
@@ -228,6 +244,7 @@ void record_file_reparse(void);
 int record_file_order_compare(uint32_t left, uint32_t right);
 uint32_t record_file_key_of(const uint8_t *slot, uint8_t *key);
 uint32_t record_file_field_places(uint32_t index);
+void record_file_next_places(const uint8_t *places, uint32_t count);
 uint32_t record_file_field_key(uint32_t index);
 uint32_t record_file_key_count(void);
 int record_file_key_is_unique(void);
@@ -246,6 +263,14 @@ uint32_t record_file_logical_count(void);
 uint32_t record_file_logical(uint32_t index, const char **name, int *unique,
                              const uint8_t **codes);
 int record_file_before_delete(const char *name, uint32_t length);
+/* Record locks (2026-12-10), on the loaded file; jobs hold them. */
+uint32_t record_lock_holder(const char *name, uint32_t length, uint32_t rrn);
+uint32_t record_lock_other_holder(const char *name, uint32_t length, uint32_t job);
+void record_lock_release(const char *name, uint32_t length, uint32_t rrn, uint32_t job);
+int record_lock_take(const char *name, uint32_t length, uint32_t rrn, uint32_t job);
+void record_lock_release_job(uint32_t job);
+/* The running script job's number, 0 outside a job (kernel.c). */
+uint32_t open400i_job_now(void);
 uint32_t record_file_field_count(void);
 void record_file_field(uint32_t index, const char **name, char *type,
                        uint32_t *length, uint32_t *offset);

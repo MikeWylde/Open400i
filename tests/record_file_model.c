@@ -15,6 +15,9 @@ static uint32_t stored_length;
 static int stored_present;
 static int fail_next_put;
 
+/* Record locks (2026-12-10): no script job runs here. */
+uint32_t open400i_job_now(void) { return 0; }
+
 int object_store_get_as(uint32_t user_id, const char *name, uint32_t name_length,
                         void *data, uint32_t capacity)
 {
@@ -86,7 +89,7 @@ int main(void)
                        (char)('A' + i % 26U)};
         CHECK(record_file_add_as(1000U, FN, key, 3U) == (int)(i + 1U), 9, "fill failed");
     }
-    CHECK(capacity == 7279U && record_file_add_as(1000U, FN, "ZZZ", 3U) == -28, 10,
+    CHECK(capacity == 14560U && record_file_add_as(1000U, FN, "ZZZ", 3U) == -28, 10,
           "full file accepted another record");
     /* Key order, update and delete (on a fresh keyed file). */
     record_file_start(8U, 3U);

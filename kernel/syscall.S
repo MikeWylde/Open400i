@@ -437,3 +437,80 @@ open400i_fiber_start:
     nop
 1:  b       1b
     .size open400i_fiber_start, .-open400i_fiber_start
+
+/*
+ * External interrupt vector code (2026-12-11), copied by
+ * install_external_vector() to 0x500 and 0x400500 with the address of
+ * open400i_external_save patched into the lis/ori pair. External
+ * interrupts are only let through (CPPR) while the kernel sleeps in
+ * open400i_idle_wait, so this runs in the kernel, right after H_CEDE. It
+ * accepts the interrupt (H_XIRR), counts it, signals its end (H_EOI) and
+ * returns; the device itself is then polled as before. Every register an
+ * hcall may change is saved first, in the save area (r13 is the base).
+ * Save area: r0 0, r3-r11 24-88, CR 96, CTR 104, XER 112, SRR0 120,
+ * SRR1 128, last XIRR 136, count 144, r13 152.
+ */
+    .globl  open400i_external_trampoline
+    .globl  open400i_external_trampoline_end
+open400i_external_trampoline:
+    mtspr   273, 12
+    lis     12, 0                  /* Patched: save area bits 31..16. */
+    ori     12, 12, 0              /* Patched: save area bits 15..0. */
+    std     13, 152(12)
+    mr      13, 12
+    std     0, 0(13)
+    std     3, 24(13)
+    std     4, 32(13)
+    std     5, 40(13)
+    std     6, 48(13)
+    std     7, 56(13)
+    std     8, 64(13)
+    std     9, 72(13)
+    std     10, 80(13)
+    std     11, 88(13)
+    mfcr    0
+    std     0, 96(13)
+    mfctr   0
+    std     0, 104(13)
+    mfxer   0
+    std     0, 112(13)
+    mfspr   0, 26
+    std     0, 120(13)
+    mfspr   0, 27
+    std     0, 128(13)
+    li      3, 0x74                /* H_XIRR: r4 = the interrupt */
+    sc      1
+    std     4, 136(13)
+    ld      5, 144(13)
+    addi    5, 5, 1
+    std     5, 144(13)
+    rldicl. 5, 4, 0, 40            /* source number, 0 if none */
+    beq     1f
+    ld      4, 136(13)
+    li      3, 0x64                /* H_EOI */
+    sc      1
+1:
+    ld      0, 128(13)
+    mtspr   27, 0
+    ld      0, 120(13)
+    mtspr   26, 0
+    ld      0, 112(13)
+    mtxer   0
+    ld      0, 104(13)
+    mtctr   0
+    ld      0, 96(13)
+    mtcrf   0xFF, 0
+    ld      0, 0(13)
+    ld      3, 24(13)
+    ld      4, 32(13)
+    ld      5, 40(13)
+    ld      6, 48(13)
+    ld      7, 56(13)
+    ld      8, 64(13)
+    ld      9, 72(13)
+    ld      10, 80(13)
+    ld      11, 88(13)
+    ld      13, 152(13)
+    mfspr   12, 273
+    rfid
+open400i_external_trampoline_end:

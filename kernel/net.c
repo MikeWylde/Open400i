@@ -11,8 +11,13 @@
  * H_SEND_LOGICAL_LAN sends one frame from a transmit page. Each receive
  * queue entry holds a flag byte (valid, and a toggle bit that flips every
  * time the queue wraps), the frame's offset and length, and the handle of
- * the buffer it landed in. Nothing is interrupt driven: net_poll() looks
- * at the queue, and the console calls it whenever it waits for a key.
+ * the buffer it landed in. net_poll() looks at the queue, and the console
+ * calls it whenever it waits for a key; since 2026-12-11 the device's
+ * interrupt only ends the console's idle sleep early (kernel/user.c).
+ *
+ * Host fuzzing (2026-12-11): built with OPEN400I_HOST_TEST, the hypervisor
+ * calls, the time base and the barriers come from tests/net_fuzz.c, which
+ * includes this file and feeds it frames (make check-net-fuzz).
  *
  * Stack: one interface with a fixed address (10.0.2.15/24, gateway
  * 10.0.2.2: QEMU's user-mode network defaults). ARP (answers requests for
@@ -67,11 +72,23 @@ static uint32_t arp_next;
 
 static struct net_counts counts;
 
+#ifdef OPEN400I_HOST_TEST
+uint64_t net_test_timebase(void);
+long net_test_hcall(uint64_t opcode, uint64_t a0, uint64_t a1);
+#define NET_SYNC() ((void)0)
+#else
+#define NET_SYNC() __asm__ volatile("sync" ::: "memory")
+#endif
+
 static uint64_t timebase(void)
 {
+#ifdef OPEN400I_HOST_TEST
+    return net_test_timebase();
+#else
     uint64_t value;
     __asm__ volatile("mftb %0" : "=r"(value));
     return value;
+#endif
 }
 
 /* Echo replies seen by PING: the sequence number of the last one. */
@@ -92,6 +109,10 @@ void net_counts_get(struct net_counts *out)
 static long hcall8(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
+#ifdef OPEN400I_HOST_TEST
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    return net_test_hcall(opcode, a0, a1);
+#else
     register uint64_t r3 __asm__("r3") = opcode;
     register uint64_t r4 __asm__("r4") = a0;
     register uint64_t r5 __asm__("r5") = a1;
@@ -107,6 +128,7 @@ static long hcall8(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2, uint6
                      :
                      : "memory", "r0", "r12", "cr0", "ctr", "xer", "lr");
     return (long)r3;
+#endif
 }
 
 static uint32_t be32(const volatile uint8_t *p)
@@ -187,6 +209,57 @@ static int find_lan(uintptr_t fdt_address, struct lan_device *info)
     return 0;
 }
 
+/*
+ * The interrupt number (first cell of "interrupts") and unit address of
+ * the first virtual device whose node name starts with prefix, such as
+ * "vty@" (2026-12-11); 0 if there is none.
+ */
+uint32_t net_fdt_vio_irq(uintptr_t fdt_address, const char *prefix, uint64_t *unit)
+{
+    const volatile uint8_t *fdt = (const volatile uint8_t *)fdt_address;
+    uint32_t total = be32(fdt + 4);
+    uint32_t structure_offset = be32(fdt + 8);
+    uint32_t strings_offset = be32(fdt + 12);
+    uint32_t strings_size = be32(fdt + 32);
+    uint32_t structure_size = be32(fdt + 36);
+    if (be32(fdt) != 0xD00DFEEDU || structure_offset > total ||
+        structure_size > total - structure_offset || strings_offset > total ||
+        strings_size > total - strings_offset) return 0;
+    const volatile uint8_t *structure = fdt + structure_offset;
+    const volatile uint8_t *strings = fdt + strings_offset;
+    uint32_t prefix_length = 0;
+    while (prefix[prefix_length] != '\0') ++prefix_length;
+    for (uint32_t name = 4; name + 8U < structure_size; name += 4U) {
+        uint32_t n = 0;
+        while (n < prefix_length && structure[name + n] == (uint8_t)prefix[n]) ++n;
+        if (n != prefix_length || be32(structure + name - 4U) != 1U) continue;
+        uint32_t end = name;
+        while (end < structure_size && structure[end] != 0) ++end;
+        uint32_t cursor = (end + 4U) & ~3U;
+        uint32_t irq = 0;
+        *unit = 0;
+        while (cursor + 4U <= structure_size) {
+            uint32_t token = be32(structure + cursor);
+            cursor += 4U;
+            if (token == 2U || token == 1U) break;
+            if (token == 4U) continue;
+            if (token != 3U || cursor + 8U > structure_size) return 0;
+            uint32_t length = be32(structure + cursor);
+            uint32_t name_offset = be32(structure + cursor + 4U);
+            cursor += 8U;
+            if (length > structure_size - cursor || name_offset >= strings_size) return 0;
+            const volatile uint8_t *value = structure + cursor;
+            if (fdt_name_is(strings, strings_size, name_offset, "reg") && length >= 4U)
+                *unit = be32(value);
+            else if (fdt_name_is(strings, strings_size, name_offset, "interrupts") && length >= 4U)
+                irq = be32(value);
+            cursor = (cursor + length + 3U) & ~3U;
+        }
+        return *unit != 0 ? irq : 0;
+    }
+    return 0;
+}
+
 static uint64_t iova(uintptr_t page)
 {
     return page - lan.dma_base;
@@ -204,7 +277,7 @@ static volatile uint8_t *new_page(void)
     volatile uint8_t *page = (volatile uint8_t *)page_alloc();
     if (page == 0) return 0;
     for (uint32_t i = 0; i < PAGE_BYTES; ++i) page[i] = 0;
-    __asm__ volatile("sync" ::: "memory");
+    NET_SYNC();
     if (!map_page((uintptr_t)page)) return 0;
     return page;
 }
@@ -225,7 +298,7 @@ static int add_buffer(uint32_t index)
     /* The handle the device copies into the queue entry. */
     for (uint32_t i = 0; i < 8U; ++i) buffer[i] = 0;
     buffer[7] = (uint8_t)index;
-    __asm__ volatile("sync" ::: "memory");
+    NET_SYNC();
     return hcall8(H_ADD_LOGICAL_LAN_BUFFER, lan.unit_address,
                   descriptor(iova((uintptr_t)buffer), RX_BUFFER_BYTES), 0, 0, 0, 0, 0, 0) ==
            H_SUCCESS;
@@ -282,7 +355,7 @@ static int send_frame(uint32_t length)
         for (uint32_t i = length; i < 60U; ++i) transmit[i] = 0;
         length = 60U;
     }
-    __asm__ volatile("sync" ::: "memory");
+    NET_SYNC();
     long rc = hcall8(H_SEND_LOGICAL_LAN, lan.unit_address,
                      descriptor(iova((uintptr_t)transmit), length), 0, 0, 0, 0, 0, 0);
     if (rc != H_SUCCESS) {
@@ -417,7 +490,11 @@ static void handle_arp(const volatile uint8_t *frame, uint32_t length)
 
 /*
  * TCP (2026-12-06): just enough for one remote console connection on port
- * 23. One connection at a time; data that arrives out of order is dropped
+ * 23 (or a 5250 session on port 5250) and, since 2026-12-10, up to
+ * NET_SERVICE_SLOTS connections to the SQL service on port 4400 (see
+ * kernel.c, sql_service_poll). Each connection has its own state and
+ * buffers (struct tcp_conn); tc is the one being worked on (conns[tci]) and is
+ * the console connection outside these functions. Data that arrives out of order is dropped
  * (the peer sends it again); what we send waits in a 4 KiB buffer until it
  * is acknowledged and is sent again, from the first unacknowledged byte,
  * if no acknowledgement comes within 300 ms. No options are sent or read
@@ -426,6 +503,7 @@ static void handle_arp(const volatile uint8_t *frame, uint32_t length)
  */
 #define TCP_PORT_TEXT 23U
 #define TCP_PORT_5250 5250U   /* 5250 terminal sessions (kernel/tn5250.c) */
+#define TCP_PORT_SQL 4400U    /* the SQL service (2026-12-10) */
 #define TCP_PORT tcp_local_port
 #define TCP_TX_BYTES 4096U
 #define TCP_RX_BYTES 1024U
@@ -438,21 +516,51 @@ static void handle_arp(const volatile uint8_t *frame, uint32_t length)
 
 enum { TCP_LISTEN, TCP_SYN_RECEIVED, TCP_ESTABLISHED, TCP_FIN_SENT, TCP_LAST_ACK };
 
-static uint32_t tcp_state = TCP_LISTEN;
-static uint32_t tcp_local_port = TCP_PORT_TEXT; /* the port of the connection */
-static uint8_t tcp_peer_ip[4];
-static uint8_t tcp_peer_mac[6];
-static uint32_t tcp_peer_port;
-static uint32_t tcp_iss, tcp_snd_una, tcp_snd_nxt, tcp_end, tcp_snd_wnd, tcp_rcv_nxt;
-static uint64_t tcp_sent_at;
-static uint64_t tcp_closing_since;
-static uint8_t tcp_tx[TCP_TX_BYTES];
-static uint8_t tcp_rx[TCP_RX_BYTES];
-static uint32_t tcp_rx_read, tcp_rx_write;
-static uint32_t tcp_telnet_skip;   /* bytes of a telnet command still to drop */
-static uint8_t tcp_last_in;
-static uint32_t tcp_connections;
-static int tcp_announce;           /* bit 1 connected, bit 2 closed: for the kernel */
+struct tcp_conn {
+    uint32_t state;      /* TCP_LISTEN when free */
+    uint32_t local_port; /* the port of the connection */
+    uint8_t peer_ip[4];
+    uint8_t peer_mac[6];
+    uint32_t peer_port;
+    uint32_t iss, snd_una, snd_nxt, end, snd_wnd, rcv_nxt;
+    uint64_t sent_at;
+    uint64_t closing_since;
+    uint8_t tx[TCP_TX_BYTES];
+    uint8_t rx[TCP_RX_BYTES];
+    uint32_t rx_read, rx_write;
+    uint32_t telnet_skip; /* bytes of a telnet command still to drop */
+    uint8_t last_in;
+    int announce;         /* bit 1 connected, bit 2 closed: for the kernel */
+};
+
+/* conns[0]: the console's (port 23 or 5250); then the SQL service's. */
+static struct tcp_conn conns[1U + NET_SERVICE_SLOTS];
+/* An index, not a pointer: the kernel moves itself at boot and does not
+ * adjust pointers stored in its data (open400i_relocation_delta). */
+static uint32_t tci;
+#define tc (&conns[tci])
+static uint32_t tcp_connections; /* console connections so far */
+
+#define tcp_state (tc->state)
+#define tcp_local_port (tc->local_port)
+#define tcp_peer_ip (tc->peer_ip)
+#define tcp_peer_mac (tc->peer_mac)
+#define tcp_peer_port (tc->peer_port)
+#define tcp_iss (tc->iss)
+#define tcp_snd_una (tc->snd_una)
+#define tcp_snd_nxt (tc->snd_nxt)
+#define tcp_end (tc->end)
+#define tcp_snd_wnd (tc->snd_wnd)
+#define tcp_rcv_nxt (tc->rcv_nxt)
+#define tcp_sent_at (tc->sent_at)
+#define tcp_closing_since (tc->closing_since)
+#define tcp_tx (tc->tx)
+#define tcp_rx (tc->rx)
+#define tcp_rx_read (tc->rx_read)
+#define tcp_rx_write (tc->rx_write)
+#define tcp_telnet_skip (tc->telnet_skip)
+#define tcp_last_in (tc->last_in)
+#define tcp_announce (tc->announce)
 
 static int seq_before(uint32_t a, uint32_t b)
 {
@@ -531,8 +639,8 @@ static void tcp_reset_connection(void)
  * turns CR LF and CR NUL into CR, and a lone LF into CR. */
 static void tcp_store(uint8_t byte)
 {
-    if (tcp_local_port == TCP_PORT_5250) {
-        /* kernel/tn5250.c parses telnet itself. */
+    if (tcp_local_port == TCP_PORT_5250 || tcp_local_port == TCP_PORT_SQL) {
+        /* kernel/tn5250.c parses telnet itself; the SQL service reads lines. */
         if (tcp_rx_space() != 0) tcp_rx[tcp_rx_write++ % TCP_RX_BYTES] = byte;
         return;
     }
@@ -577,12 +685,26 @@ static void handle_tcp(const uint8_t *source_mac, const uint8_t *source_ip,
     if (offset < 20U || offset > length) return;
     const volatile uint8_t *data = tcp + offset;
     uint32_t data_length = length - offset;
-    int ours = tcp_state != TCP_LISTEN && destination_port == TCP_PORT &&
-               source_port == tcp_peer_port && same_ip(source_ip, tcp_peer_ip);
+    int ours = 0;
+    for (uint32_t i = 0; i < 1U + NET_SERVICE_SLOTS && !ours; ++i) {
+        struct tcp_conn *c = &conns[i];
+        if (c->state != TCP_LISTEN && destination_port == c->local_port &&
+            source_port == c->peer_port && same_ip(source_ip, c->peer_ip)) {
+            tci = i; /* net_poll() puts tci back */
+            ours = 1;
+        }
+    }
     if (!ours) {
         if (flags & TCP_RST) return;
+        /* A free connection for the port: the console's, or a service slot. */
+        struct tcp_conn *free = 0;
         if ((destination_port == TCP_PORT_TEXT || destination_port == TCP_PORT_5250) &&
-            tcp_state == TCP_LISTEN && (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
+            conns[0].state == TCP_LISTEN) free = &conns[0];
+        for (uint32_t i = 1; destination_port == TCP_PORT_SQL && free == 0 &&
+                             i < 1U + NET_SERVICE_SLOTS; ++i)
+            if (conns[i].state == TCP_LISTEN) free = &conns[i];
+        if (free != 0 && (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
+            tci = (uint32_t)(free - conns);
             tcp_local_port = destination_port;
             for (uint32_t i = 0; i < 4U; ++i) tcp_peer_ip[i] = source_ip[i];
             for (uint32_t i = 0; i < 6U; ++i) tcp_peer_mac[i] = source_mac[i];
@@ -597,6 +719,7 @@ static void handle_tcp(const uint8_t *source_mac, const uint8_t *source_ip,
             tcp_telnet_skip = 0;
             tcp_last_in = 0;
             tcp_state = TCP_SYN_RECEIVED;
+            tcp_closing_since = timebase(); /* the handshake's start */
             tcp_send(tcp_peer_mac, tcp_peer_ip, TCP_PORT, tcp_peer_port, TCP_SYN | TCP_ACK,
                      tcp_iss, tcp_rcv_nxt, 0);
             tcp_sent_at = timebase();
@@ -629,7 +752,7 @@ static void handle_tcp(const uint8_t *source_mac, const uint8_t *source_ip,
         tcp_snd_wnd = get16(tcp + 14);
         if (tcp_state == TCP_SYN_RECEIVED && ack == tcp_iss + 1U) {
             tcp_state = TCP_ESTABLISHED;
-            ++tcp_connections;
+            if (tc == &conns[0]) ++tcp_connections;
             tcp_announce |= 1;
         }
         if ((tcp_state == TCP_FIN_SENT || tcp_state == TCP_LAST_ACK) &&
@@ -668,12 +791,27 @@ static void handle_tcp(const uint8_t *source_mac, const uint8_t *source_ip,
     tcp_output();
 }
 
-/* Retransmits after 300 ms without progress; gives up on a close after 3 s. */
+/* Retransmits after 300 ms without progress; gives up on a close, or on a
+ * handshake the peer never finishes, after 3 s (2026-12-11: before, such a
+ * half-open connection kept its slot for good, so a few SYNs from
+ * addresses that never answer locked the SQL service and the console). */
+static void tcp_timer_one(void);
+
 static void tcp_timer(void)
+{
+    for (uint32_t i = 0; i < 1U + NET_SERVICE_SLOTS; ++i) {
+        tci = i;
+        tcp_timer_one();
+    }
+    tci = 0;
+}
+
+static void tcp_timer_one(void)
 {
     if (tcp_state == TCP_LISTEN) return;
     uint64_t now = timebase();
-    if ((tcp_state == TCP_FIN_SENT || tcp_state == TCP_LAST_ACK) &&
+    if ((tcp_state == TCP_SYN_RECEIVED || tcp_state == TCP_FIN_SENT ||
+         tcp_state == TCP_LAST_ACK) &&
         now - tcp_closing_since > 3U * open400i_timebase_hz) {
         tcp_reset_connection();
         return;
@@ -791,6 +929,58 @@ void net_remote_close(void)
     tcp_snd_nxt += 1U;
 }
 
+/*
+ * The SQL service's connections (2026-12-10), slot 0 to
+ * NET_SERVICE_SLOTS - 1: the same calls as the remote console's, on that
+ * slot's connection. Text written turns LF into CR LF.
+ */
+static uint32_t service_select(uint32_t slot)
+{
+    uint32_t saved = tci;
+    tci = 1U + slot;
+    return saved;
+}
+
+int net_service_connected(uint32_t slot)
+{
+    return slot < NET_SERVICE_SLOTS && conns[1U + slot].state == TCP_ESTABLISHED;
+}
+
+int net_service_event(uint32_t slot, uint8_t peer_ip[4])
+{
+    if (slot >= NET_SERVICE_SLOTS) return 0;
+    struct tcp_conn *c = &conns[1U + slot];
+    int event = c->announce;
+    c->announce = 0;
+    for (uint32_t i = 0; i < 4U; ++i) peer_ip[i] = c->peer_ip[i];
+    return event;
+}
+
+void net_service_write(uint32_t slot, const char *bytes, uint64_t length)
+{
+    if (!net_service_connected(slot)) return;
+    uint32_t saved = service_select(slot);
+    tcp_queue(bytes, length, 1);
+    tci = saved;
+}
+
+int net_service_read(uint32_t slot, uint8_t *byte)
+{
+    if (slot >= NET_SERVICE_SLOTS) return 0;
+    uint32_t saved = service_select(slot);
+    int got = net_remote_recv_raw(byte);
+    tci = saved;
+    return got;
+}
+
+void net_service_close(uint32_t slot)
+{
+    if (!net_service_connected(slot)) return;
+    uint32_t saved = service_select(slot);
+    net_remote_close();
+    tci = saved;
+}
+
 static void handle_ipv4(const volatile uint8_t *frame, uint32_t length)
 {
     if (length < 14U + 20U) return;
@@ -846,13 +1036,22 @@ static void handle_ipv4(const volatile uint8_t *frame, uint32_t length)
 }
 
 /* Handles every frame waiting in the receive queue. */
+static void net_poll_frames(void);
+
 void net_poll(void)
 {
     if (!lan_ready) return;
+    uint32_t saved = tci;
+    net_poll_frames();
+    tci = saved;
+}
+
+static void net_poll_frames(void)
+{
     tcp_timer();
     for (uint32_t handled = 0; handled < RX_BUFFERS; ++handled) {
         volatile uint8_t *entry = receive_queue + receive_next;
-        __asm__ volatile("sync" ::: "memory");
+        NET_SYNC();
         uint8_t flags = entry[0];
         if ((flags & RXQ_VALID) == 0 || (flags & RXQ_TOGGLE) != receive_toggle) return;
         uint32_t offset = get16(entry + 2);
@@ -869,7 +1068,7 @@ void net_poll(void)
         }
         ++counts.frames_in;
         const volatile uint8_t *frame = receive_buffer(index) + offset;
-        if (length >= 14U && length + offset <= RX_BUFFER_BYTES) {
+        if (length >= 14U && length <= RX_BUFFER_BYTES && offset <= RX_BUFFER_BYTES - length) {
             uint32_t type = get16(frame + 12);
             if (type == 0x0806U) handle_arp(frame, length);
             else if (type == 0x0800U) handle_ipv4(frame, length);

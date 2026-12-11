@@ -342,6 +342,108 @@ library; not an interpreter.
   10 elements, DS as bytes); rpgrt rpg_dump*, rpg_dump_hook, and rpg_error
   dumps before ending. examples/dump.rpgle; calltax.expected shows the
   ADDTAX dump; check-rpg runs DUMP in QEMU.
+- Idle (2026-12-11): user.c open400i_idle_wait(max_ticks) swaps SPRG0 to
+  idle_frame (timeout_chunks 1<<40), sets DEC, H_CEDE (0xE0), clears EE,
+  restores DEC (left - elapsed) and SPRG0; kernel.c console_idle() (10 ms)
+  replaces the "or 27,27,27" spins in the 5 console read loops.
+  console_read_char keeps all bytes of H_GET_TERM_CHAR (typed[16]); before,
+  only the first was used and extra bytes were lost once the loop slept.
+  DSPSYSSTS "Idle sleeps:" (grep in check-clock).
+- Device interrupts (2026-12-11): XICS. user.c open400i_interrupts_start
+  (H_VIO_SIGNAL, RTAS ibm,set-xive server 0 prio 5, ibm,int-on; tokens and
+  irqs from the FDT via net_fdt_vio_irq), 0x500/0x400500 code
+  open400i_external_trampoline in syscall.S (saves to external_save, r13
+  base, H_XIRR + H_EOI, count at [18]). CPPR 0xFF only around H_CEDE.
+  QEMU's vty refuses H_VIO_SIGNAL (H_PARAMETER), so only the LAN is on.
+- Host fuzzing (2026-12-11): make check-fuzz = check-net-fuzz (tests/
+  net_fuzz.c #includes kernel/net.c with OPEN400I_HOST_TEST: timebase,
+  hcall8 and NET_SYNC come from the test), check-tn5250-fuzz (stubs the
+  net_remote_* calls), check-sql-fuzz (sql.c + record_file.c, in-memory
+  object store, stubs for CRTPF/CRTLF/DLTOBJ). FUZZ_FLAGS adds ASan/UBSan
+  if the host gcc has them; FUZZ_STEPS scales. Fixes they found: net.c
+  queue bounds (offset/length wrap), SYN_RECEIVED now times out after 3 s
+  (closing_since holds the handshake start), tn5250 IC address of a full
+  field, sql.c create_table arguments[320], record_file.c v4 load resets
+  keylen before the keylen <= rcdlen check.
+- SQL service while busy (2026-12-11): sql_service_poll(level): 0 from
+  console_write_bytes (greet, read lines), 1 from job_yield, busy
+  console_read_char and the sign-on delay (also sign-on), 2 at the idle
+  prompts (statements). sql_service_tick rate-limits to 20 ms and skips
+  while sql_service_output >= 0 or idle. One waiting line per client
+  (client->waiting); NETSTAT "statement(s) waited for a command".
+- Several libraries per save file (2026-12-11): SAVLIB LIB(a b ...) up to
+  8 (savf_keyword_libraries), image O4SF0003 with a library list and the
+  library index in entry byte 2; savf_load fills savf_libraries,
+  savf_object_count, savf_entries_at. RSTLIB LIB() picks, RSTLIB() renames
+  only one. `make check-save-libraries`.
+- Message files (2026-12-11): kernel.c command_message_file (record_file
+  command ids 22-25: CRTMSGF, ADDMSGD, RMVMSGD, DSPMSGD with arguments),
+  msgf_load/msgf_find/msgf_text; object text "O4MF0001\n" + "ID SS text\n"
+  lines. SNDUSRMSG MSGF() MSGDTA() and script step RTVMSG.
+  `make check-message-file`.
+- SQL service (2026-12-10): net.c struct tcp_conn conns[1 + 3], tc the
+  current one (macros keep the old tcp_* names; tc is conns[0] outside the
+  functions, net_poll restores it); port 4400 takes conns[1..3];
+  net_service_* API. kernel.c sql_service_poll() from console_read_char
+  while sql_service_idle (set around the command-line and profile reads);
+  sql_clients[] stages profile/password/signed on; output redirected by
+  sql_service_output in console_write_bytes; session 0x40000000|slot+1.
+  tools/sql_service_check.py (A>line, A!close, A?open, =s) and
+  qemu_console_check.py --host-step INDEX:command. `make check-sql-service`.
+- 128 KiB objects (2026-12-10): OPEN400I_OBJECT_LARGE_MAX_BYTES 131072,
+  so OBJECT_PART_MAX is 8 (part names stay one digit, #2..#8); record-file
+  capacity, txn_data and the SAVLIB image follow the constant. sql.c
+  MAX_ROWS 65536. Older kernels refuse names #5..#8 on replay. Scripts stop
+  at 256 steps, so check-larger-file fills 900 rows through 12 CALL SCRIPT
+  runs inside one SQL transaction.
+- Record locks (2026-12-10): table of 16 in record_file.c
+  (record_lock_holder/_other_holder/_take/_release/_release_job), keyed by
+  the physical file name, uppercase. open400i_job_now() in kernel.c is the
+  running script job (0 outside jobs). kernel.c: record_lock_wait() (yield
+  every 50 ms, reload the file) before CHGRCD/DLTRCD, release after; RTVRCD
+  LOCK/WAIT loop; RLSRCD; CLRPFM refuses; script_job_run releases at job
+  end beside sql_session_end. sql.c rows_unlocked() before UPDATE/DELETE.
+  record_file_update_as/delete_as give -16; rpgrt maps it to RPG1218.
+  OPEN400I_MSG_LOCKED 16 (severity 20, DSPMSGD). `make check-record-locks`.
+- Decimal places in record fields (2026-12-10): pf_parse_fields reads
+  `Sn.p` into pf_new_places; any places force an O4PF0004 file
+  (record_file_next_places + record_file_start_keyed; same key codes).
+  check_physical accepts places on S fields only (<= length). kernel.c
+  pf_decimal_input (VALUES) and pf_decimal_text (RTVRCD FIELD). sql.c:
+  token.has_point, literal.scale, column.places, rescale/compare_scaled/
+  format_decimal; UPDATE results cut extra places, INSERT refuses them.
+  rpgc gives EXTFILE fields t.scale from RECORD_DESCRIBE byte 14; host
+  .pf files take `PRICE:S:7.2`. `make check-decimal-fields`.
+- COBOL DEBUG(*YES) (2026-12-10): CRTBNDCBL passes `-xC -debug` to cobc
+  (programs get at most 4 parameters, so -x and -C are bundled; -fdump=ALL
+  did not fit). examples/dbgtest.cob; `make check-cobol-debug`. The F4 form
+  of CRTBNDCBL has the DEBUG field.
+- Batch compiles (2026-12-10): script steps may be compile commands
+  (kernel.c script_compile runs each step's program with user_program_run,
+  then cobol_next_step, until the last; a failure is SCRIPT_CALL_FAILED) and
+  script CALL falls back to the stream file NAME.PGM. script_job_run now
+  copies the queued script name (the queue array was reloaded during a
+  compile, so the completion message named the wrong script).
+  `make check-batch-compile`.
+- Pick lists (2026-12-10): display-file line `SFL row rows lib/file SELECT
+  opt key` (kernel.c screen_parse appends kind 'P' items, one option field
+  per list row in column 2; records drawn from column 4; screen_pick_finish
+  stores the first option typed and that record's first field). Works over
+  5250 and in console MODE(*BLOCK) (line mode refuses). rpgc declares OPT
+  CHAR(1) and KEY like the list file's first field (describe_file at compile
+  time). examples/pick.rpgle; `make check-pick-list` (5250, RPG) and
+  `make check-pick-console` (script, ANSI). The regression list in the
+  scratchpad (targets2.txt) is every check-* target except
+  check-reproducible and check-languages (needs host cobc/JaRIKo).
+- Version 0.8.3 (2026-12-11, the user's request): the same places as
+  0.8.0 below. It gathers pick lists, batch compiles, COBOL DEBUG(*YES),
+  decimal places, record locks, 128 KiB objects and the SQL service.
+  Release notes on the website belong to the website thread.
+- Relocation pitfall (2026-12-11): the kernel moves itself at boot and does
+  not fix pointers stored in .data, so a static pointer initialised to
+  another static's address is wrong at run time (net.c tc broke the remote
+  console and 5250 until it became an index, tci). Use indexes or set the
+  pointer at run time.
 - Version 0.8.0 (2026-12-09, the user's decision once the COBOL and RPG
   screens were done; no 0.7): VERSION, OPEN400I_VERSION, the packed boot
   word in kernel.c, README archive name, developer guide, release.md.
@@ -2359,20 +2461,23 @@ password `NOT SET` and next user ID 3000.
 Updated 2026-12-06. The user wants RPG and COBOL left until the end, after
 the remaining OS milestones; do not start them earlier.
 
-0. M3 gaps: saving several libraries in one save file; crash points between the several object puts of one
+0. M3 gaps: crash points between the several object puts of one
    command (profiles, job queue and audit all sit on single atomic puts).
 1. M4 gaps: program jobs running at the same time (script jobs do since
    2026-12-06; programs need per-job address spaces and preemption by the
    timer, which already interrupts and resumes),
-   inquiry replies from another session, message text and data behind
-   the message IDs, anything that acts on severities.
-2. M5: record fields with decimal places / packed storage, files over 64 KiB, record
-   locks once jobs overlap; transactions and a SQL subset reachable over
-   the network; networking gaps (several connections, separate remote
-   sessions instead of a mirrored console, configuration).
-3. M1 gaps: interrupt-driven completion; machine-check recovery.
+   inquiry replies from another session, texts for the system's own OPN
+   IDs, break messages, anything that acts on severities.
+2. M5: packed storage; networking gaps (separate remote sessions instead
+   of a mirrored console (the SQL service answers while a command runs
+   since 2026-12-11: sql_service_tick levels 0/1, statements wait),
+   configuration).
+3. M1 gaps: disk completion by interrupt (the LAN's interrupt wakes the
+   idle sleep since 2026-12-11; QEMU's console has none); machine-check
+   recovery (QEMU TCG cannot inject one, so it cannot be tested here).
 4. M6/M7: colours, prompting (F4) and help (F1) on the screens; the rest of
-   the security review's next steps (host fuzzing of net/tn5250/SQL parsers).
+   the security review's next steps (host fuzzing done 2026-12-11; the
+   plain-text network services and N3 remain).
 5. Last (user decisions 2026-12-06): COBOL with GnuCOBOL, compiled and run
    inside Open400i (needs a small libc with file access, program spawning
    and an in-guest C compiler such as TCC first; a host cross-compiled COBOL

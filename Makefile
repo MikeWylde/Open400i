@@ -671,6 +671,8 @@ check-clock: $(TARGET) $(USER_SAMPLE)
 	@grep -aE "^  Object log: [0-9]+ of 4096 sectors used in bank [01].?$$" $(BUILD)/qemu-clock.log
 	@grep -aE "^  Storage recoveries: 0.?$$" $(BUILD)/qemu-clock.log
 	@grep -aE "^  Program time limit: 2 s.?$$" $(BUILD)/qemu-clock.log
+	@# Idle (2026-12-11): waits for a key sleep with H_CEDE until a tick.
+	@grep -aE "^  Idle sleeps: [1-9][0-9]*, device interrupts: [0-9]+ \(from 1 device\(s\)\)" $(BUILD)/qemu-clock.log
 	@grep -aF "Value is longer than the variable." $(BUILD)/qemu-clock.log
 	@grep -aF "Job 1 exit status: 0x00000004" $(BUILD)/qemu-clock.log
 	@grep -aE "^after.?$$" $(BUILD)/qemu-clock.log
@@ -1350,13 +1352,13 @@ check-record-file: $(TARGET) $(RECORD_READER) $(RECORD_IO) $(RECORD_FIELDS)
 	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-pf-1.log \
 		--timeout 150 --choices '1,learnme,learnme,CRTLIB DEMO,CRTPF DEMO/CUST RCDLEN(12),ADDRCD DEMO/CUST alice,ADDRCD DEMO/CUST bob smith,ADDRCD DEMO/CUST carol,ADDRCD DEMO/CUST this is far too long,CHGRCD DEMO/CUST 2 bob jones,DLTRCD DEMO/CUST 3,DLTRCD DEMO/CUST 9,DSPPFM DEMO/CUST,CRTPF DEMO/CUST RCDLEN(5),CRTPF DEMO/BAD RCDLEN(200),DSPPFM DEMO/NOPE,CRTOBJ DEMO/READ DCL VAR(&N) TYPE(*DEC) LEN(2) VALUE(1);DCL VAR(&R) LEN(12);DOWHILE COND(&N *LT 10),ADDLINE DEMO/READ RTVRCD FILE(DEMO/CUST) RRN(&N) VAR(&R);MONMSG EXEC(LEAVE);SNDMSG rec&N=&R,ADDLINE DEMO/READ CHGVAR VAR(&N) VALUE(&N + 1);ENDDO;SNDMSG stopped-at-&N,SBMJOB SCRIPT DEMO/READ,RUNJOB,GRTOBJAUT DEMO/CUST *GROUP *CHANGE,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pf-test.img) -kernel $(TARGET)
-	@grep -aF "File created; room for 5039 records." $(BUILD)/qemu-pf-1.log
+	@grep -aF "File created; room for 10080 records." $(BUILD)/qemu-pf-1.log
 	@grep -aF "Record 3 added." $(BUILD)/qemu-pf-1.log
 	@grep -aF "Record is longer than RCDLEN(12)." $(BUILD)/qemu-pf-1.log
 	@grep -aF "Record 2 changed." $(BUILD)/qemu-pf-1.log
 	@grep -aF "Record 3 deleted." $(BUILD)/qemu-pf-1.log
 	@grep -aF "Record 9 not found." $(BUILD)/qemu-pf-1.log
-	@grep -aF "File DEMO/CUST: RCDLEN(12), 2 records, 1 deleted, room for 5036 more." $(BUILD)/qemu-pf-1.log
+	@grep -aF "File DEMO/CUST: RCDLEN(12), 2 records, 1 deleted, room for 10077 more." $(BUILD)/qemu-pf-1.log
 	@grep -aE "^  1     alice       \|.?$$" $(BUILD)/qemu-pf-1.log
 	@grep -aE "^  2     bob jones   \|.?$$" $(BUILD)/qemu-pf-1.log
 	@! grep -aE "^  3     carol" $(BUILD)/qemu-pf-1.log
@@ -1382,10 +1384,10 @@ check-record-file: $(TARGET) $(RECORD_READER) $(RECORD_IO) $(RECORD_FIELDS)
 	@grep -aE "^RRN 4: dave.?$$" $(BUILD)/qemu-pf-3.log
 	@grep -aF "3 record(s) read by a program" $(BUILD)/qemu-pf-3.log
 	@grep -aF "File cleared; 4 record slot(s) removed." $(BUILD)/qemu-pf-3.log
-	@grep -aF "File DEMO/CUST: RCDLEN(12), 0 records, 0 deleted, room for 5039 more." $(BUILD)/qemu-pf-3.log
+	@grep -aF "File DEMO/CUST: RCDLEN(12), 0 records, 0 deleted, room for 10080 more." $(BUILD)/qemu-pf-3.log
 	@grep -aF "Not a record file, or the file is damaged." $(BUILD)/qemu-pf-3.log
 	@test "$$(grep -acF 'Duplicate key; record 1 has it.' $(BUILD)/qemu-pf-3.log)" -eq 2
-	@grep -aF "File DEMO/ITEM: RCDLEN(20) KEYLEN(4), 2 records, 0 deleted, room for 3117 more." $(BUILD)/qemu-pf-3.log
+	@grep -aF "File DEMO/ITEM: RCDLEN(20) KEYLEN(4), 2 records, 0 deleted, room for 6238 more." $(BUILD)/qemu-pf-3.log
 	@grep -aE -A2 "^  RRN   DATA" $(BUILD)/qemu-pf-3.log | tr -d '\r' | grep -A1 "^  2     A001 anvil" | grep -q "^  1     B002 bolts"
 	@grep -aF "Usage: CRTPF library/file RCDLEN(1-128) [KEYLEN(1-RCDLEN)]" $(BUILD)/qemu-pf-3.log
 	@grep -aE "^got=A001 anvil.?$$" $(BUILD)/qemu-pf-3.log
@@ -1400,7 +1402,7 @@ check-record-file: $(TARGET) $(RECORD_READER) $(RECORD_IO) $(RECORD_FIELDS)
 	@grep -aE "^key order \(RRNs\): 213.?$$" $(BUILD)/qemu-pf-3.log
 	@grep -aE "^update to a used key: -17.?$$" $(BUILD)/qemu-pf-3.log
 	@grep -aF "Record I/O program OK" $(BUILD)/qemu-pf-3.log
-	@grep -aF "File DEMO/ITEM: RCDLEN(20) KEYLEN(4), 2 records, 1 deleted, room for 3116 more." $(BUILD)/qemu-pf-3.log
+	@grep -aF "File DEMO/ITEM: RCDLEN(20) KEYLEN(4), 2 records, 1 deleted, room for 6237 more." $(BUILD)/qemu-pf-3.log
 	@grep -aE "^  1     B002 bolts v2" $(BUILD)/qemu-pf-3.log
 	@test "$$(grep -aE '^walk=' $(BUILD)/qemu-pf-3.log | tr -d '\r' | tr '\n' '|')" = "walk=A001 anvil|walk=B002 bolts v2|"
 	@grep -aF "No higher key." $(BUILD)/qemu-pf-3.log
@@ -1409,8 +1411,8 @@ check-record-file: $(TARGET) $(RECORD_READER) $(RECORD_IO) $(RECORD_FIELDS)
 	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-pf-fields.log \
 		--timeout 150 --choices '1,learnme,CRTPF DEMO/ITEMS FIELDS(ITEM:A6 QTY:S4 NOTE:A10) KEYFLD(item),CRTPF DEMO/BADF FIELDS(X:A10 Y:S12),CRTPF DEMO/BADF FIELDS(X:A6) RCDLEN(6),DSPFFD DEMO/ITEMS,DSPFFD DEMO/ITEM,ADDRCD DEMO/ITEMS VALUES(BOLT 5 '\''hex head'\''),ADDRCD DEMO/ITEMS VALUES(NUT -12 x),ADDRCD DEMO/ITEMS NAIL  abcd,ADDRCD DEMO/ITEMS VALUES(PIN 12345 a),ADDRCD DEMO/ITEMS VALUES(PIN 1.5 a),ADDRCD DEMO/ITEMS VALUES(PIN 1),ADDRCD DEMO/ITEMS VALUES(BOLT 1 dup),ADDRCD DEMO/ITEM VALUES(a),CHGRCD DEMO/ITEMS 1 VALUES(BOLT 7 '\''hex head'\''),DSPPFM DEMO/ITEMS,CRTOBJ DEMO/FS DCL VAR(&Q) TYPE(*DEC) LEN(4);DCL VAR(&N) LEN(10);RTVRCD FILE(DEMO/ITEMS) KEY(NUT) FIELD(QTY) VAR(&Q);CHGVAR VAR(&Q) VALUE(&Q + 2);SNDMSG q=&Q,ADDLINE DEMO/FS RTVRCD FILE(DEMO/ITEMS) RRN(1) FIELD(note) VAR(&N);SNDMSG n=&N;RTVRCD FILE(DEMO/ITEMS) RRN(1) FIELD(ITEM) VAR(&Q);SNDMSG fs-never,CRTOBJ DEMO/FB DCL VAR(&N) LEN(10);RTVRCD FILE(DEMO/ITEMS) RRN(1) FIELD(BOGUS) VAR(&N);SNDMSG fb-never,SBMJOB SCRIPT DEMO/FS,SBMJOB SCRIPT DEMO/FB,RUNJOB *ALL,CALL recfld,DSPPFM DEMO/ITEMS,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pf-test.img) -kernel $(TARGET)
-	@grep -aF "File created; room for 3117 records." $(BUILD)/qemu-pf-fields.log
-	@test "$$(grep -acF 'Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...) [KEYFLD(name [*DESCEND] ...)] [UNIQUE(*YES|*NO)]' $(BUILD)/qemu-pf-fields.log)" -eq 2
+	@grep -aF "File created; room for 6238 records." $(BUILD)/qemu-pf-fields.log
+	@test "$$(grep -acF 'Usage: CRTPF library/file FIELDS(name:An|Sn|Sn.p|L|T|Z ...) [KEYFLD(name [*DESCEND] ...)] [UNIQUE(*YES|*NO)]' $(BUILD)/qemu-pf-fields.log)" -eq 2
 	@grep -aF "File DEMO/ITEMS: 3 field(s), RCDLEN(20)" $(BUILD)/qemu-pf-fields.log
 	@grep -aE "^  ITEM        A     6       1     yes.?$$" $(BUILD)/qemu-pf-fields.log
 	@grep -aE "^  QTY         S     4       7     .?$$" $(BUILD)/qemu-pf-fields.log
@@ -1702,10 +1704,10 @@ check-save-restore: $(TARGET) $(USER_SAMPLE)
 	@grep -aE "^  1     alice     \|.?$$" $(BUILD)/qemu-savf-1.log
 	@test "$$(grep -acE '^hello.?$$' $(BUILD)/qemu-savf-1.log)" -eq 2
 	@grep -aE "^  COPY.?$$" $(BUILD)/qemu-savf-1.log
-	@grep -aF "Library not found, or not yours." $(BUILD)/qemu-savf-1.log
+	@grep -aF "Library not found, or not yours: NONE." $(BUILD)/qemu-savf-1.log
 	@grep -aF "Not a save file, or the save file is damaged." $(BUILD)/qemu-savf-1.log
 	@grep -aF "Save file not found." $(BUILD)/qemu-savf-1.log
-	@grep -aF "Usage: SAVLIB LIB(lib) SAVF(lib/name)" $(BUILD)/qemu-savf-1.log
+	@grep -aF "Usage: SAVLIB LIB(lib ...) SAVF(lib/name)" $(BUILD)/qemu-savf-1.log
 	@# Multi-part save files (2026-12-06): the 18 KB library takes 2 parts.
 	@grep -aE "^3 object\(s\) saved, 1[89][0-9]{3} bytes in 2 parts\..?$$" $(BUILD)/qemu-savf-1.log
 	@grep -aF "Save file BKUP/BIGSAV: library BIG2, 3 object(s), in 2 parts" $(BUILD)/qemu-savf-1.log
@@ -1721,7 +1723,7 @@ check-save-restore: $(TARGET) $(USER_SAMPLE)
 		--timeout 120 --choices '2,guestpw1,guestpw1,RSTLIB SAVF(BKUP/DEMOSAV),SAVLIB LIB(DEMO) SAVF(BKUP/G),RSTLIB SAVF(BKUP/DEMOSAV) RSTLIB(DEMO),SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-savf-test.img) -kernel $(TARGET)
 	@test "$$(grep -acF 'Save file read failed or access denied.' $(BUILD)/qemu-savf-2.log)" -eq 2
-	@grep -aF "Library not found, or not yours." $(BUILD)/qemu-savf-2.log
+	@grep -aF "Library not found, or not yours: DEMO." $(BUILD)/qemu-savf-2.log
 
 .PHONY: check-message-id
 check-message-id: $(TARGET) $(USER_SAMPLE)
@@ -1803,7 +1805,7 @@ check-dates: $(TARGET) $(USER_SAMPLE)
 		--timeout 150 --choices '1,learnme,learnme,CRTLIB DEMO,CRTPF DEMO/ORD FIELDS(ITEM:A4 DUE:L) KEYFLD(ITEM),CRTPF DEMO/BAD FIELDS(ITEM:A4 DUE:L8),DSPFFD DEMO/ORD,ADDRCD DEMO/ORD VALUES(BOLT 2026-12-31),ADDRCD DEMO/ORD VALUES(NUT 2026-02-30),ADDRCD DEMO/ORD VALUES(PIN 2024-02-29),ADDRCD DEMO/ORD VALUES(WASH *current),ADDRCD DEMO/ORD CLIP2026-1-1,DSPPFM DEMO/ORD,CRTOBJ DEMO/DT DCL VAR(&D) LEN(10);DCL VAR(&N) TYPE(*DEC) LEN(7),ADDLINE DEMO/DT RTVRCD FILE(DEMO/ORD) KEY(BOLT) FIELD(DUE) VAR(&D),ADDLINE DEMO/DT CHGVAR VAR(&N) VALUE(%DAYS(2026-12-06 &D));SNDMSG left=&N,ADDLINE DEMO/DT SNDMSG next=%ADDDAYS(&D 1);SNDMSG back=%adddays(2024-03-01 -1),ADDLINE DEMO/DT SNDMSG span=%DAYS(0001-01-01 9999-12-31);SNDMSG past=%DAYS(&D 2026-01-01),ADDLINE DEMO/DT SNDMSG bad=%DAYS(2026-02-30 &D);SNDMSG bad-never,SBMJOB SCRIPT DEMO/DT,RUNJOB,CRTPF DEMO/TM FIELDS(ITEM:A4 AT:T) KEYFLD(ITEM),DSPFFD DEMO/TM,ADDRCD DEMO/TM VALUES(BOLT 23:59:59),ADDRCD DEMO/TM VALUES(LATE 24:00:00),ADDRCD DEMO/TM VALUES(NOW *CURRENT),DSPPFM DEMO/TM,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-dates-test.img) -kernel $(TARGET)
 	@grep -aE "^  DUE +L +10 +5 *.?$$" $(BUILD)/qemu-dates.log
-	@grep -aF "Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...)" $(BUILD)/qemu-dates.log
+	@grep -aF "Usage: CRTPF library/file FIELDS(name:An|Sn|Sn.p|L|T|Z ...)" $(BUILD)/qemu-dates.log
 	@# Time fields (2026-12-06).
 	@grep -aE "^  AT +T +8 +5 *.?$$" $(BUILD)/qemu-dates.log
 	@grep -aF "Field AT must be a time: HH:MM:SS." $(BUILD)/qemu-dates.log
@@ -1833,7 +1835,7 @@ check-timestamps: $(TARGET) $(USER_SAMPLE)
 		--timeout 150 --choices '1,learnme,learnme,CRTLIB DEMO,CRTPF DEMO/EV FIELDS(ID:S4 AT:Z NOTE:A10) KEYFLD(ID),CRTPF DEMO/BAD FIELDS(ID:S4 AT:Z8),DSPFFD DEMO/EV,ADDRCD DEMO/EV VALUES(1 2026-12-06-10.30.00 start),ADDRCD DEMO/EV VALUES(2 *CURRENT now),ADDRCD DEMO/EV VALUES(3 2026-12-06-10.61.00 badtime),ADDRCD DEMO/EV VALUES(4 2026-12-06 short),DSPPFM DEMO/EV,CRTOBJ DEMO/TS DCL VAR(&T) LEN(19);DCL VAR(&N) TYPE(*DEC) LEN(9);DCL VAR(&S) LEN(19),ADDLINE DEMO/TS RTVRCD FILE(DEMO/EV) KEY(0001) FIELD(AT) VAR(&S),ADDLINE DEMO/TS CHGVAR VAR(&T) VALUE(%ADDSECS(2026-12-31-23.59.30 45));SNDMSG t=&T,ADDLINE DEMO/TS CHGVAR VAR(&N) VALUE(%SECS(&S &T));SNDMSG n=&N,ADDLINE DEMO/TS SNDMSG back=%addsecs(&S -37800);SNDMSG neg=%SECS(&T &S),ADDLINE DEMO/TS SNDMSG bad=%SECS(2026-12-06 &T);SNDMSG bad-never,SBMJOB SCRIPT DEMO/TS,RUNJOB,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-timestamps-test.img) -kernel $(TARGET)
 	@grep -aE "^  AT +Z +19 +5 *.?$$" $(BUILD)/qemu-timestamps.log
-	@grep -aF "Usage: CRTPF library/file FIELDS(name:An|Sn|L|T|Z ...)" $(BUILD)/qemu-timestamps.log
+	@grep -aF "Usage: CRTPF library/file FIELDS(name:An|Sn|Sn.p|L|T|Z ...)" $(BUILD)/qemu-timestamps.log
 	@test "$$(grep -acF 'Field AT must be a timestamp: YYYY-MM-DD-HH.MM.SS.' $(BUILD)/qemu-timestamps.log)" -eq 2
 	@grep -aE "^  [0-9]+ +00012026-12-06-10\.30\.00start" $(BUILD)/qemu-timestamps.log
 	@grep -aE "^  [0-9]+ +000220[2-9][0-9]-[01][0-9]-[0-3][0-9]-[0-2][0-9]\.[0-5][0-9]\.[0-5][0-9]now" $(BUILD)/qemu-timestamps.log
@@ -1923,7 +1925,7 @@ check-large-file: $(TARGET) $(USER_SAMPLE)
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-large-test.img) -kernel $(TARGET)
 	@test "$$(grep -acE '^filled[1-4].?$$' $(BUILD)/qemu-large-1.log)" -eq 4
 	@test "$$(grep -acE '^Job [1-4] exit status: 0x00000000' $(BUILD)/qemu-large-1.log)" -eq 4
-	@grep -aE "^File BIGF/ITEMS: RCDLEN\(124\) KEYLEN\(4\), 300 records, 0 deleted, room for 223 more\..?$$" $(BUILD)/qemu-large-1.log
+	@grep -aE "^File BIGF/ITEMS: RCDLEN\(124\) KEYLEN\(4\), 300 records, 0 deleted, room for 748 more\..?$$" $(BUILD)/qemu-large-1.log
 	@grep -aE "^  300   0300row 300 of the big file" $(BUILD)/qemu-large-1.log
 	@# Queued disk I/O (2026-12-06): 16 KiB value batches go out as 4
 	@# commands in flight at once, and some answers overtake earlier ones.
@@ -2013,7 +2015,7 @@ check-screens-block: $(TARGET) $(USER_SAMPLE)
 	@grep -aF "Value must be a whole number (digits, optional -)." $(BUILD)/qemu-screens-block.log
 	@grep -aE "^got=xyz/34/ENTER.?$$" $(BUILD)/qemu-screens-block.log
 	@grep -aE "^second=xyz/34/F3.?$$" $(BUILD)/qemu-screens-block.log
-	@grep -aF "is not SFL row rows lib/file (rows 1-23, row + rows at most 24, one list)." $(BUILD)/qemu-screens-block.log
+	@grep -aF "is not SFL row rows lib/file [SELECT opt key] (rows 1-23, row + rows at most 24, one list," $(BUILD)/qemu-screens-block.log
 	@grep -aF "then HI, RI or UL)." $(BUILD)/qemu-screens-block.log
 	@! grep -aE "^bad[sa]-never" $(BUILD)/qemu-screens-block.log
 	@grep -aF "Job 1 exit status: 0x00000000" $(BUILD)/qemu-screens-block.log
@@ -2083,7 +2085,7 @@ check-sql: $(TARGET) $(USER_SAMPLE)
 		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:23 \
 		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-sql-test.img) -kernel $(TARGET)
 	@tr -d '\r' < $(BUILD)/qemu-sql.log > $(BUILD)/qemu-sql.log.txt
-	@grep -aF "File created; room for 1678 records." $(BUILD)/qemu-sql.log.txt
+	@grep -aF "File created; room for 3358 records." $(BUILD)/qemu-sql.log.txt
 	@grep -aF "3 rows inserted." $(BUILD)/qemu-sql.log.txt
 	@grep -aE "^        4  it's                0  2026-12-04$$" $(BUILD)/qemu-sql.log.txt
 	@grep -aE "^bread             250$$" $(BUILD)/qemu-sql.log.txt
@@ -2722,6 +2724,291 @@ check-cobol-screen: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
 	grep -aF "Boot halted by selection" $$S; \
 	echo "COBOL screen OK"
 
+# Lists to pick from (2026-12-10): SFL ... SELECT opt key in a display file
+# gives each list row an option field; languages/rpg/examples/pick.rpgle
+# shows DEMO/PARTS with EXFMT over 5250 and shows the part picked with 5.
+.PHONY: check-pick-list
+check-pick-list: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-pick-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(RPG_FILES)) --file pick.rpgle=$(RPG_DIR)/examples/pick.rpgle
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/tn5250_check.py --log $(BUILD)/qemu-5250pick.log --serial-log $(BUILD)/qemu-5250pick-serial.log --port $$PORT \
+		--timeout 600 --choices '1|learnme|learnme|<F3>|CRTLIB DEMO|CRTPF DEMO/PARTS FIELDS(PART:A6 QTY:S4) KEYFLD(PART)|CRTOBJ DEMO/PICKSCR TEXT 1 2 '\''Parts'\'' HI;TEXT 2 2 '\''5=Show   F3=Exit'\''|ADDLINE DEMO/PICKSCR SFL 4 6 DEMO/PARTS SELECT OPT PARTKEY|ADDLINE DEMO/PICKSCR OUT MSG 12 2 A32|CRTBNDRPG PGM(PICK) SRCSTMF(pick.rpgle)|CALL PICK|<TAB>5|9|<F3>|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:5250 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pick-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-5250pick.log; S=$(BUILD)/qemu-5250pick-serial.log; \
+	grep -aF "fields [(4, 2, 1, 36), (5, 2, 1, 36), (6, 2, 1, 36)" $$L; \
+	grep -aE "^ +NUT +0300" $$L; \
+	grep -aF "Type 5 next to a part." $$L; \
+	grep -aF "NUT: 300 in stock" $$L; \
+	grep -aF "Option 9 is not valid here." $$L; \
+	grep -aF "DSPLY  Last message: Option 9 is not valid here." $$S; \
+	grep -aF "Boot halted by selection" $$S; \
+	echo "Pick list OK"
+
+# The same list with SELECT on the serial console (ANSI, MODE(*BLOCK)): Tab
+# moves to the second row's option field, 5 and Enter pick record 2; without
+# MODE(*BLOCK) the console refuses the list.
+.PHONY: check-pick-console
+check-pick-console: $(TARGET) $(USER_SAMPLE)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-pickcon-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-pickcon.log --separator '|' \
+		--timeout 150 --choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/IT FIELDS(N:S2 NAME:A10) KEYFLD(N)|ADDRCD DEMO/IT VALUES(1 alpha)|ADDRCD DEMO/IT VALUES(2 beta)|ADDRCD DEMO/IT VALUES(3 gamma)|CRTOBJ DEMO/PF TEXT 1 2 Pick;SFL 3 4 DEMO/IT SELECT O K|CRTOBJ DEMO/PS DCL VAR(&O) LEN(1);DCL VAR(&K) LEN(10)|ADDLINE DEMO/PS SNDRCVF DSPF(DEMO/PF) MODE(*BLOCK);SNDMSG pick=&O/&K|ADDLINE DEMO/PS SNDRCVF DSPF(DEMO/PF);SNDMSG line-never|SBMJOB SCRIPT DEMO/PS|RUNJOB *ALL|<TAB>|5|SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-pickcon-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-pickcon.log; \
+	grep -aF "$$(printf '\033[4;2H\033[4m_\033[0m\033[4;4H02beta')" $$L; \
+	grep -aE "^pick=5/02.?$$" $$L; \
+	grep -aF "A list with SELECT needs MODE(*BLOCK) on this console." $$L; \
+	! grep -aE "^line-never" $$L; \
+	grep -aF "Job 1 exit status: 0x00000004" $$L; \
+	echo "Pick list on the console OK"
+
+# Compiles in batch (2026-12-10): a script holds CRTBNDRPG and CALL of the
+# new program; SBMJOB SCRIPT queues it and RUNJOB runs it as a job, with its
+# completion message. A second script compiles a bad source and fails.
+.PHONY: check-batch-compile
+check-batch-compile: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-batchc-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(RPG_FILES)) --file hello.rpgle=$(RPG_DIR)/examples/hello.rpgle \
+		--file bad.rpgle=$(RPG_DIR)/tests/type_mismatch.rpgle
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-batchc.log --timeout 900 --separator '|' \
+		--choices '1|learnme|learnme|CRTLIB DEMO|CRTOBJ DEMO/BUILD CRTBNDRPG PGM(HELLO) SRCSTMF(hello.rpgle);CALL HELLO|CRTOBJ DEMO/BAD CRTBNDRPG PGM(BAD) SRCSTMF(bad.rpgle);SNDMSG bad-never|SBMJOB SCRIPT DEMO/BUILD|SBMJOB SCRIPT DEMO/BAD|RUNJOB *ALL|DSPMSG|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-batchc-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-batchc.log; \
+	grep -aF "Compiling hello.rpgle into program HELLO, step 1 of 2" $$L; \
+	grep -aF "Step 2 of 2: occ compiles HELLO.c into HELLO.PGM." $$L; \
+	grep -aF "Compile step finished." $$L; \
+	grep -aF "DSPLY  Hello from RPG on Open400i" $$L; \
+	grep -aF "RPG compile failed in rpgc: see its messages above." $$L; \
+	! grep -aE "^bad-never" $$L; \
+	grep -aF "Job 1 (DEMO/BUILD) completed, exit status 0x00000000." $$L; \
+	grep -aE "Job 2 \(DEMO/BAD\) completed, exit status 0x0000000[1-9]" $$L; \
+	echo "Batch compile OK"
+
+# COBOL debugging (2026-12-10): CRTBNDCBL ... DEBUG(*YES) compiles with
+# cobc's run-time checks; dbgtest.cob reads past its table and stops with
+# the source line and the item.
+.PHONY: check-cobol-debug
+check-cobol-debug: $(TARGET) $(BUILD)/occ.elf $(COBOL_FILES)
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-cobdbg-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(COBOL_FILES)) --file dbgtest.cob=$(COBOL_EXAMPLES)/dbgtest.cob
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-cobdbg.log --timeout 900 --separator '|' \
+		--choices '1|learnme|learnme|CRTBNDCBL PGM(DBGTEST) SRCSTMF(dbgtest.cob) DEBUG(*YES)|CALL DBGTEST|CRTBNDCBL PGM(X) SRCSTMF(dbgtest.cob) DEBUG(maybe)|0' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-cobdbg-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-cobdbg.log; \
+	grep -aF "libcob: dbgtest.cob:17: error: subscript of 'WS-PRICE' out of bounds: 4" $$L; \
+	grep -aF 'Last statement of "DBGTEST" was ADD at line 17 of dbgtest.cob' $$L; \
+	grep -aF "Job 3 exit status: 0x00000001" $$L; \
+	grep -aF "DEBUG takes *YES or *NO." $$L; \
+	echo "COBOL debug OK"
+
+.PHONY: check-decimal-fields
+check-decimal-fields: $(TARGET) $(BUILD)/occ.elf $(RPG_FILES)
+	@# Decimal places in record fields (2026-12-10): CRTPF FIELDS(PRICE:S7.2),
+	@# ADDRCD/CHGRCD VALUES(12.5), DSPFFD and RTVRCD FIELD() with the point;
+	@# SQL DECIMAL(p,s): INSERT, UPDATE arithmetic, WHERE, SELECT, SUM/AVG.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-decfld-test.img --program OCC=$(BUILD)/occ.elf \
+		$$(sed 's/^/--file /' $(RPG_FILES)) --file prices.rpgle=$(RPG_DIR)/examples/prices.rpgle
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-decfld.log --separator '|' \
+		--timeout 400 --choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/PR FIELDS(ID:S4 PRICE:S7.2 RATE:S3.3) KEYFLD(ID)|CRTPF DEMO/BAD FIELDS(ID:S4 X:S2.3)|CRTPF DEMO/BAD FIELDS(ID:A4 X:A5.1)|DSPFFD DEMO/PR|ADDRCD DEMO/PR VALUES(1 12.5 .25)|ADDRCD DEMO/PR VALUES(2 -3 0.007)|ADDRCD DEMO/PR VALUES(3 1.234 0)|ADDRCD DEMO/PR VALUES(4 123456.7 0)|DSPPFM DEMO/PR|CRTOBJ DEMO/RD DCL VAR(&P) LEN(12)|ADDLINE DEMO/RD RTVRCD FILE(DEMO/PR) KEY(0001) FIELD(PRICE) VAR(&P);SNDMSG p1=&P|ADDLINE DEMO/RD RTVRCD FILE(DEMO/PR) KEY(0002) FIELD(PRICE) VAR(&P);SNDMSG p2=&P|ADDLINE DEMO/RD RTVRCD FILE(DEMO/PR) KEY(0002) FIELD(RATE) VAR(&P);SNDMSG r2=&P|SBMJOB SCRIPT DEMO/RD|RUNJOB|SQL CREATE TABLE DEMO/ITEMS (ID INT PRIMARY KEY, PRICE DECIMAL(7,2), W NUMERIC(3,3))|SQL INSERT INTO DEMO/ITEMS VALUES (1, 12.5, 0.25)|SQL INSERT INTO DEMO/ITEMS VALUES (2, -0.07, 0)|SQL INSERT INTO DEMO/ITEMS VALUES (3, 1.234, 0)|SQL UPDATE DEMO/ITEMS SET PRICE = PRICE * 1.1 WHERE ID = 1|SQL UPDATE DEMO/ITEMS SET W = W + 0.5 WHERE PRICE < 0|SQL SELECT * FROM DEMO/ITEMS WHERE PRICE > 1.5 OR W >= 0.5|SQL SELECT * FROM DEMO/ITEMS WHERE W > .5|SQL SELECT * FROM DEMO/ITEMS WHERE PRICE <> 13.75|SQL SELECT SUM(PRICE), AVG(PRICE), MIN(W) FROM DEMO/ITEMS|SQL CREATE TABLE DEMO/BADT (A DECIMAL(3,4))|CRTPF DEMO/PRICES FIELDS(ITEM:A4 PRICE:S7.2 RATE:S3.3) KEYFLD(ITEM)|CRTBNDRPG PGM(PRICES) SRCSTMF(prices.rpgle)|CALL PRICES|SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-decfld-test.img) -kernel $(TARGET)
+	@grep -aE "^  PRICE +S +7 +5 +2 decimal place" $(BUILD)/qemu-decfld.log
+	@test "$$(grep -acF 'Usage: CRTPF library/file FIELDS(name:An|Sn|Sn.p|L|T|Z ...)' $(BUILD)/qemu-decfld.log)" -eq 2
+	@grep -aE "^  [0-9]+ +00010001250250" $(BUILD)/qemu-decfld.log
+	@grep -aE "^  [0-9]+ +0002-000300007" $(BUILD)/qemu-decfld.log
+	@grep -aF "Value for PRICE has more decimal places than the field." $(BUILD)/qemu-decfld.log
+	@grep -aF "Value for PRICE does not fit in 7" $(BUILD)/qemu-decfld.log
+	@! grep -aE "^  [0-9]+ +000[34]" $(BUILD)/qemu-decfld.log
+	@grep -aE "^p1=12\.50.?$$" $(BUILD)/qemu-decfld.log
+	@grep -aE "^p2=-3\.00.?$$" $(BUILD)/qemu-decfld.log
+	@grep -aE "^r2=0\.007.?$$" $(BUILD)/qemu-decfld.log
+	@grep -aF "Value has more decimal places than column PRICE." $(BUILD)/qemu-decfld.log
+	@grep -aF "SQL statement has a character it does not use." $(BUILD)/qemu-decfld.log
+	@grep -aE "^ID +PRICE +W *.?$$" $(BUILD)/qemu-decfld.log
+	@test "$$(grep -acE '^ +1 +13\.75 +0\.250 *.?$$' $(BUILD)/qemu-decfld.log)" -eq 1
+	@test "$$(grep -acE '^ +2 +-0\.07 +0\.500 *.?$$' $(BUILD)/qemu-decfld.log)" -eq 2
+	@grep -aF "2 rows selected." $(BUILD)/qemu-decfld.log
+	@grep -aE "^13\.68 +6\.8400 +0\.250 *.?$$" $(BUILD)/qemu-decfld.log
+	@grep -aF "DECIMAL scale is at most its precision." $(BUILD)/qemu-decfld.log
+	@grep -aE "^DSPLY  BOLT 13\.75 rate 0\.075.?$$" $(BUILD)/qemu-decfld.log
+	@grep -aE "^DSPLY  Total with rate: 14\.82.?$$" $(BUILD)/qemu-decfld.log
+	@echo "Decimal fields OK"
+
+.PHONY: check-record-locks
+check-record-locks: $(TARGET) $(USER_SAMPLE)
+	@# Record locks (2026-12-10): RTVRCD ... LOCK(*YES) holds a record for a
+	@# job; another job's CHGRCD waits for it, RTVRCD LOCK WAIT(1) and SQL
+	@# UPDATE/DELETE are refused (OPN0016); RLSRCD and the job's end free it.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-rcdlck-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-rcdlck.log --separator '|' \
+		--timeout 200 --choices '1|learnme|learnme|CRTLIB DEMO|CRTPF DEMO/ACCT FIELDS(ID:S4 BAL:S7) KEYFLD(ID)|ADDRCD DEMO/ACCT VALUES(1 100)|ADDRCD DEMO/ACCT VALUES(2 200)|ADDRCD DEMO/ACCT VALUES(3 300)|CRTOBJ DEMO/LCKA DCL VAR(&B) TYPE(*DEC) LEN(7);RTVRCD FILE(DEMO/ACCT) KEY(0001) FIELD(BAL) VAR(&B) LOCK(*YES);SNDMSG a-locked=&B|ADDLINE DEMO/LCKA DLYJOB DLY(3);CHGVAR VAR(&B) VALUE(&B + 10);CHGRCD DEMO/ACCT 1 VALUES(1 &B);SNDMSG a-changed=&B|CRTOBJ DEMO/LCKB DCL VAR(&B) TYPE(*DEC) LEN(7);DLYJOB DLY(1)|ADDLINE DEMO/LCKB RTVRCD FILE(DEMO/ACCT) KEY(0001) FIELD(BAL) VAR(&B) LOCK(*YES) WAIT(1)|ADDLINE DEMO/LCKB MONMSG MSGID(OPN0016) EXEC(SNDMSG b-wait-failed)|ADDLINE DEMO/LCKB SQL UPDATE DEMO/ACCT SET BAL = BAL + 1|ADDLINE DEMO/LCKB MONMSG MSGID(OPN0016) EXEC(SNDMSG b-sql-refused)|ADDLINE DEMO/LCKB RTVRCD FILE(DEMO/ACCT) KEY(0001) FIELD(BAL) VAR(&B) LOCK(*YES);SNDMSG b-locked=&B|ADDLINE DEMO/LCKB CHGVAR VAR(&B) VALUE(&B * 2);CHGRCD DEMO/ACCT 1 VALUES(1 &B);SNDMSG b-changed=&B|SBMJOB SCRIPT DEMO/LCKA|SBMJOB SCRIPT DEMO/LCKB|RUNJOB *ALL MAXACT(2)|CRTOBJ DEMO/LCKC DCL VAR(&R) LEN(20);RTVRCD FILE(DEMO/ACCT) KEY(0002) VAR(&R) LOCK(*YES);RLSRCD FILE(DEMO/ACCT)|ADDLINE DEMO/LCKC RTVRCD FILE(DEMO/ACCT) KEY(0003) VAR(&R) LOCK(*YES);DLYJOB DLY(3);SNDMSG c-end|CRTOBJ DEMO/LCKD DLYJOB DLY(1);SQL UPDATE DEMO/ACCT SET BAL = 222 WHERE ID = 2|ADDLINE DEMO/LCKD SQL DELETE FROM DEMO/ACCT WHERE ID = 3|ADDLINE DEMO/LCKD MONMSG MSGID(OPN0016) EXEC(SNDMSG d-del-refused)|ADDLINE DEMO/LCKD CLRPFM DEMO/ACCT|ADDLINE DEMO/LCKD MONMSG MSGID(OPN0016) EXEC(SNDMSG d-clr-refused)|SBMJOB SCRIPT DEMO/LCKC|SBMJOB SCRIPT DEMO/LCKD|RUNJOB *ALL MAXACT(2)|SQL DELETE FROM DEMO/ACCT WHERE ID = 3|DSPPFM DEMO/ACCT|DSPMSGD|SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-rcdlck-test.img) -kernel $(TARGET)
+	@L=$(BUILD)/qemu-rcdlck.log; set -e; \
+	python3 -c 'import sys; t=open(sys.argv[1],errors="replace").read(); i=lambda w: t.index("\n"+w); ok=i("a-locked=100")<i("b-wait-failed")<i("b-sql-refused")<i("a-changed=110")<i("b-locked=110")<i("b-changed=220"); print("order ok" if ok else "order wrong"); sys.exit(0 if ok else 1)' $$L; \
+	grep -aF "Record 1 of DEMO/ACCT is locked by job 1." $$L; \
+	grep -aF "A row is locked by another job (RTVRCD ... LOCK(*YES))." $$L; \
+	grep -aE "^d-del-refused.?$$" $$L; \
+	grep -aE "^d-clr-refused.?$$" $$L; \
+	grep -aE "^  [0-9]+ +00010000220" $$L; \
+	grep -aE "^  [0-9]+ +00020000222" $$L; \
+	grep -aF "1 row deleted." $$L; \
+	! grep -aE "^  [0-9]+ +0003" $$L; \
+	grep -aF "  OPN0016  20   record locked by another job" $$L; \
+	test "$$(grep -acE '^Job [1-4] exit status: 0x00000000' $$L)" -eq 4; \
+	echo "Record locks OK"
+
+.PHONY: check-larger-file
+check-larger-file: $(TARGET) $(USER_SAMPLE)
+	@# Objects up to 128 KiB (2026-12-10): a record file of 900 125-byte
+	@# records (about 113 KB) filled by one SQL transaction in a job, kept in
+	@# 7 hidden parts, read back after a restart, saved and restored.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-larger-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-larger-1.log --separator '|' \
+		--timeout 400 --choices '1|learnme|learnme|CRTLIB BIGG|CRTPF BIGG/ROWS FIELDS(K:S5 TXT:A120) KEYFLD(K)|CRTOBJ BIGG/PART DCL VAR(&K) TYPE(*DEC) LEN(5);DCL VAR(&S) TYPE(*DEC) LEN(5);DCL VAR(&E) TYPE(*DEC) LEN(5)|ADDLINE BIGG/PART CHGVAR VAR(&S) VALUE(&P1 * 75);CHGVAR VAR(&E) VALUE(&S + 75);CHGVAR VAR(&S) VALUE(&S + 1);DOFOR VAR(&K) FROM(&S) TO(&E)|ADDLINE BIGG/PART SQL INSERT INTO BIGG/ROWS VALUES (&K, '\''row &K of the larger file'\'');ENDDO|CRTOBJ BIGG/FILL DCL VAR(&B) TYPE(*DEC) LEN(5);SQL BEGIN;DOFOR VAR(&B) FROM(0) TO(11)|ADDLINE BIGG/FILL CALL SCRIPT BIGG/PART PARM(&B);ENDDO;SQL COMMIT;SNDMSG filled|SBMJOB SCRIPT BIGG/FILL|RUNJOB|SQL SELECT COUNT(*), MAX(K) FROM BIGG/ROWS|WRKOBJ|SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-larger-test.img) -kernel $(TARGET)
+	@grep -aE "^filled.?$$" $(BUILD)/qemu-larger-1.log
+	@grep -aF "Job 1 exit status: 0x00000000" $(BUILD)/qemu-larger-1.log
+	@grep -aE "^900 +900 *.?$$" $(BUILD)/qemu-larger-1.log
+	@grep -aE "^  BIGG/ROWS +STUDENT +113[0-9]{3}.?$$" $(BUILD)/qemu-larger-1.log
+	@! grep -aF "ROWS#" $(BUILD)/qemu-larger-1.log
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-larger-2.log --separator '|' \
+		--timeout 400 --choices '1|learnme|CRTOBJ BIGG/LOOK DCL VAR(&T) LEN(32)|ADDLINE BIGG/LOOK RTVRCD FILE(BIGG/ROWS) KEY(00850) FIELD(TXT) VAR(&T);SNDMSG got=&T|SBMJOB SCRIPT BIGG/LOOK|RUNJOB|DSPPFM BIGG/ROWS|CRTLIB BKUP|SAVLIB LIB(BIGG) SAVF(BKUP/BIGGSAV)|RSTLIB SAVF(BKUP/BIGGSAV) RSTLIB(COPY)|SQL SELECT COUNT(*) FROM COPY/ROWS WHERE TXT LIKE '\''%larger%'\''|SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-larger-test.img) -kernel $(TARGET)
+	@grep -aE "^got=row 850 of the larger file.?$$" $(BUILD)/qemu-larger-2.log
+	@grep -aE "^File BIGG/ROWS: RCDLEN\(125\) KEYLEN\(5\), 900 records, 0 deleted, room for 139 more\..?$$" $(BUILD)/qemu-larger-2.log
+	@grep -aE "^  900   00900row 900 of the larger file" $(BUILD)/qemu-larger-2.log
+	@grep -aE "object\(s\) saved, [0-9]+ bytes in [78] parts\..?$$" $(BUILD)/qemu-larger-2.log
+	@grep -aE "^900 *.?$$" $(BUILD)/qemu-larger-2.log
+	@echo "Larger file OK"
+
+.PHONY: check-sql-service
+check-sql-service: $(TARGET) $(USER_SAMPLE)
+	@# SQL service (2026-12-10): TCP port 4400 takes 3 clients at once, each
+	@# signed on with its own SQL session and transaction, answered while the
+	@# console waits at its command line; a 4th connection is turned away.
+	@# While a command runs (2026-12-11, an 8 s DLYJOB under RUNJOB) client G
+	@# signs on and its statement waits with a notice, then runs.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-sqlsvc-test.img --program sample=$(USER_SAMPLE)
+	@rm -f $(BUILD)/qemu-sqlbusy.out
+	@PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	python3 tools/qemu_console_check.py --log $(BUILD)/qemu-sqlsvc.log --separator '|' --timeout 200 \
+		--host-step "5:python3 tools/sql_service_check.py --port $$PORT 'A>STUDENT|A>learnme|B>STUDENT|B>learnme|A>BEGIN|A>INSERT INTO DEMO/T VALUES (1, 10)|B>SELECT * FROM DEMO/T|A>COMMIT|B>SELECT * FROM DEMO/T|B>BEGIN|B>INSERT INTO DEMO/T VALUES (2, 20)|B!close|=1|C>STUDENT|C>wrong|C!close|=3.5|D>STUDENT|D>learnme|E?open|F?open|A>SELEC oops|A>SELECT COUNT(*) FROM DEMO/T|A>QUIT'" \
+		--host-step "8:sh -c 'python3 tools/sql_service_check.py --port $$PORT --timeout 30 \"=2|G>STUDENT|G>learnme|G>INSERT INTO DEMO/T VALUES (7, 70)|G>SELECT COUNT(*) FROM DEMO/T|G>QUIT\" > $(BUILD)/qemu-sqlbusy.out 2>&1; echo busy client exit \$$? >> $(BUILD)/qemu-sqlbusy.out' > /dev/null 2>&1 < /dev/null &" \
+		--host-step "9:for i in \$$(seq 80); do grep -q 'busy client exit' $(BUILD)/qemu-sqlbusy.out 2>/dev/null && break; sleep 0.5; done; cat $(BUILD)/qemu-sqlbusy.out" \
+		--choices '1|learnme|learnme|CRTLIB DEMO|SQL CREATE TABLE DEMO/T (ID INT PRIMARY KEY, QTY INT)|SQL SELECT * FROM DEMO/T|CRTOBJ DEMO/DL SNDMSG busy-start;DLYJOB DLY(8);SNDMSG busy-end|SBMJOB SCRIPT DEMO/DL|RUNJOB|NETSTAT|DSPSYSSTS|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:4400 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-sqlsvc-test.img) -kernel $(TARGET)
+	@L=$(BUILD)/qemu-sqlsvc.log; set -e; \
+	grep -aF "host step exit status: 0" $$L; \
+	grep -aF "A< Signed on as STUDENT. One SQL statement per line; QUIT ends." $$L; \
+	grep -aF "B< Another job has an SQL transaction open; try again later." $$L; \
+	grep -aF "B< FAILED OPN0022." $$L; \
+	python3 -c 'import sys; t=open(sys.argv[1],errors="replace").read(); i=t.index("A< Transaction committed"); import re; ok=re.search(r"B< +1 +10\n", t[i:]) is not None; print("commit seen by B" if ok else "B did not see the commit"); sys.exit(0 if ok else 1)' $$L; \
+	grep -aF "C< Sign-on failed." $$L; \
+	grep -aF "D< Signed on as STUDENT." $$L; \
+	grep -aF "E: accepted" $$L; \
+	grep -aF "F: refused" $$L; \
+	grep -aF "A< SQL statement" $$L; \
+	grep -aE "^A< 1 *.?$$" $$L; \
+	grep -aF "A< Bye." $$L; \
+	test "$$(grep -acE '^ +2 +20' $$L)" -eq 0; \
+	grep -aE "SQL service \(TCP port 4400\)" $$L; \
+	grep -aE "^  SQL service: [0-3] of 3 connections open, [0-3] signed on, 1 statement\(s\) waited for a command" $$L; \
+	grep -aF "G< Signed on as STUDENT." $$L; \
+	grep -aF "busy client exit 0" $$L; \
+	python3 -c 'import sys; t=open(sys.argv[1],errors="replace").read(); w=t.index("G< Waiting: the system is running a command"); ok=t.index("G< OK.", w) > w and "G< 2" in t[w:]; print("waited, then ran" if ok else "busy statement not run"); sys.exit(0 if ok else 1)' $$L; \
+	grep -aE "^  Idle sleeps: [1-9][0-9]*, device interrupts: [1-9][0-9]* \(from 1 device\(s\)\)" $$L; \
+	echo "SQL service OK"
+
+.PHONY: check-message-file
+check-message-file: $(TARGET) $(USER_SAMPLE)
+	@# Message files (2026-12-11): CRTMSGF, ADDMSGD, RMVMSGD, DSPMSGD MSGF(),
+	@# and in scripts SNDUSRMSG MSGID() MSGF() MSGDTA() and RTVMSG.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-msgf-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-msgf.log --separator '|' \
+		--timeout 200 --choices '1|learnme|learnme|CRTLIB DEMO|CRTMSGF DEMO/MSGS|CRTMSGF DEMO/MSGS|ADDMSGD MSGID(usr0001) MSGF(DEMO/MSGS) MSG('\''Order &1 for &2 is late'\'') SEV(30)|ADDMSGD MSGID(USR0002) MSGF(DEMO/MSGS) MSG('\''Ship it?'\'')|ADDMSGD MSGID(USR0001) MSGF(DEMO/MSGS) MSG(again)|ADDMSGD MSGID(USR0002) MSGF(DEMO/MSGS) MSG('\''Ship order &1?'\'') SEV(40) CHG(*YES)|ADDMSGD MSGID(US1) MSGF(DEMO/MSGS) MSG(x)|DSPMSGD MSGF(DEMO/MSGS)|DSPMSGD MSGF(DEMO/MSGS) MSGID(USR0002)|DSPMSGD MSGF(DEMO/NONE)|CRTOBJ DEMO/MS DCL VAR(&R) LEN(1);DCL VAR(&T) LEN(32);DCL VAR(&S) TYPE(*DEC) LEN(2)|ADDLINE DEMO/MS SNDUSRMSG MSGID(USR0001) MSGF(DEMO/MSGS) MSGDTA(42 ACME)|ADDLINE DEMO/MS SNDUSRMSG MSGID(USR0002) MSGF(DEMO/MSGS) MSGDTA(42) VALUES(Y N) MSGRPY(&R)|ADDLINE DEMO/MS RTVMSG MSGID(USR0001) MSGF(DEMO/MSGS) MSGDTA(7 BOB) MSG(&T) SEV(&S)|ADDLINE DEMO/MS SNDUSRMSG MSG('\''t=&T/&S r=&R'\'')|ADDLINE DEMO/MS SNDUSRMSG MSGID(USR0009) MSGF(DEMO/MSGS);MONMSG MSGID(OPN0061)|ADDLINE DEMO/MS SNDUSRMSG MSG(done)|SBMJOB SCRIPT DEMO/MS|RUNJOB|y|RMVMSGD MSGID(USR0002) MSGF(DEMO/MSGS)|RMVMSGD MSGID(USR0002) MSGF(DEMO/MSGS)|DSPMSGD MSGF(DEMO/MSGS)|DSPMSGD|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-msgf-test.img) -kernel $(TARGET)
+	@L=$(BUILD)/qemu-msgf.log; set -e; \
+	grep -aF "Timer interrupt OK" $$L; \
+	test "$$(grep -acE '^Message file created..?$$' $$L)" -eq 1; \
+	grep -aF "An object with that name already exists." $$L; \
+	test "$$(grep -acE '^Message description added..?$$' $$L)" -eq 2; \
+	grep -aF "The message is already in the file (CHG(*YES) replaces it)." $$L; \
+	grep -aE "^Message description replaced..?$$" $$L; \
+	grep -aF "MSGID() takes three letters and four digits, as USR0001." $$L; \
+	grep -aE -A3 "^Message file DEMO/MSGS:" $$L | tr -d '\r' | head -4 | tr '\n' '|' | \
+		grep -qE "^Message file DEMO/MSGS:\|  ID       SEV  TEXT\|  USR0001  30   Order &1 for &2 is late\|  USR0002  40   Ship order &1\?\|"; \
+	grep -aF "Message file not found." $$L; \
+	grep -aE "^Message USR0001 \(severity 30\) from job [0-9]+: Order 42 for ACME is late.?$$" $$L; \
+	grep -aE "^Inquiry USR0002 \(severity 40\) from job [0-9]+: Ship order 42\?.?$$" $$L; \
+	grep -aE "^Message from job [0-9]+: t=Order 7 for BOB is late/30 r=Y.?$$" $$L; \
+	grep -aF "Message USR0009 is not in DEMO/MSGS." $$L; \
+	grep -aE "^Message from job [0-9]+: done.?$$" $$L; \
+	grep -aE "^Message description removed..?$$" $$L; \
+	grep -aF "No such message in the file." $$L; \
+	test "$$(grep -acF '  USR0002  40' $$L)" -eq 2; \
+	grep -aF "  OPN0016  20   record locked by another job" $$L; \
+	echo "Message files OK"
+
+.PHONY: check-save-libraries
+check-save-libraries: $(TARGET) $(USER_SAMPLE)
+	@# Several libraries in one save file (2026-12-11): SAVLIB LIB(a b),
+	@# DSPSAVF, RSTLIB of all, of one with LIB() and into another with RSTLIB().
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-savlibs-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-savlibs.log --separator '|' \
+		--timeout 200 --choices '1|learnme|learnme|CRTLIB A1|CRTLIB B1|CRTOBJ A1/NOTE alpha|CRTOBJ B1/NOTE beta|CRTPF B1/F RCDLEN(8)|ADDRCD B1/F rec1|CRTLIB BK|SAVLIB LIB(a1 B1) SAVF(BK/TWO)|DSPSAVF SAVF(BK/TWO)|DLTOBJ A1/NOTE|DLTOBJ B1/NOTE|RSTLIB SAVF(BK/TWO)|DSPOBJ A1/NOTE|DSPOBJ B1/NOTE|RSTLIB SAVF(BK/TWO) LIB(B1) RSTLIB(C1)|DSPOBJ C1/NOTE|DSPPFM C1/F|RSTLIB SAVF(BK/TWO) RSTLIB(C2)|RSTLIB SAVF(BK/TWO) LIB(Z9)|SAVLIB LIB(A1 A1) SAVF(BK/X)|SAVLIB LIB(A1 NONE) SAVF(BK/X)|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-savlibs-test.img) -kernel $(TARGET)
+	@L=$(BUILD)/qemu-savlibs.log; set -e; \
+	grep -aF "Timer interrupt OK" $$L; \
+	grep -aE "^3 object\(s\) from 2 libraries saved, [0-9]+ bytes\..?$$" $$L; \
+	grep -aF "Save file BK/TWO: libraries A1 B1, 3 object(s)" $$L; \
+	grep -aE "^  A1/NOTE +5 bytes.?$$" $$L; \
+	grep -aE "^  B1/NOTE +4 bytes.?$$" $$L; \
+	grep -aE "^  B1/F +[0-9]+ bytes.?$$" $$L; \
+	grep -aE "^3 object\(s\) restored..?$$" $$L; \
+	grep -aE "^alpha.?$$" $$L; \
+	test "$$(grep -acE '^beta.?$$' $$L)" -eq 2; \
+	grep -aE "^Library created: C1..?$$" $$L; \
+	grep -aE "^2 object\(s\) restored..?$$" $$L; \
+	grep -aE "^  1 +rec1" $$L; \
+	grep -aF "RSTLIB(lib) restores one library; name it with LIB()." $$L; \
+	grep -aF "Library not in the save file: Z9." $$L; \
+	grep -aF "Usage: SAVLIB LIB(lib ...) SAVF(lib/name)" $$L; \
+	grep -aF "Library not found, or not yours: NONE." $$L; \
+	echo "Save files with several libraries OK"
+
+# Host fuzz tests (2026-12-11) of the code that reads what comes from the
+# network: the IPv4/TCP stack, 5250 sessions and SQL statements. Each runs
+# a fixed number of seeded steps (FUZZ_STEPS scales them; a seed may be
+# given as the test's second argument). Built with the address and
+# undefined-behaviour sanitizers when the host compiler has them.
+FUZZ_FLAGS = $(shell printf 'int main(void){return 0;}' | $(HOST_CC) -x c -fsanitize=address,undefined -o /dev/null - >/dev/null 2>&1 && echo -fsanitize=address,undefined -fno-sanitize-recover=all)
+FUZZ_STEPS ?= 1
+
+$(BUILD)/net-fuzz-test: tests/net_fuzz.c kernel/net.c include/open400i.h include/open400i_abi.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror $(FUZZ_FLAGS) -Iinclude \
+		-o $@ tests/net_fuzz.c
+
+$(BUILD)/tn5250-fuzz-test: tests/tn5250_fuzz.c kernel/tn5250.c include/open400i.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror $(FUZZ_FLAGS) -Iinclude \
+		-o $@ tests/tn5250_fuzz.c kernel/tn5250.c
+
+$(BUILD)/sql-fuzz-test: tests/sql_fuzz.c kernel/sql.c kernel/record_file.c include/open400i.h include/open400i_abi.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O1 -g -Wall -Wextra -Werror $(FUZZ_FLAGS) -Iinclude \
+		-o $@ tests/sql_fuzz.c kernel/sql.c kernel/record_file.c
+
+.PHONY: check-net-fuzz check-tn5250-fuzz check-sql-fuzz check-fuzz
+check-net-fuzz: $(BUILD)/net-fuzz-test
+	$(BUILD)/net-fuzz-test $$(( 300000 * $(FUZZ_STEPS) ))
+
+check-tn5250-fuzz: $(BUILD)/tn5250-fuzz-test
+	$(BUILD)/tn5250-fuzz-test $$(( 100000 * $(FUZZ_STEPS) ))
+
+check-sql-fuzz: $(BUILD)/sql-fuzz-test
+	$(BUILD)/sql-fuzz-test $$(( 30000 * $(FUZZ_STEPS) ))
+
+check-fuzz: check-net-fuzz check-tn5250-fuzz check-sql-fuzz
+
 .PHONY: check-5250-programs
 check-5250-programs: $(TARGET) $(USER_SAMPLE)
 	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-5250pgm-test.img --program sample=$(USER_SAMPLE) \
@@ -3095,7 +3382,7 @@ release: $(TARGET) $(USER_PROGRAM_FILES)
 		'# Starts Open400i $(VERSION) on QEMU pseries; stop QEMU with Ctrl-A, then X.' \
 		'cd "$$(dirname "$$0")"' \
 		'exec qemu-system-ppc64 -M pseries -cpu power8 -m 512M -nographic \' \
-		'  -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250 \' \
+		'  -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250,hostfwd=tcp:127.0.0.1:4400-:4400 \' \
 		'  -chardev file,id=printer,path=printer.txt,append=on -device spapr-vty,chardev=printer,reg=0x71000020 \' \
 		'  -drive file=open400i-disk.img,if=scsi,format=raw -kernel open400i.elf "$$@"' \
 		> $(RELEASE_DIR)/run.sh

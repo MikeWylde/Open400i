@@ -22,6 +22,10 @@ parser.add_argument("--choices", default="1",
 parser.add_argument("--separator", default=",")
 # Ends the run when this text appears instead (a guest that stops itself).
 parser.add_argument("--stop-marker", default="")
+# INDEX:command runs a host command (its output goes to the log) once the
+# prompt for response INDEX (from 0) is up, before that response is typed:
+# the guest then waits at that prompt (2026-12-10, the SQL service check).
+parser.add_argument("--host-step", action="append", default=[])
 parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -34,6 +38,11 @@ if not choices or any(not choice or len(choice) > 191 or "\n" in choice
     parser.error("responses must be nonempty comma-separated tokens up to 191 characters")
 if "0" in choices[:-1]:
     parser.error("0 halts the guest and must be the final choice")
+
+host_steps = {}
+for step in args.host_step:
+    index, _, step_command = step.partition(":")
+    host_steps[int(index)] = step_command
 
 master_fd, slave_fd = pty.openpty()
 tty.setraw(slave_fd, when=termios.TCSANOW)
@@ -75,6 +84,13 @@ try:
                               b"\x1b[?25h\x1b[24m")
             prompts = sum(captured.count(marker) for marker in prompt_markers)
             if sent_choices < len(choices) and prompts > sent_choices:
+                if sent_choices in host_steps:
+                    time.sleep(0.5)
+                    step = subprocess.run(host_steps.pop(sent_choices), shell=True,
+                                          capture_output=True, text=True)
+                    log.write(step.stdout.encode("latin-1", "replace"))
+                    log.write(f"host step exit status: {step.returncode}\n".encode("ascii"))
+                    log.flush()
                 choice = choices[sent_choices]
                 if profile_response_sent and len(choice) == 1 and choice in "1234":
                     program_choices_sent += choice != "0"
