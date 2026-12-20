@@ -77,9 +77,17 @@ struct user_syscall_frame {
     uint64_t dar;
     uint64_t dsisr;
     uint64_t timeout_chunks; /* offset 296: full DEC periods still to run */
+    /* Time slices (2026-12-14), see open400i_slice_dispatch. */
+    uint64_t slice_ticks;    /* 304: nonzero: the program runs in slices */
+    uint64_t limit_left;     /* 312: time-limit ticks still to run */
+    uint64_t dec_programmed; /* 320: the decrementer value last set */
+    uint64_t save[38];       /* 328: r0-r31, CR, CTR, LR, XER, SRR0, SRR1 */
 };
 _Static_assert(__builtin_offsetof(struct user_syscall_frame, timeout_chunks) == 296,
                "timeout_chunks offset used by open400i_timeout_vector_handler");
+_Static_assert(__builtin_offsetof(struct user_syscall_frame, slice_ticks) == 304 &&
+               __builtin_offsetof(struct user_syscall_frame, save) == 328,
+               "slice offsets used by open400i_timeout_vector_handler");
 
 struct user_region {
     uint64_t start;
@@ -123,26 +131,83 @@ volatile uint64_t open400i_user_fault_msr;
 volatile uint64_t open400i_user_fault_dar;
 volatile uint64_t open400i_user_fault_dsisr;
 volatile uint64_t open400i_user_fault_vector;
-static struct user_syscall_frame syscall_frame;
-static int problem_state_syscall_reported;
-/* Kernel-selected training profile for the active sequential job. */
-static uint32_t current_job_user_id = OPEN400I_DEFAULT_USER_ID;
+/*
+ * User contexts (2026-12-14): the state of a running program (its system
+ * call frame, regions, heap, parameters, output, the programs it called,
+ * its exception stacks) lives in one struct user_context per address space
+ * (MMU_SPACES), so programs of jobs that run side by side (RUNJOB *ALL
+ * MAXACT) each keep theirs. The names below stand for the current
+ * context's fields. user_context_select() changes the context: it also
+ * moves the exported open400i_user_* values and the floating-point
+ * registers, and selects the context's address space.
+ */
+#define USER_CALL_DEPTH 4U
+#define USER_EXCEPTION_STACK_BYTES 16384U
+struct user_context {
+    struct user_syscall_frame frame;
+    int syscall_reported;
+    uint32_t job_user_id;
+    uint32_t sql_session;
+    char parameters[OPEN400I_PARAMETER_MAX][OPEN400I_PARAMETER_MAX_BYTES];
+    uint32_t parameter_lengths[OPEN400I_PARAMETER_MAX];
+    uint32_t parameter_count;
+    char result[OPEN400I_PARAMETER_MAX_BYTES];
+    int result_length;
+    uint8_t job_output[USER_JOB_OUTPUT_BYTES];
+    uint32_t job_output_length;
+    int job_output_truncated;
+    struct user_region regions[USER_MAX_REGIONS];
+    uint32_t region_count;
+    uint64_t stack_start;
+    uint64_t heap_start;
+    uint64_t heap_end;
+    int heap_region;
+    uintptr_t sprg0, sprg2, sprg3;
+    uint32_t call_depth;
+    uint64_t call_save_used;
+    uint8_t *call_save;
+    uint64_t call_save_bytes;
+    uint32_t running;        /* program runs (nested calls counted) */
+    /* The exported values, kept here while another context runs. */
+    int exit_status;
+    int exit_valid;
+    int cleanup_ok;
+    uintptr_t resume_sp;
+    uint64_t fault_pc, fault_msr, fault_dar, fault_dsisr, fault_vector;
+    uint64_t fp[33];
+    uint8_t exception_stacks[USER_CALL_DEPTH][USER_EXCEPTION_STACK_BYTES]
+        __attribute__((aligned(16)));
+};
+static struct user_context user_contexts[MMU_SPACES];
+static struct user_context *user_context_now;
+static uint32_t user_context_index;
+static uint32_t user_sql_runs;
+static void user_context_setup(void);
+
+static inline struct user_context *user_ctx(void)
+{
+    if (user_context_now == 0) user_context_setup();
+    return user_context_now;
+}
+#define syscall_frame (user_ctx()->frame)
+#define problem_state_syscall_reported (user_ctx()->syscall_reported)
+/* Kernel-selected training profile for the active job. */
+#define current_job_user_id (user_ctx()->job_user_id)
 /* SQL statements of a program (and the programs it calls) form one
  * session; an open transaction ends with the program. */
-static uint32_t user_sql_session;
-static uint32_t user_sql_runs;
+#define user_sql_session (user_ctx()->sql_session)
 
 
 /*
  * Parameters for the next program run (CALL program PARM(...)); every run
  * consumes them, so a later run without PARM sees none.
  */
-static char user_parameters[OPEN400I_PARAMETER_MAX][OPEN400I_PARAMETER_MAX_BYTES];
-static uint32_t user_parameter_lengths[OPEN400I_PARAMETER_MAX];
-static uint32_t user_parameter_count;
+#define user_parameters (user_ctx()->parameters)
+#define user_parameter_lengths (user_ctx()->parameter_lengths)
+#define user_parameter_count (user_ctx()->parameter_count)
 /* The last run's SET_RESULT text; -1 when it set none. */
-static char user_result[OPEN400I_PARAMETER_MAX_BYTES];
-static int user_result_length = -1;
+#define user_result (user_ctx()->result)
+#define user_result_length (user_ctx()->result_length)
 
 int user_program_result(const char **text)
 {
@@ -150,9 +215,9 @@ int user_program_result(const char **text)
     return user_result_length;
 }
 
-static uint8_t user_job_output[USER_JOB_OUTPUT_BYTES];
-static uint32_t user_job_output_length;
-static int user_job_output_truncated;
+#define user_job_output (user_ctx()->job_output)
+#define user_job_output_length (user_ctx()->job_output_length)
+#define user_job_output_truncated (user_ctx()->job_output_truncated)
 
 int user_program_set_identity(uint32_t user_id, uint32_t group_id)
 {
@@ -162,9 +227,9 @@ int user_program_set_identity(uint32_t user_id, uint32_t group_id)
     object_store_set_job_group(group_id);
     return 0;
 }
-static struct user_region user_regions[USER_MAX_REGIONS];
-static uint32_t user_region_count;
-static uint64_t user_stack_start;
+#define user_regions (user_ctx()->regions)
+#define user_region_count (user_ctx()->region_count)
+#define user_stack_start (user_ctx()->stack_start)
 
 /*
  * Kernel-usable address for a user range already checked to lie in one
@@ -176,7 +241,8 @@ static uint64_t user_stack_start;
  */
 static uint64_t user_to_kernel(uint64_t address)
 {
-    return address;
+    /* Since 2026-12-14 the current address space's RAM (space 0: itself). */
+    return (uint64_t)mmu_user_to_physical((uintptr_t)address);
 }
 static int exception_vectors_installed;
 
@@ -577,15 +643,16 @@ static int load_program_elf(const uint8_t *image, uint64_t image_size,
                 return 9;
         }
 
-        volatile uint8_t *destination = (volatile uint8_t *)program->vaddr;
+        volatile uint8_t *destination =
+            (volatile uint8_t *)(uintptr_t)user_to_kernel(program->vaddr);
         for (uint64_t j = 0; j < program->filesz; ++j)
             destination[j] = image[program->offset + j];
         for (uint64_t j = program->filesz; j < program->memsz; ++j)
             destination[j] = 0;
         if ((program->flags & ELF_PF_EXEC) != 0) {
             /* POWER requires explicit I-cache invalidation after loading code. */
-            for (uintptr_t line = (uintptr_t)program->vaddr & ~127ULL;
-                 line < segment_end; line += 128U) {
+            for (uintptr_t line = (uintptr_t)user_to_kernel(program->vaddr) & ~127ULL;
+                 line < user_to_kernel(segment_end); line += 128U) {
                 __asm__ volatile("dcbst 0,%0\n\t"
                                  "sync\n\t"
                                  "icbi 0,%0"
@@ -614,11 +681,13 @@ static int load_program_elf(const uint8_t *image, uint64_t image_size,
  * leaving USER_HEAP_GAP unmapped below the stack as a guard.
  */
 #define USER_HEAP_GAP 0x10000ULL
-static uint64_t user_heap_start;
-static uint64_t user_heap_end;
-static int user_heap_region = -1;
+#define user_heap_start (user_ctx()->heap_start)
+#define user_heap_end (user_ctx()->heap_end)
+#define user_heap_region (user_ctx()->heap_region)
 /* The SPRG values of the running program, to restore after H_ENTER. */
-static uintptr_t user_sprg0, user_sprg2, user_sprg3;
+#define user_sprg0 (user_ctx()->sprg0)
+#define user_sprg2 (user_ctx()->sprg2)
+#define user_sprg3 (user_ctx()->sprg3)
 
 static int64_t user_memory_grow(uint64_t bytes)
 {
@@ -631,7 +700,7 @@ static int64_t user_memory_grow(uint64_t bytes)
         return -12;
     if (user_heap_region < 0 && user_region_count >= USER_MAX_REGIONS) return -12;
     for (uint64_t i = 0; i < bytes; i += 8U)
-        *(volatile uint64_t *)(uintptr_t)(user_heap_end + i) = 0;
+        *(volatile uint64_t *)(uintptr_t)user_to_kernel(user_heap_end + i) = 0;
     int mapped = mmu_map_user_range((uintptr_t)user_heap_end, bytes, 1, 1, 0);
     /* H_ENTER may clobber SPRGs (see user_program_run_once). */
     __asm__ volatile("mtspr 272,%0\n\t"
@@ -708,14 +777,87 @@ static int64_t stream_and_memory_syscall(long number, struct user_syscall_frame 
  * registers and the rest of its run state. Each active program has its own
  * exception stack; USER_CALL_DEPTH programs at most are active at once.
  */
-#define USER_CALL_DEPTH 4U
-#define USER_CALL_SAVE_BYTES (16U * 1024U * 1024U)
-#define USER_EXCEPTION_STACK_BYTES 16384U
-static uint8_t user_call_save[USER_CALL_SAVE_BYTES] __attribute__((aligned(4096)));
-static uint8_t user_exception_stacks[USER_CALL_DEPTH][USER_EXCEPTION_STACK_BYTES]
-    __attribute__((aligned(16)));
-static uint32_t user_call_depth;
-static uint64_t user_call_save_used;
+/* Context 0 (the console's, and the first job's) has 16 MiB for callers'
+ * memory; the other contexts 4 MiB each (2026-12-14). */
+#define USER_CALL_SAVE_BYTES (user_ctx()->call_save_bytes)
+static uint8_t user_call_save_main[16U * 1024U * 1024U] __attribute__((aligned(4096)));
+static uint8_t user_call_save_jobs[MMU_SPACES - 1U][4U * 1024U * 1024U]
+    __attribute__((aligned(4096)));
+#define user_call_save (user_ctx()->call_save)
+#define user_exception_stacks (user_ctx()->exception_stacks)
+#define user_call_depth (user_ctx()->call_depth)
+#define user_call_save_used (user_ctx()->call_save_used)
+
+static void call_fp_save_all(uint64_t *area);
+static void call_fp_restore_all(const uint64_t *area);
+
+static void user_context_setup(void)
+{
+    for (uint32_t k = 0; k < MMU_SPACES; ++k) {
+        struct user_context *c = &user_contexts[k];
+        c->job_user_id = OPEN400I_DEFAULT_USER_ID;
+        c->result_length = -1;
+        c->heap_region = -1;
+        c->exit_status = -1;
+        c->cleanup_ok = 1;
+        c->call_save = k == 0 ? user_call_save_main : user_call_save_jobs[k - 1U];
+        c->call_save_bytes = k == 0 ? sizeof(user_call_save_main)
+                                    : sizeof(user_call_save_jobs[0]);
+    }
+    user_context_now = &user_contexts[0];
+    user_context_index = 0;
+}
+
+uint32_t user_context_current(void)
+{
+    (void)user_ctx();
+    return user_context_index;
+}
+
+/*
+ * Makes context the current one (2026-12-14). A program that was stopped
+ * in its context (by the time slice, or waiting in a system call) gets its
+ * SPRGs back, so its interrupts and system calls find its frame and stack.
+ */
+void user_context_select(uint32_t context)
+{
+    struct user_context *old = user_ctx();
+    if (context >= mmu_space_count()) context = 0;
+    struct user_context *next = &user_contexts[context];
+    if (next == old) return;
+    old->exit_status = open400i_user_exit_status;
+    old->exit_valid = open400i_user_exit_valid;
+    old->cleanup_ok = open400i_user_cleanup_ok;
+    old->resume_sp = open400i_user_kernel_resume_sp;
+    old->fault_pc = open400i_user_fault_pc;
+    old->fault_msr = open400i_user_fault_msr;
+    old->fault_dar = open400i_user_fault_dar;
+    old->fault_dsisr = open400i_user_fault_dsisr;
+    old->fault_vector = open400i_user_fault_vector;
+    call_fp_save_all(old->fp);
+    user_context_now = next;
+    user_context_index = context;
+    open400i_user_exit_status = next->exit_status;
+    open400i_user_exit_valid = next->exit_valid;
+    open400i_user_cleanup_ok = next->cleanup_ok;
+    open400i_user_kernel_resume_sp = next->resume_sp;
+    open400i_user_fault_pc = next->fault_pc;
+    open400i_user_fault_msr = next->fault_msr;
+    open400i_user_fault_dar = next->fault_dar;
+    open400i_user_fault_dsisr = next->fault_dsisr;
+    open400i_user_fault_vector = next->fault_vector;
+    call_fp_restore_all(next->fp);
+    (void)mmu_select_space(context);
+    if (next->running != 0) {
+        __asm__ volatile("mtspr 272,%0\n\t"
+                         "mtspr 274,%1\n\t"
+                         "mtspr 275,%2"
+                         :: "r"(next->sprg0), "r"(next->sprg2), "r"(next->sprg3)
+                         : "memory");
+    } else {
+        (void)open400i_exception_context_install();
+    }
+}
 
 struct user_call_state {
     struct user_syscall_frame frame;
@@ -776,6 +918,44 @@ static void call_fp_restore(const uint64_t *area)
                      "lfd 23,72(%0)\n\tlfd 24,80(%0)\n\tlfd 25,88(%0)\n\t"
                      "lfd 26,96(%0)\n\tlfd 27,104(%0)\n\tlfd 28,112(%0)\n\t"
                      "lfd 29,120(%0)\n\tlfd 30,128(%0)\n\tlfd 31,136(%0)"
+                     :: "b"(area) : "memory");
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr) : "memory");
+}
+
+/* All 32 floating-point registers and FPSCR (2026-12-14): a program stopped
+ * by its time slice may be using any of them. */
+static void call_fp_save_all(uint64_t *area)
+{
+    uint64_t msr;
+    __asm__ volatile("mfmsr %0" : "=r"(msr));
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr | 0x2000ULL) : "memory");
+    __asm__ volatile("stfd 0,0(%0)\n\tstfd 1,8(%0)\n\tstfd 2,16(%0)\n\tstfd 3,24(%0)\n\t"
+                     "stfd 4,32(%0)\n\tstfd 5,40(%0)\n\tstfd 6,48(%0)\n\tstfd 7,56(%0)\n\t"
+                     "stfd 8,64(%0)\n\tstfd 9,72(%0)\n\tstfd 10,80(%0)\n\tstfd 11,88(%0)\n\t"
+                     "stfd 12,96(%0)\n\tstfd 13,104(%0)\n\tstfd 14,112(%0)\n\tstfd 15,120(%0)\n\t"
+                     "stfd 16,128(%0)\n\tstfd 17,136(%0)\n\tstfd 18,144(%0)\n\tstfd 19,152(%0)\n\t"
+                     "stfd 20,160(%0)\n\tstfd 21,168(%0)\n\tstfd 22,176(%0)\n\tstfd 23,184(%0)\n\t"
+                     "stfd 24,192(%0)\n\tstfd 25,200(%0)\n\tstfd 26,208(%0)\n\tstfd 27,216(%0)\n\t"
+                     "stfd 28,224(%0)\n\tstfd 29,232(%0)\n\tstfd 30,240(%0)\n\tstfd 31,248(%0)\n\t"
+                     "mffs 0\n\tstfd 0,256(%0)\n\tlfd 0,0(%0)"
+                     :: "b"(area) : "memory");
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr) : "memory");
+}
+
+static void call_fp_restore_all(const uint64_t *area)
+{
+    uint64_t msr;
+    __asm__ volatile("mfmsr %0" : "=r"(msr));
+    __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr | 0x2000ULL) : "memory");
+    __asm__ volatile("lfd 0,256(%0)\n\tmtfsf 0xFF,0\n\t"
+                     "lfd 0,0(%0)\n\tlfd 1,8(%0)\n\tlfd 2,16(%0)\n\tlfd 3,24(%0)\n\t"
+                     "lfd 4,32(%0)\n\tlfd 5,40(%0)\n\tlfd 6,48(%0)\n\tlfd 7,56(%0)\n\t"
+                     "lfd 8,64(%0)\n\tlfd 9,72(%0)\n\tlfd 10,80(%0)\n\tlfd 11,88(%0)\n\t"
+                     "lfd 12,96(%0)\n\tlfd 13,104(%0)\n\tlfd 14,112(%0)\n\tlfd 15,120(%0)\n\t"
+                     "lfd 16,128(%0)\n\tlfd 17,136(%0)\n\tlfd 18,144(%0)\n\tlfd 19,152(%0)\n\t"
+                     "lfd 20,160(%0)\n\tlfd 21,168(%0)\n\tlfd 22,176(%0)\n\tlfd 23,184(%0)\n\t"
+                     "lfd 24,192(%0)\n\tlfd 25,200(%0)\n\tlfd 26,208(%0)\n\tlfd 27,216(%0)\n\t"
+                     "lfd 28,224(%0)\n\tlfd 29,232(%0)\n\tlfd 30,240(%0)\n\tlfd 31,248(%0)"
                      :: "b"(area) : "memory");
     __asm__ volatile("mtmsrd %0\n\tisync" :: "r"(msr) : "memory");
 }
@@ -851,7 +1031,8 @@ static int64_t user_call_program(struct user_syscall_frame *frame)
             start = stack_low;
         state->regions[i] = user_regions[i];
         state->saved_start[i] = start;
-        call_copy((volatile uint8_t *)state + at, (const volatile uint8_t *)start,
+        call_copy((volatile uint8_t *)state + at,
+                  (const volatile uint8_t *)(uintptr_t)user_to_kernel(start),
                   user_regions[i].end - start);
         at += (user_regions[i].end - start + 15U) & ~(uint64_t)15U;
     }
@@ -919,12 +1100,13 @@ static int64_t user_call_program(struct user_syscall_frame *frame)
     for (uint32_t i = 0; i < user_region_count; ++i) {
         user_regions[i] = state->regions[i];
         uint64_t start = state->saved_start[i];
-        call_copy((volatile uint8_t *)start, (const volatile uint8_t *)state + at,
+        call_copy((volatile uint8_t *)(uintptr_t)user_to_kernel(start),
+                  (const volatile uint8_t *)state + at,
                   user_regions[i].end - start);
         at += (user_regions[i].end - start + 15U) & ~(uint64_t)15U;
         if ((user_regions[i].flags & ELF_PF_EXEC) != 0) {
-            for (uintptr_t line = (uintptr_t)user_regions[i].start & ~127ULL;
-                 line < user_regions[i].end; line += 128U)
+            for (uintptr_t line = (uintptr_t)user_to_kernel(user_regions[i].start) & ~127ULL;
+                 line < user_to_kernel(user_regions[i].end); line += 128U)
                 __asm__ volatile("dcbst 0,%0\n\tsync\n\ticbi 0,%0" :: "r"(line) : "memory");
             __asm__ volatile("sync\n\tisync" ::: "memory");
         }
@@ -1466,6 +1648,45 @@ int open400i_syscall_dispatch(struct user_syscall_frame *frame)
  * saved state for diagnosis instead of falling into SLOF's monitor. */
 static void kernel_exception_stop(const struct user_syscall_frame *frame);
 
+/*
+ * Time slices (2026-12-14). While jobs run side by side (RUNJOB *ALL
+ * MAXACT), a program's decrementer is set to the shorter of its slice
+ * (open400i_job_slice_ticks) and what is left of its time limit. When it
+ * fires, the decrementer handler (syscall.S) saves every register in the
+ * frame and calls this on the program's exception stack: the slice is
+ * charged to the time limit (1: the limit is over, the program ends as
+ * before), and the other active jobs get a turn (open400i_job_preempt,
+ * kernel.c) before the program goes on with a new slice. Their programs
+ * run in their own address spaces and contexts, so nothing of this one
+ * changes meanwhile.
+ */
+uint64_t open400i_job_slice_ticks;
+volatile uint64_t open400i_job_slices;
+
+static void kernel_exception_stop(const struct user_syscall_frame *frame);
+
+int open400i_slice_dispatch(struct user_syscall_frame *frame)
+{
+    if ((frame->save[37] & MSR_PROBLEM_STATE) == 0U) {
+        frame->srr0 = frame->save[36];
+        frame->srr1 = frame->save[37];
+        frame->gpr[0] = 9;
+        kernel_exception_stop(frame);
+    }
+    uint64_t used = frame->dec_programmed;
+    frame->limit_left = frame->limit_left > used ? frame->limit_left - used : 0;
+    if (frame->limit_left == 0) return 1;
+    ++open400i_job_slices;
+    open400i_job_preempt();
+    uint64_t next = frame->slice_ticks < frame->limit_left ? frame->slice_ticks
+                                                           : frame->limit_left;
+    if (next > 0x7FFFFFFFULL) next = 0x7FFFFFFFULL;
+    if (next == 0) next = 1;
+    frame->dec_programmed = next;
+    __asm__ volatile("mtspr 22,%0" :: "r"(next) : "memory");
+    return 0;
+}
+
 int open400i_program_exception_dispatch(struct user_syscall_frame *frame)
 {
     /* A fault in supervisor state is a kernel bug: never resume from it. */
@@ -1700,7 +1921,7 @@ static int user_program_run_once(const uint8_t *program_image, uint64_t program_
     }
     /* A fresh, zeroed stack for every program. */
     for (uint64_t i = 0; i < USER_STACK_BYTES; i += 8U)
-        *(volatile uint64_t *)(uintptr_t)(user_stack_start + i) = 0;
+        *(volatile uint64_t *)(uintptr_t)user_to_kernel(user_stack_start + i) = 0;
     if (!mmu_map_user_range((uintptr_t)user_stack_start, USER_STACK_BYTES, 1, 1, 0)) {
         status = 0x501;
         goto cleanup;
@@ -1742,9 +1963,20 @@ static int user_program_run_once(const uint8_t *program_image, uint64_t program_
     uint64_t chunks = (limit_ticks - 1U) / period;
     uint64_t first = limit_ticks - chunks * period;
     syscall_frame.timeout_chunks = chunks;
+    if (open400i_job_slice_ticks != 0) {
+        /* Side by side: slices instead of chunks (open400i_slice_dispatch). */
+        syscall_frame.timeout_chunks = 0;
+        syscall_frame.slice_ticks = open400i_job_slice_ticks;
+        syscall_frame.limit_left = limit_ticks;
+        first = open400i_job_slice_ticks < limit_ticks ? open400i_job_slice_ticks : limit_ticks;
+        if (first > period) first = period;
+        syscall_frame.dec_programmed = first;
+    }
     __asm__ volatile("mtspr 22,%0" :: "r"(first) : "memory");
+    ++user_ctx()->running;
     int result = open400i_user_enter(entry, mmu_user_stack_top() - 64U, 0,
                                      frame_address);
+    --user_ctx()->running;
     if (result != 0 && !open400i_user_exit_valid) {
         if (open400i_user_fault_vector == 9) {
             static const char stopped[] = "Program stopped: time limit (";

@@ -504,6 +504,7 @@ static void handle_arp(const volatile uint8_t *frame, uint32_t length)
 #define TCP_PORT_TEXT 23U
 #define TCP_PORT_5250 5250U   /* 5250 terminal sessions (kernel/tn5250.c) */
 #define TCP_PORT_SQL 4400U    /* the SQL service (2026-12-10) */
+#define TCP_PORT_SESSION NET_SESSION_PORT /* separate sessions (2026-12-14) */
 #define TCP_PORT tcp_local_port
 #define TCP_TX_BYTES 4096U
 #define TCP_RX_BYTES 1024U
@@ -533,8 +534,9 @@ struct tcp_conn {
     int announce;         /* bit 1 connected, bit 2 closed: for the kernel */
 };
 
-/* conns[0]: the console's (port 23 or 5250); then the SQL service's. */
-static struct tcp_conn conns[1U + NET_SERVICE_SLOTS];
+/* conns[0]: the console's (port 23 or 5250); then the SQL service's; then
+ * the separate sessions' (port 2424). */
+static struct tcp_conn conns[NET_CONN_COUNT];
 /* An index, not a pointer: the kernel moves itself at boot and does not
  * adjust pointers stored in its data (open400i_relocation_delta). */
 static uint32_t tci;
@@ -686,7 +688,7 @@ static void handle_tcp(const uint8_t *source_mac, const uint8_t *source_ip,
     const volatile uint8_t *data = tcp + offset;
     uint32_t data_length = length - offset;
     int ours = 0;
-    for (uint32_t i = 0; i < 1U + NET_SERVICE_SLOTS && !ours; ++i) {
+    for (uint32_t i = 0; i < NET_CONN_COUNT && !ours; ++i) {
         struct tcp_conn *c = &conns[i];
         if (c->state != TCP_LISTEN && destination_port == c->local_port &&
             source_port == c->peer_port && same_ip(source_ip, c->peer_ip)) {
@@ -702,6 +704,9 @@ static void handle_tcp(const uint8_t *source_mac, const uint8_t *source_ip,
             conns[0].state == TCP_LISTEN) free = &conns[0];
         for (uint32_t i = 1; destination_port == TCP_PORT_SQL && free == 0 &&
                              i < 1U + NET_SERVICE_SLOTS; ++i)
+            if (conns[i].state == TCP_LISTEN) free = &conns[i];
+        for (uint32_t i = 1U + NET_SERVICE_SLOTS; destination_port == TCP_PORT_SESSION &&
+                             free == 0 && i < NET_CONN_COUNT; ++i)
             if (conns[i].state == TCP_LISTEN) free = &conns[i];
         if (free != 0 && (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
             tci = (uint32_t)(free - conns);
@@ -799,7 +804,7 @@ static void tcp_timer_one(void);
 
 static void tcp_timer(void)
 {
-    for (uint32_t i = 0; i < 1U + NET_SERVICE_SLOTS; ++i) {
+    for (uint32_t i = 0; i < NET_CONN_COUNT; ++i) {
         tci = i;
         tcp_timer_one();
     }
@@ -931,8 +936,9 @@ void net_remote_close(void)
 
 /*
  * The SQL service's connections (2026-12-10), slot 0 to
- * NET_SERVICE_SLOTS - 1: the same calls as the remote console's, on that
- * slot's connection. Text written turns LF into CR LF.
+ * NET_SERVICE_SLOTS - 1, and the separate sessions' after them
+ * (2026-12-14): the same calls as the remote console's, on that slot's
+ * connection. Text written turns LF into CR LF.
  */
 static uint32_t service_select(uint32_t slot)
 {
@@ -941,14 +947,16 @@ static uint32_t service_select(uint32_t slot)
     return saved;
 }
 
+#define NET_ALL_SLOTS (NET_SERVICE_SLOTS + NET_SESSION_SLOTS)
+
 int net_service_connected(uint32_t slot)
 {
-    return slot < NET_SERVICE_SLOTS && conns[1U + slot].state == TCP_ESTABLISHED;
+    return slot < NET_ALL_SLOTS && conns[1U + slot].state == TCP_ESTABLISHED;
 }
 
 int net_service_event(uint32_t slot, uint8_t peer_ip[4])
 {
-    if (slot >= NET_SERVICE_SLOTS) return 0;
+    if (slot >= NET_ALL_SLOTS) return 0;
     struct tcp_conn *c = &conns[1U + slot];
     int event = c->announce;
     c->announce = 0;
@@ -966,11 +974,18 @@ void net_service_write(uint32_t slot, const char *bytes, uint64_t length)
 
 int net_service_read(uint32_t slot, uint8_t *byte)
 {
-    if (slot >= NET_SERVICE_SLOTS) return 0;
+    if (slot >= NET_ALL_SLOTS) return 0;
     uint32_t saved = service_select(slot);
     int got = net_remote_recv_raw(byte);
     tci = saved;
     return got;
+}
+
+/* Received bytes not read yet (2026-12-14). */
+uint32_t net_service_pending(uint32_t slot)
+{
+    if (slot >= NET_ALL_SLOTS) return 0;
+    return conns[1U + slot].rx_write - conns[1U + slot].rx_read;
 }
 
 void net_service_close(uint32_t slot)

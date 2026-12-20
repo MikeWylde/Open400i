@@ -44,7 +44,23 @@ only when the group's last record (bit clear) has committed; a group cut
 off by a crash or a storage error is dropped as a whole, and the next
 append starts at the group's first header. A group must fit in the active
 bank: the kernel compacts first when it does not, so a group never spans a
-compaction. At most 8 records form a group.
+compaction. A value in parts forms a group of at most 16 records.
+
+### Transactions (2026-12-14)
+
+A command that writes several objects (CRTPF and CRTLF, the record
+commands, SQL statements, SAVLIB/RSTLIB, message files, authorities,
+authorization lists, profile commands, DLTOBJ and DLTLIB) runs as one
+transaction: every record it writes carries the group bit, and the kernel
+closes the group with a terminator, a delete of `SYSTEM/TXEND` (a name no
+object has), so replay applies the command's writes together or not at
+all. A group holds at most 96 records. A longer transaction, or one that
+must compact the bank, closes its group there and goes on in a new one;
+each piece is still whole. If a write fails, the store does not mount
+again until the command ends, and the next mount drops the unfinished
+group. A kernel from before 2026-12-14 holds groups of at most 16 records
+and would drop a longer one as a torn tail, so a store written by this
+kernel must not go back to an older one.
 
 A value larger than 16384 bytes is written as one group: parts
 `NAME#2` to `NAME#8` (16384 bytes each, the last shorter), deletes

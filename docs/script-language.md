@@ -59,6 +59,7 @@ with exit status 1. Object commands report their own errors (for example
 | `SQL statement` | Runs a statement of the SQL subset (website documentation, "SQL"). A transaction begun in a job belongs to it and is rolled back when the job ends without `SQL COMMIT`; while another job or the console has one open, statements fail with "Another job has an SQL transaction open". A failed statement is a command failure (`MONMSG` can monitor it). |
 | `SNDRCVF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]` / `SNDF DSPF(lib/name)` | Show a display file (see the documentation on the website, "Screens") and read its input fields into their variables, one at a time or, with `MODE(*BLOCK)`, all at once (Tab / Shift-Tab move, Enter submits); `&k` gets `ENTER`, `F3` or `F12`; F7/F8 page an `SFL` list. With `SFL row rows lib/file SELECT opt key`, each list row has an option field; Enter puts the first option typed in `&opt` and that record's first field in `&key` (both empty when none was typed; on the serial console this needs `MODE(*BLOCK)`). `SNDF` only draws. A bad display file stops the job (status 4). |
 | `CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL)` | Who answers this job's inquiries: the operator, the inquiry's `DFT()`, or the system reply list first. |
+| `CHGJOB ENDSEV(n|*NONE)` | End the job (status 5) when a command failure that no `MONMSG` catches has severity `n` or more (since 2026-12-14); `*NONE`, the start of every job, lets it go on. |
 | `%DAYS(d1 d2)` / `%ADDDAYS(d n)` anywhere in a step or value | Days from date `d1` to `d2` (negative if earlier) / the date `n` days after `d`. Dates are `YYYY-MM-DD`; each argument is a variable or a literal. A bad date stops the job (status 4). |
 | `%SECS(t1 t2)` / `%ADDSECS(t n)` anywhere in a step or value | Seconds from timestamp `t1` to `t2` / the timestamp `n` seconds after `t`. Timestamps are `YYYY-MM-DD-HH.MM.SS`; a bad one stops the job (status 4). |
 | `%SCAN('text' &n)` or `%SCAN(&p &n)` anywhere in a step or value | Position (from 1) of the first `text` (or `&p`'s value) in `&n`'s value, or 0. |
@@ -80,7 +81,8 @@ with exit status 1. Object commands report their own errors (for example
 | `CALL SCRIPT library/name [PARM(v ...)]` | Run another script object to its end with its own variables, blocks and 256-step limit, then continue. Up to 4 `PARM` values become `&P1`..`&P4` there: a plain `&name` is passed by reference (same type and length, and its final value comes back if the called script ends normally); quoted text or other words are `*CHAR` copies (up to 32 characters). A called script that stops fails the CALL (`MONMSG` works) and returns nothing. One level only: a called script cannot `CALL SCRIPT`. |
 | `MONMSG MSGID(id ...) [EXEC(step)]` | Like `MONMSG`, but only for failures with one of those IDs (see Message IDs). |
 | `RCVMSG MSGID(&v)` | The ID of the last monitored failure, or empty. |
-| `RTVMSG MSGID(id) MSGF(lib/name) [MSGDTA(words)] [MSG(&t)] [SEV(&s)]` | A message description's text, with `&1`..`&9` filled from the words of `MSGDTA`, and its severity (see Message files). |
+| `RTVMSG MSGID(id) MSGF(lib/name) [MSGDTA(words)] [MSG(&t)] [SEV(&s)]` | A message description's text, with `&1`..`&9` filled from the words of `MSGDTA`, and its severity (see Message files). For an `OPNnnnn` ID, `MSGF` may be left out (or be `*SYSTEM`) to get the system's text. |
+| `SNDBRKMSG TOUSR(profile\|*ALL) text` | Like `SNDMSG TOUSR`, but a break message: a signed-on profile sees it at its next prompt, others right after their next sign-on. |
 | `MONMSG EXEC(step)` | Right after a failing `CALL` or object command (`CRTLIB`, `CRTOBJ`, `ADDLINE`, `DSPOBJ`, `DLTOBJ`, `DLTLIB`, `CHGOBJOWN`, `WRKOBJ`, `WRKLIB`): monitor it and run `step` (which may be a `GOTO`). After a step that worked, nothing happens. |
 
 A condition `c` is made of terms joined by `*AND` and `*OR`, where `*AND`
@@ -186,6 +188,13 @@ not fit the variable, is refused and the question asked again. `VALUES` or
 `VALUES`. `MSG`, `VALUES` and `DFT` are substituted; `&var` in `MSGRPY` is
 not.
 
+While the job waits, the inquiry has a number (shown under the question),
+and another session can answer it (2026-12-14): `WRKINQ` lists the
+inquiries waiting for the jobs of the signed-on profile (a security
+administrator sees all of them), and `RPYINQ number reply` answers one.
+The same `VALUES` check applies, and the job shows the reply with the
+profile that gave it.
+
 ```
 DCL VAR(&R) LEN(1)
 SNDUSRMSG MSG('Clear the work file?') VALUES(Y N) DFT(N) MSGRPY(&R)
@@ -206,6 +215,7 @@ the message data.
 | `ADDMSGD MSGID(id) MSGF(lib/name) MSG(text) [SEV(n)] [CHG(*YES)]` | Add a description (up to 100); `CHG(*YES)` replaces one with the same ID. |
 | `RMVMSGD MSGID(id) MSGF(lib/name)` | Remove a description. |
 | `DSPMSGD MSGF(lib/name) [MSGID(id)]` | List the descriptions (`DSPMSGD` alone lists the system's failure IDs). |
+| `DSPMSGD MSGF(*SYSTEM) [MSGID(id)]` | List the texts of the system's own `OPN` IDs (since 2026-12-13); this file cannot be changed. |
 
 In a script, `SNDUSRMSG MSGID(id) MSGF(lib/name) [MSGDTA(words)]` takes the
 text from the file instead of `MSG`, shows its severity, and works with
@@ -368,8 +378,9 @@ nothing here has been checked against a real IBM i system.
 - **Error handling.** `MONMSG` takes no message identifiers (`MSGID`,
   `CMPDTA`), only an optional `EXEC(step)`, and applies only to the step
   just before it; there are no message IDs, escape messages, or
-  program-level monitors. Object commands report errors as text and never
-  stop the job, monitored or not; `SNDMSG` never counts as failing.
+  program-level monitors. Object commands report errors as text and do not
+  stop the job, monitored or not, unless `CHGJOB ENDSEV(n)` asks for it;
+  `SNDMSG` never counts as failing.
 - **RTVJOBA** returns only `USER` and `NBR`; `NBR` is plain digits (no
   leading zeros, any type that holds them), and there is no `JOB`, `TYPE`,
   or other job attribute.

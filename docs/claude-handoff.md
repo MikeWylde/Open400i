@@ -381,6 +381,39 @@ library; not an interpreter.
   msgf_load/msgf_find/msgf_text; object text "O4MF0001\n" + "ID SS text\n"
   lines. SNDUSRMSG MSGF() MSGDTA() and script step RTVMSG.
   `make check-message-file`.
+- CHGJOB ENDSEV (2026-12-14): script_end_severity (SCRIPT_ENDSEV_NONE
+  100 at each job start; saved in job contexts). In script_run_body's
+  unmonitored-failure branch a SCRIPT_COMMAND_FAILED with
+  message_severity() >= it becomes SCRIPT_ENDSEV_REACHED (exit status 5).
+  `make check-end-severity`.
+- Transactions (2026-12-14): object_store.c tx_depth/tx_records/
+  tx_broken; append_record sets OBJECT_RECORD_GROUP_NEXT inside one and
+  tx_close_group() writes the terminator (delete of SYSTEM/TXEND) at
+  object_store_transaction_end(), at OBJECT_TX_CHUNK (96) records, and in
+  compact_store() before compacting (compact_store_now is the old body).
+  store_usable() does not remount while tx_broken. Replay's pending array
+  is OBJECT_PENDING_MAX. kernel.c wraps command_create_profile,
+  _change_profile, _delete_object, _delete_library, _object_authority,
+  _delete_profile, _authorization_list, _record_file and
+  _change_password_rules (NAME calls NAME_body between begin and
+  command_transaction_end, which prints "Storage error: this command's
+  changes were not kept."); sql.c wraps sql_execute. DSPSYSSTS "Object
+  transactions: N". Tests: object model codes 30-33; `make
+  check-transactions` (tests/pick_tx_record.py picks the blkdebug sector
+  from `tools/object_backup.py records`: QEMU widens writes to 4 KiB, so
+  it must lie in a later block than the first record's end). Known limit:
+  after a storage error mid-command the in-memory profile table can show
+  a change the disk dropped, until the next profile save or reboot.
+- System message texts (2026-12-13): msgf_system[] in kernel.c is the
+  built-in MSGF(*SYSTEM) (msgf_is_system; msgf_load copies it into
+  msgf_buffer). ADDMSGD/RMVMSGD refuse it; RTVMSG with an OPN ID and no
+  MSGF() uses it. A new OPN class also needs its line there.
+- Break messages (2026-12-13): MSGQ_FLAG_BREAK (2) on the queue entry.
+  SNDBRKMSG = command_send_message_kind with msgq_send_break set.
+  console_show_breaks() runs before each "Open400i> " prompt when
+  break_check is set (set by a send to the signed-on profile and at
+  sign-on), prints "*** Break message from X: text ***" and marks it read.
+  `make check-system-messages` (two boots: STUDENT, then GUEST).
 - SQL service (2026-12-10): net.c struct tcp_conn conns[1 + 3], tc the
   current one (macros keep the old tcp_* names; tc is conns[0] outside the
   functions, net_poll restores it); port 4400 takes conns[1..3];
@@ -439,6 +472,13 @@ library; not an interpreter.
   0.8.0 below. It gathers pick lists, batch compiles, COBOL DEBUG(*YES),
   decimal places, record locks, 128 KiB objects and the SQL service.
   Release notes on the website belong to the website thread.
+- Version 0.8.4 (2026-12-14, the user's request): same places; the user
+  wants everything finished in this milestone added to 0.8.4. Release
+  notes in docs/release.md "0.8.4" (OPN texts, SNDBRKMSG, transactions,
+  ENDSEV, separate sessions).
+- Version 0.8.6 (2026-12-14, the user's request "next step will be
+  0.8.6"): 0.8.4 is closed as it stands; work after it goes into 0.8.6
+  (no 0.8.5), same places as above, notes in docs/release.md "0.8.6".
 - Relocation pitfall (2026-12-11): the kernel moves itself at boot and does
   not fix pointers stored in .data, so a static pointer initialised to
   another static's address is wrong at run time (net.c tc broke the remote
@@ -966,7 +1006,7 @@ end, so the compiler is our own.
   `script_last_message_id` feeds `RCVMSG MSGID(&v)`; CALL SCRIPT saves and
   restores it and turns a stopped called script into OPN0003.
 - `DSPMSGD` (console) lists the IDs. Test: `check-message-id`.
-- New classes: add a `#define`, the DSPMSGD line, and the docs table
+- New classes: add a `#define`, the DSPMSGD line, the msgf_system[] text, and the docs table
   (docs/script-language.md "Message IDs").
 - Full regression, now 41 targets (adds check-message-id), passed on
   2026-12-06 in 17m37s (rc=0, every QEMU log shows "Timer interrupt OK").
@@ -2461,17 +2501,107 @@ password `NOT SET` and next user ID 3000.
 Updated 2026-12-06. The user wants RPG and COBOL left until the end, after
 the remaining OS milestones; do not start them earlier.
 
-0. M3 gaps: crash points between the several object puts of one
-   command (profiles, job queue and audit all sit on single atomic puts).
-1. M4 gaps: program jobs running at the same time (script jobs do since
-   2026-12-06; programs need per-job address spaces and preemption by the
-   timer, which already interrupts and resumes),
-   inquiry replies from another session, texts for the system's own OPN
-   IDs, break messages, anything that acts on severities.
-2. M5: packed storage; networking gaps (separate remote sessions instead
-   of a mirrored console (the SQL service answers while a command runs
+0. M3 gaps: done 2026-12-14 for the wrapped commands (transactions);
+   program syscalls and job running are not wrapped (each write on its
+   own, as before).
+1. M4 gaps: program jobs running at the same time: stage 1 done
+   2026-12-14 (0.8.6), programs called by script jobs under RUNJOB *ALL
+   MAXACT run side by side:
+   - mmu.c: MMU_SPACES (4) address spaces, VSID 2 + k, RAM at
+     0x10000000 + k * 64 MiB (needs 512 MiB; mmu_space_count() says how
+     many exist), own HPTE list each; mmu_select_space() rewrites the user
+     segment's SLB entry (slbie + slbmte). page_alloc skips all of it.
+   - user.c: struct user_context per space; the old globals are macros on
+     user_ctx() fields. user_context_select(k) moves the exported
+     open400i_user_* values and all FP registers, selects the space and
+     restores the SPRGs of a running program (running counter). Every
+     kernel access to user memory goes through user_to_kernel().
+   - Time slices: frame fields slice_ticks/limit_left/dec_programmed/save
+     (offsets 304-631, asserted). The DEC handler with chunks 0 and
+     slice_ticks set saves all registers and calls open400i_slice_dispatch
+     (charges the slice, open400i_job_preempt(), new DEC); 1 = limit over
+     -> fault path vector 9. open400i_job_slice_ticks (timebase/50) is set
+     only during a MAXACT run with n > 1; the run ends with DEC reset and
+     context 0.
+   - The scheduler calls user_context_select(slot) before switching in.
+     make check-side-by-side (apps/mi/sidejob.c) and mutation runs (no
+     isolation; no FP restore) fail it.
+   - Next stages: SBMJOB program jobs in MAXACT runs; programs in separate
+     sessions (sessions need their own context; only 4 spaces); a program
+     waiting in a system call (record lock, data queue) gives way already
+     through job_yield.
+   - Stopped by the user on 2026-12-15 partway into stage 2; nothing of
+     stage 2 is in this tree (the tree is the tested stage-1 state, 93
+     checks passed). The plan that was being written: (a) move the
+     console's program-run block in kernel_main (from "const char
+     *job_program_name" to the job-complete lines) into
+     program_selection_run(selection, programs, user_id) returning 1 / 0
+     (load failed) / -1 (cleanup failed), and drop kernel_main's then
+     unused program_size/program_image locals; (b) session_main calls it
+     after user_context_select(0) instead of refusing programs (a session
+     runs only while the console waits at a prompt, outside programs);
+     (c) RUNJOB *ALL MAXACT takes program jobs too: job_slot_program[s]
+     from !JOB_FLAG_SCRIPT, open400i_fiber_main calls a new
+     program_job_run() (load catalog or NAME.PGM into staging, run, save
+     job log, remove from queue, notify), and the start message says
+     "Running N job(s), P of them program jobs" (keep "N script job(s)"
+     when P is 0: check-concurrent-jobs greps it). Then a QEMU check
+     (SBMJOB sidejob twice + MAXACT; CALL sidejob in a port 2424 session),
+     docs and 0.8.6 notes, full regression. After that: step 5,
+     interrupt-driven disk.
+   inquiry replies from another session (done 2026-12-14, WRKINQ and
+   RPYINQ; OPN texts and break messages done 2026-12-13, CHGJOB
+   ENDSEV 2026-12-14).
+2. M5: packed storage; networking gaps (separate remote sessions: text
+   sessions on port 2424 done 2026-12-14 (the SQL service answers while a command runs
    since 2026-12-11: sql_service_tick levels 0/1, statements wait),
    configuration).
+   Order approved by the user on 2026-12-14 (all into 0.8.4): separate
+   remote sessions, then jobs side by side, interrupt-driven disk, screen
+   polish (colours/F4/F1), security leftovers, COBOL/RPG last.
+   Separate sessions, stage 1: done 2026-12-14 (make
+   check-separate-sessions, tools/multi_session_check.py):
+   - TCP port 2424 (NET_SESSION_PORT; host 2323 was already the release
+     run.sh forward to port 23) with NET_SESSION_SLOTS (2) connections
+     after the SQL service's in conns[] (NET_CONN_COUNT); net_service_*
+     slot NET_SERVICE_SLOTS + k - 1 is session k. Port 23 and 5250 keep
+     sharing the console. run.sh forwards 2424.
+   - kernel.c "Separate sessions": session k runs session_main() on its
+     own 64 KiB stack (open400i_fiber_start; open400i_fiber_main checks
+     session_starting). session_current = k routes console_write_bytes
+     and console_read_char to its connection only; tn5250_suspend(1)
+     keeps the 5250 screen model out of it.
+   - Turns: session_give_way() is called from console_read_char when a
+     wait has session_wait_ok set (sign-on prompt, the command prompt
+     "Open400i> ", SNDUSRMSG "Reply: "), never inside a RUNJOB fiber or
+     CALL SCRIPT. The main console then runs sessions_run(), which starts
+     new connections and switches to each session with input waiting; a
+     session switches back at its next wait. A busy command holds all.
+   - State: session_state_move() saves/restores job_state_move() (the
+     job_context_move set, now writing to context_area/context_limit)
+     plus the sign-on, menu, queued-job, capture and identity globals, in
+     session_contexts[k] (8 KiB, checked once at first use). Main console
+     is k = 0. Each session's job number is SESSION_JOB_BASE + k
+     (open400i_job_now: record locks, SQL session id).
+   - Break messages: break_generation counts sends; each session compares
+     its break_seen, then console_show_breaks() shows its own profile's.
+   - SIGNOFF in a session prints "Session ended." and closes the
+     connection; a dropped connection ends it at its next read
+     (session_input_gone). CALL/compiles/program jobs get a refusal.
+   - NETSTAT: "Separate sessions (port 2424): n of 2 in use, started,
+     turns".
+   - Not yet: programs in sessions (needs jobs side by side), 5250 on
+     separate sessions, more than 2, preemption of a busy session.
+   - Inquiry replies from another session: done 2026-12-14 (0.8.6).
+     kernel.c "Waiting inquiries": script_send_user_message lists its
+     wait in waiting_inquiries[4] (number, session, job, the job's user,
+     text, VALUES, DFT); WRKINQ lists those of the user (all for a
+     SECADM), RPYINQ n reply validates and stores the reply; the waiting
+     console_read_reply_for() takes it when no key is waiting.
+     sessions_run() switches to a session whose inquiry got a reply;
+     session_input_gone drops a dead session's entries. RUNJOB of a
+     script job works in a separate session (only program selections are
+     refused). make check-inquiry-sessions.
 3. M1 gaps: disk completion by interrupt (the LAN's interrupt wakes the
    idle sleep since 2026-12-11; QEMU's console has none); machine-check
    recovery (QEMU TCG cannot inject one, so it cannot be tested here).

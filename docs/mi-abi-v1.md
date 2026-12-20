@@ -32,9 +32,19 @@ addresses in the user segment, from 0x10000000. The ELF file was limited to
 2 MiB (32 MiB since 2026-12-07), but its segments (with `.bss`) may now use up to 62 MiB, below
 0x13F00000. The stack is 1 MiB, from 0x13F00000 up to 0x14000000 (one 4 KiB
 page before; the program starts with `r1` 64 bytes below the top). Floating
-point is enabled in user mode (MSR FP); the kernel does not use it, and runs
-one program at a time, so it does not save the registers. Guest RAM must
-reach 320 MiB. A program compiled into a stream file `NAME.PGM` (by
+point is enabled in user mode (MSR FP); the kernel does not use it. Guest
+RAM must reach 320 MiB.
+
+Jobs side by side (2026-12-14). Under `RUNJOB *ALL MAXACT(n)` the programs
+of up to n jobs run at the same time. Each active job has its own address
+space: the same addresses (the segments, the 1 MiB stack, the memory from
+`OPEN400I_SYS_MEMORY`) are backed by 64 MiB of RAM of its own, so job k
+uses 0x10000000 + k * 64 MiB (guest RAM of 512 MiB gives 4 spaces; with
+less, fewer jobs are active at once). A program runs in 20 ms time slices
+from the decrementer; at the end of a slice the kernel saves every
+general-purpose and floating-point register, lets the other jobs run, and
+resumes the program unchanged. Its time limit counts only its own slices.
+Programs need do nothing for this. A program compiled into a stream file `NAME.PGM` (by
 `CRTBNDC`) is run by `CALL NAME` when `NAME` is not in the catalog.
 
 ## System calls

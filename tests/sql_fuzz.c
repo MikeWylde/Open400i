@@ -70,6 +70,10 @@ static struct object *find(const char *name, uint32_t length)
     return NULL;
 }
 
+/* Transactions (2026-12-14): the in-memory store has nothing to group. */
+void object_store_transaction_begin(void) {}
+int object_store_transaction_end(void) { return 0; }
+
 int object_store_get_as(uint32_t user_id, const char *name, uint32_t name_length,
                         void *data, uint32_t capacity)
 {

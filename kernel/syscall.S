@@ -160,6 +160,133 @@ open400i_timeout_vector_handler:
     mfspr   12, 273
     rfid
 1:
+    /*
+     * Time slices (2026-12-14): with frame->slice_ticks (304) set, this is
+     * the end of a slice, not of the time limit. Every register goes to
+     * frame->save (328: r0-r31, then CR, CTR, LR, XER, SRR0, SRR1) and
+     * open400i_slice_dispatch runs on the program's exception stack; it
+     * may give other jobs a turn. 0: resume the program as it was;
+     * otherwise its time limit is over and it ends through the fault path.
+     */
+    ld      11, 304(12)
+    cmpdi   11, 0
+    beq     9f
+    std     0, 328(12)
+    std     1, 336(12)
+    std     2, 344(12)
+    std     3, 352(12)
+    std     4, 360(12)
+    std     5, 368(12)
+    std     6, 376(12)
+    std     7, 384(12)
+    std     8, 392(12)
+    std     9, 400(12)
+    std     10, 408(12)
+    ld      11, 240(12)
+    std     11, 416(12)
+    mfspr   11, 273
+    std     11, 424(12)
+    std     13, 432(12)
+    std     14, 440(12)
+    std     15, 448(12)
+    std     16, 456(12)
+    std     17, 464(12)
+    std     18, 472(12)
+    std     19, 480(12)
+    std     20, 488(12)
+    std     21, 496(12)
+    std     22, 504(12)
+    std     23, 512(12)
+    std     24, 520(12)
+    std     25, 528(12)
+    std     26, 536(12)
+    std     27, 544(12)
+    std     28, 552(12)
+    std     29, 560(12)
+    std     30, 568(12)
+    std     31, 576(12)
+    ld      11, 232(12)
+    std     11, 584(12)
+    ld      11, 248(12)
+    std     11, 592(12)
+    mflr    11
+    std     11, 600(12)
+    mfxer   11
+    std     11, 608(12)
+    mfspr   11, 26
+    std     11, 616(12)
+    mfspr   11, 27
+    std     11, 624(12)
+    mfspr   1, 274
+    clrrdi  1, 1, 4
+    mfspr   2, 275
+    mr      3, 12
+    bl      open400i_slice_dispatch
+    mfspr   12, 272
+    cmpdi   3, 0
+    bne     8f
+    ld      11, 616(12)
+    mtspr   26, 11
+    ld      11, 624(12)
+    mtspr   27, 11
+    ld      11, 600(12)
+    mtlr    11
+    ld      11, 608(12)
+    mtxer   11
+    ld      11, 592(12)
+    mtctr   11
+    ld      11, 584(12)
+    mtcrf   0xFF, 11
+    ld      0, 328(12)
+    ld      1, 336(12)
+    ld      2, 344(12)
+    ld      3, 352(12)
+    ld      4, 360(12)
+    ld      5, 368(12)
+    ld      6, 376(12)
+    ld      7, 384(12)
+    ld      8, 392(12)
+    ld      9, 400(12)
+    ld      10, 408(12)
+    ld      13, 432(12)
+    ld      14, 440(12)
+    ld      15, 448(12)
+    ld      16, 456(12)
+    ld      17, 464(12)
+    ld      18, 472(12)
+    ld      19, 480(12)
+    ld      20, 488(12)
+    ld      21, 496(12)
+    ld      22, 504(12)
+    ld      23, 512(12)
+    ld      24, 520(12)
+    ld      25, 528(12)
+    ld      26, 536(12)
+    ld      27, 544(12)
+    ld      28, 552(12)
+    ld      29, 560(12)
+    ld      30, 568(12)
+    ld      31, 576(12)
+    ld      11, 416(12)
+    ld      12, 424(12)
+    rfid
+8:
+    /* The time limit is over: report the program's own registers. */
+    ld      11, 616(12)
+    mtspr   26, 11
+    ld      11, 624(12)
+    mtspr   27, 11
+    ld      11, 600(12)
+    mtlr    11
+    ld      1, 336(12)
+    ld      2, 344(12)
+    ld      3, 352(12)
+    ld      4, 360(12)
+    ld      5, 368(12)
+    ld      6, 376(12)
+    ld      7, 384(12)
+    ld      8, 392(12)
+9:
     li      0, 9
     b       .Lfault_vector_common
     .size open400i_timeout_vector_handler, .-open400i_timeout_vector_handler
@@ -318,8 +445,9 @@ open400i_user_enter:
      * by user_program_run with the time limit) can stop a runaway program.
      * The kernel itself keeps EE clear: every interrupt clears it, and the
      * resume path restores the supervisor MSR. FP (0x2000, 2026-12-06)
-     * lets programs use the floating-point unit; the kernel never does, and
-     * only one program runs at a time, so its registers need no saving.
+     * lets programs use the floating-point unit; the kernel never does.
+     * Jobs side by side (2026-12-14) save them when a time slice ends
+     * (user_context_select in kernel/user.c).
      */
     ori     0, 0, 0xE030
     mtspr   27, 0

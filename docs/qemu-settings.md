@@ -47,13 +47,21 @@ use. Anything else is untested, so treat it as unsupported.
   back ends (tap, bridge) are untested and would need the same addresses.
 - Services: ICMP echo, UDP echo on port 7, the plain-text remote console on
   TCP port 23, 5250 sessions on TCP port 5250 (one of these two at a time),
-  and the SQL service on TCP port 4400 (2026-12-10; up to 3 connections
-  besides the console's).
+  the SQL service on TCP port 4400 (2026-12-10; up to 3 connections
+  besides the console's), and separate sessions on TCP port 2424
+  (2026-12-14; up to 2, each with its own sign-on and command line).
 - To reach the guest from the host, forward the ports to 127.0.0.1 only:
 
 ```sh
--nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250,hostfwd=tcp:127.0.0.1:4400-:4400
+-nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250,hostfwd=tcp:127.0.0.1:4400-:4400,hostfwd=tcp:127.0.0.1:2424-:2424
 ```
+
+A telnet client on port 2424 (`telnet 127.0.0.1 2424`) gets a separate
+session: its own sign-on, profile, command line and break messages, while
+the console and the port 23 or 5250 client keep theirs. Sessions take
+turns at their prompts, so a long command in one holds the others until
+it finishes. Programs (`CALL`, the compiles, program jobs) run on the
+console only for now.
 
 The SQL service is a line protocol a program or `nc 127.0.0.1 4400` can
 use: the guest asks for a profile and its password, then takes one SQL

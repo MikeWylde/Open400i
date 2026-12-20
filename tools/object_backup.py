@@ -5,6 +5,7 @@
   object_backup.py list BACKUP            print what a backup holds
   object_backup.py restore IMAGE BACKUP   replace the image's object store
   object_backup.py tail IMAGE             print the LBA of the log's end (tests)
+  object_backup.py records IMAGE          print each committed record (tests)
 
 The backup is JSON: a format tag, then one entry per live object with its
 name, owner and group IDs, authority flags, and value (base64). Restore
@@ -25,6 +26,7 @@ import struct
 import sys
 
 SECTOR = 512
+RECORD_LOG: list = []  # (header LBA, flags, operation, name) of each record read
 SELECTOR_FIRST = 16380
 BANK_FIRST = (16384, 20480)
 BANK_SECTORS = 4096
@@ -154,6 +156,7 @@ def replay_with_tail(disk: Disk):
         if (commit[:8] != COMMIT_MAGIC or struct.unpack(">Q", commit[8:16])[0] != sequence
                 or struct.unpack(">I", commit[16:20])[0] != expected or value_hash != expected):
             break
+        RECORD_LOG.append((cursor, flags, operation, name))
         record = (operation, name, (owner, group, (flags & V4_FLAG_MASK) if version >= 3 else 0,
                                     bytes(value[:length])))
         if version == 4 and flags & GROUP_NEXT:
@@ -261,6 +264,12 @@ def main() -> None:
     elif len(args) == 2 and args[0] == "tail":
         # For tests (2026-12-06): where the next append writes its header.
         print(replay_with_tail(Disk(Path(args[1])))[1])
+    elif len(args) == 2 and args[0] == "records":
+        # For tests (2026-12-14): "LBA FLAGS put|delete NAME" per record, in
+        # log order, including groups that never completed.
+        replay_with_tail(Disk(Path(args[1])))
+        for lba, flags, operation, name in RECORD_LOG:
+            print(f"{lba} {flags} {'put' if operation == 1 else 'delete'} {name}")
     elif len(args) == 2 and args[0] == "list":
         for entry in load_backup(Path(args[1])):
             print(f"{entry['name']:<32} owner={entry['owner']:<5} group={entry['group']:<5} "

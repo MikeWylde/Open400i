@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OPEN400I_NAME       "Open400i"
-#define OPEN400I_VERSION    "0.8.3"
+#define OPEN400I_VERSION    "0.8.6"
 /* Shown by SUPPORT (main menu option 9); put the donation page here. */
 /* The project's source repository, shown by ABOUT. */
 #define OPEN400I_SOURCE_URL "https://github.com/MikeWylde/Open400i"
@@ -152,10 +152,16 @@ void net_remote_send_raw(const char *bytes, uint64_t length);
 int net_remote_recv_raw(uint8_t *byte);
 /* The SQL service's TCP connections (port 4400, 2026-12-10). */
 #define NET_SERVICE_SLOTS 3U
+/* Separate text sessions on TCP port 2424 (2026-12-14): net_service_*
+ * slots NET_SERVICE_SLOTS to NET_SERVICE_SLOTS + NET_SESSION_SLOTS - 1. */
+#define NET_SESSION_SLOTS 2U
+#define NET_SESSION_PORT 2424U
+#define NET_CONN_COUNT (1U + NET_SERVICE_SLOTS + NET_SESSION_SLOTS)
 int net_service_connected(uint32_t slot);
 int net_service_event(uint32_t slot, uint8_t peer_ip[4]);
 void net_service_write(uint32_t slot, const char *bytes, uint64_t length);
 int net_service_read(uint32_t slot, uint8_t *byte);
+uint32_t net_service_pending(uint32_t slot);
 void net_service_close(uint32_t slot);
 /* 5250 terminal sessions (kernel/tn5250.c, TCP port 5250). */
 void tn5250_output(const char *bytes, uint64_t length);
@@ -171,6 +177,7 @@ void tn5250_set_message_light(int on);
 int tn5250_read_line(uint32_t row, uint32_t col, uint32_t width, char *text,
                      uint32_t *length);
 int tn5250_active(void);
+void tn5250_suspend(int on);
 int tn5250_wide(void);
 int tn5250_wide_blocks(const uint8_t *light, uint32_t size, uint32_t stride,
                        const char *const *texts, uint32_t text_count);
@@ -368,6 +375,10 @@ int object_store_get(const char *name, uint32_t name_length,
                     void *data, uint32_t capacity);
 int object_store_delete(const char *name, uint32_t name_length);
 uint32_t object_store_recoveries(void);
+/* One command's object writes, committed together (2026-12-14). */
+void object_store_transaction_begin(void);
+int object_store_transaction_end(void);
+uint32_t object_store_transactions(void);
 int object_store_list(void *buffer, uint32_t capacity);
 int profile_store_init(void);
 uint32_t profile_store_count(void);
@@ -450,6 +461,19 @@ int mmu_map_user_range(uintptr_t start, uint64_t length, int readable,
 int mmu_map_user_page(uintptr_t user_address, uintptr_t physical_address,
                       int executable);
 uintptr_t mmu_user_stack_top(void);
+/* Address spaces (2026-12-14): space k maps the user segment to its own
+ * 64 MiB of RAM; space 0 is where programs always ran. */
+#define MMU_SPACES 4U
+uint32_t mmu_space_count(void);
+int mmu_select_space(uint32_t space);
+uint32_t mmu_current_space(void);
+uintptr_t mmu_user_to_physical(uintptr_t user_address);
+/* User contexts (2026-12-14): one per address space; see kernel/user.c. */
+void user_context_select(uint32_t context);
+uint32_t user_context_current(void);
+extern uint64_t open400i_job_slice_ticks;
+extern volatile uint64_t open400i_job_slices;
+void open400i_job_preempt(void);
 void console_write_bytes(const char *bytes, uint64_t length);
 extern volatile uint64_t open400i_memory_base;
 extern volatile uint64_t open400i_memory_size;

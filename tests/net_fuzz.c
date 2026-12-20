@@ -242,9 +242,9 @@ static uint32_t make_frame(void)
         return build_ip(peer, 17U, payload);
     }
     if (kind < 32) { /* SYN to a new connection */
-        static const uint32_t ports[] = {23U, 5250U, 4400U, 4400U, 4400U, 80U};
+        static const uint32_t ports[] = {23U, 5250U, 4400U, 4400U, 4400U, 80U, 2424U, 2424U};
         peer->port = 1024U + below(60000);
-        peer->to_port = ports[below(6)];
+        peer->to_port = ports[below(8)];
         peer->seq = rnd();
         peer->synced = 0;
         uint32_t f = build_tcp(peer, TCP_SYN, peer->seq, 0, 0);
@@ -327,7 +327,7 @@ static void deliver(uint32_t length)
 static void check_state(void)
 {
     if (tci != 0) fail("current connection not put back");
-    for (uint32_t i = 0; i < 1U + NET_SERVICE_SLOTS; ++i) {
+    for (uint32_t i = 0; i < NET_CONN_COUNT; ++i) {
         struct tcp_conn *c = &conns[i];
         if (c->state > TCP_LAST_ACK) fail("connection state out of range");
         if (c->rx_write - c->rx_read > TCP_RX_BYTES) fail("receive buffer overfilled");
@@ -374,7 +374,7 @@ int main(int argc, char **argv)
         uint8_t byte, ip[4];
         static const char text[] = "Row 1\nRow 2: 0123456789 abcdefghij\nOK.\n";
         if (action < 4) {
-            uint32_t slot = below(NET_SERVICE_SLOTS);
+            uint32_t slot = below(NET_SERVICE_SLOTS + NET_SESSION_SLOTS);
             if (net_service_connected(slot)) {
                 net_service_write(slot, text, below(sizeof(text)));
                 ++app_writes;
@@ -386,11 +386,11 @@ int main(int argc, char **argv)
                 ++app_writes;
             }
         } else if (action < 12) {
-            for (uint32_t slot = 0; slot < NET_SERVICE_SLOTS; ++slot)
+            for (uint32_t slot = 0; slot < NET_SERVICE_SLOTS + NET_SESSION_SLOTS; ++slot)
                 while (below(8) != 0 && net_service_read(slot, &byte)) ++app_reads;
             while (below(8) != 0 && net_remote_read(&byte)) ++app_reads;
         } else if (action == 12) {
-            uint32_t slot = below(NET_SERVICE_SLOTS);
+            uint32_t slot = below(NET_SERVICE_SLOTS + NET_SESSION_SLOTS);
             if (net_service_connected(slot)) {
                 net_service_close(slot);
                 ++app_closes;
@@ -401,7 +401,7 @@ int main(int argc, char **argv)
         } else if (action < 17) {
             now += below(4) == 0 ? open400i_timebase_hz : open400i_timebase_hz / 50U;
         }
-        for (uint32_t slot = 0; slot < NET_SERVICE_SLOTS; ++slot)
+        for (uint32_t slot = 0; slot < NET_SERVICE_SLOTS + NET_SESSION_SLOTS; ++slot)
             if (net_service_event(slot, ip) & 1) ++established;
         if (net_remote_event(ip) & 1) ++established;
         check_state();

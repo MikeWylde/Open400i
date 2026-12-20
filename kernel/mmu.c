@@ -43,8 +43,19 @@ struct user_hpte {
     uint64_t avpn;
 };
 
-static struct user_hpte user_hptes[USER_MAPPING_LIMIT];
-static uint32_t user_hpte_count;
+/*
+ * Address spaces (2026-12-14): each of MMU_SPACES has its own VSID for the
+ * user segment (2 + space) and its own 64 MiB of RAM at
+ * USER_SEGMENT_START + space * 64 MiB, so programs of different jobs use
+ * the same addresses without sharing memory. Space 0 maps each page to its
+ * own address, as before. Switching spaces only changes the user segment's
+ * SLB entry; each space keeps its translations in the hash table.
+ */
+#define SPACE_BYTES 0x04000000ULL
+static struct user_hpte user_hptes[MMU_SPACES][USER_MAPPING_LIMIT];
+static uint32_t user_hpte_counts[MMU_SPACES];
+static uint32_t current_space;
+#define user_hpte_count (user_hpte_counts[current_space])
 static int bootstrap_enabled;
 
 extern char __kernel_start[];
@@ -86,7 +97,7 @@ static int map_page(uintptr_t address, uintptr_t physical, uint64_t vsid,
                          : "cr0", "memory");
         if ((int64_t)r3 == H_SUCCESS) {
             if (track_user) {
-                user_hptes[user_hpte_count++] = (struct user_hpte) {
+                user_hptes[current_space][user_hpte_count++] = (struct user_hpte) {
                     .ptex = r4,
                     .avpn = avpn
                 };
@@ -137,7 +148,7 @@ int mmu_enable_bootstrap(void)
     uint64_t kernel_vsid = (1ULL << 12) | SLB_VSID_KP;
     uint64_t kernel_esid = SLB_ESID_VALID;
     /* Segment one uses key 1 for problem state; kernel can copy through key 0. */
-    uint64_t user_vsid = (2ULL << 12) | SLB_VSID_KP;
+    uint64_t user_vsid = ((2ULL + current_space) << 12) | SLB_VSID_KP;
     uint64_t user_esid = USER_SEGMENT_START | SLB_ESID_VALID | 1U;
     __asm__ volatile("slbia\n\tsync\n\t"
                      "slbmte %0,%1\n\t"
@@ -171,7 +182,8 @@ int mmu_map_user_range(uintptr_t start, uint64_t length, int readable,
     uint64_t pp = writable ? HASH_PP_USER_RW : HASH_PP_USER_RO;
     if (!readable) return 0; /* The first process profile requires readable pages. */
     for (; page < end; page += PAGE_SIZE) {
-        if (!map_page(page, page, 2, pp, !executable, 1)) return 0;
+        if (!map_page(page, mmu_user_to_physical(page), 2U + current_space, pp,
+                      !executable, 1)) return 0;
     }
     return 1;
 }
@@ -184,7 +196,7 @@ int mmu_map_user_page(uintptr_t user_address, uintptr_t physical_address,
         (user_address & (PAGE_SIZE - 1U)) != 0 ||
         (physical_address & (PAGE_SIZE - 1U)) != 0)
         return 0;
-    return map_page(user_address, physical_address, 2, HASH_PP_USER_RW,
+    return map_page(user_address, physical_address, 2U + current_space, HASH_PP_USER_RW,
                     !executable, 1);
 }
 
@@ -193,7 +205,7 @@ int mmu_map_user_page(uintptr_t user_address, uintptr_t physical_address,
 int mmu_unmap_user_mappings(void)
 {
     while (user_hpte_count != 0) {
-        const struct user_hpte *entry = &user_hptes[user_hpte_count - 1U];
+        const struct user_hpte *entry = &user_hptes[current_space][user_hpte_count - 1U];
         register uint64_t r3 __asm__("r3") = H_REMOVE;
         register uint64_t r4 __asm__("r4") = H_AVPN;
         register uint64_t r5 __asm__("r5") = entry->ptex;
@@ -214,4 +226,43 @@ int mmu_unmap_user_mappings(void)
 uintptr_t mmu_user_stack_top(void)
 {
     return (uintptr_t)USER_STACK_TOP;
+}
+
+/* Spaces whose RAM exists (at least 1). */
+uint32_t mmu_space_count(void)
+{
+    uint64_t end = open400i_memory_base + open400i_memory_size;
+    uint32_t count = 0;
+    while (count < MMU_SPACES &&
+           USER_SEGMENT_START + (count + 1U) * SPACE_BYTES <= end) ++count;
+    return count == 0 ? 1U : count;
+}
+
+uint32_t mmu_current_space(void)
+{
+    return current_space;
+}
+
+/* Where the running space keeps a user address (the kernel runs untranslated). */
+uintptr_t mmu_user_to_physical(uintptr_t user_address)
+{
+    return user_address + (uintptr_t)(current_space * SPACE_BYTES);
+}
+
+/* Makes space the one programs and system calls use. */
+int mmu_select_space(uint32_t space)
+{
+    if (space >= mmu_space_count()) return 0;
+    if (space == current_space) return 1;
+    current_space = space;
+    if (bootstrap_enabled) {
+        uint64_t user_vsid = ((2ULL + space) << 12) | SLB_VSID_KP;
+        uint64_t user_esid = USER_SEGMENT_START | SLB_ESID_VALID | 1U;
+        __asm__ volatile("slbie %0\n\t"
+                         "slbmte %1,%2\n\t"
+                         "isync"
+                         :: "r"(USER_SEGMENT_START), "r"(user_vsid), "r"(user_esid)
+                         : "memory");
+    }
+    return 1;
 }

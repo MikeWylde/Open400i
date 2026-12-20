@@ -110,6 +110,19 @@ int console_from_program;
 /* The SQL service slot whose statement is running: its output goes there. */
 static int sql_service_output = -1;
 
+/*
+ * Separate sessions (2026-12-14): session_current is 0 on the main console
+ * and k (1 to NET_SESSION_SLOTS) while separate session k runs; its output
+ * and input then go through its TCP connection on port 2424 only. See
+ * sessions_run() below.
+ */
+static uint32_t session_current;
+static int session_wait_ok;        /* this wait may give way to another session */
+static int session_give_way(void);
+static void session_input_gone(void);
+static uint32_t console_job_id;    /* the console's job number for locks and SQL */
+#define SESSION_JOB_BASE 0xFFFF0000U
+
 static void sql_service_tick(int level);
 
 void console_write_bytes(const char *bytes, uint64_t length)
@@ -155,6 +168,10 @@ void console_write_bytes(const char *bytes, uint64_t length)
     if (work_capture_on) {
         for (uint64_t i = 0; i < length && work_capture_length < WORK_CAPTURE_BYTES; ++i)
             work_capture[work_capture_length++] = bytes[i];
+    }
+    if (session_current != 0) {
+        net_service_write(NET_SERVICE_SLOTS + session_current - 1U, bytes, length);
+        return;
     }
     /* A remote console (kernel/net.c, TCP port 23) sees the same output,
      * and the screen model of 5250 sessions (kernel/tn5250.c) follows it. */
@@ -247,6 +264,16 @@ static void console_idle(void)
 
 static int console_read_char(uint8_t *character)
 {
+    if (session_current != 0) {
+        /* A separate session reads its own connection only. */
+        net_poll();
+        sql_service_poll(sql_service_idle ? 2 : 1);
+        uint32_t slot = NET_SERVICE_SLOTS + session_current - 1U;
+        if (!net_service_connected(slot)) session_input_gone();
+        if (net_service_read(slot, character)) return 1;
+        if (session_wait_ok) (void)session_give_way();
+        return 0;
+    }
     net_poll(); /* the network is polled, not interrupt driven */
     sql_service_poll(sql_service_idle ? 2 : 1);
     console_remote_events();
@@ -278,7 +305,11 @@ static int console_read_char(uint8_t *character)
                      :
                      : "memory", "r0", "r8", "r9", "r10", "r11", "r12",
                        "cr0", "ctr", "xer", "lr");
-    if ((long)r3 != 0 || r4 == 0) return net_remote_read(character);
+    if ((long)r3 != 0 || r4 == 0) {
+        if (net_remote_read(character)) return 1;
+        if (session_wait_ok) (void)session_give_way(); /* runs waiting sessions */
+        return 0;
+    }
     uint64_t count = r4 < 16U ? r4 : 16U;
     for (uint32_t i = 0; i < count; ++i)
         typed[i] = (uint8_t)((i < 8U ? r5 : r6) >> (56U - 8U * (i % 8U)));
@@ -356,8 +387,13 @@ static uint32_t console_read_command(char *output, uint32_t capacity)
     }
 }
 
-/* Like console_read_command, but an empty line is a valid answer. */
-static uint32_t console_read_reply(char *output, uint32_t capacity)
+static int inquiry_take_reply(int slot, char *output, uint32_t capacity,
+                              uint32_t *length);
+
+/* Like console_read_command, but an empty line is a valid answer. With
+ * inquiry >= 0 (2026-12-14) a reply that another session gave with
+ * RPYINQ ends the wait too. */
+static uint32_t console_read_reply_for(char *output, uint32_t capacity, int inquiry)
 {
     if (capacity < 2U) return 0;
     tn5250_hint_masked(0);
@@ -365,6 +401,13 @@ static uint32_t console_read_reply(char *output, uint32_t capacity)
     for (;;) {
         uint8_t character = 0;
         if (!console_read_char(&character)) {
+            if (inquiry >= 0) {
+                uint32_t typed = length;
+                if (inquiry_take_reply(inquiry, output, capacity, &length)) {
+                    if (typed != 0) console_write_bytes("\n", 1);
+                    return length;
+                }
+            }
             console_idle();
             continue;
         }
@@ -385,6 +428,12 @@ static uint32_t console_read_reply(char *output, uint32_t capacity)
         output[length++] = (char)character;
         console_write_bytes((const char *)&output[length - 1U], 1);
     }
+}
+
+
+static uint32_t console_read_reply(char *output, uint32_t capacity)
+{
+    return console_read_reply_for(output, capacity, -1);
 }
 
 static uint64_t console_timebase(void)
@@ -2776,8 +2825,30 @@ static void command_display_profile(uint32_t user_id, const char *arguments)
     console_write_text("\n");
 }
 
+/*
+ * Commands that write several objects run as one object-store transaction
+ * (2026-12-14): after a crash either all of their writes are there or
+ * none. command_transaction_end() reports a transaction that failed.
+ */
+/* Ends a command's transaction; says so if its writes were not kept. */
+static void command_transaction_end(void)
+{
+    if (object_store_transaction_end() != 0)
+        console_failure(OPEN400I_MSG_STORAGE,
+                        "Storage error: this command's changes were not kept.\n");
+}
+
 /* CRTUSRPRF name [GROUP n] [SECADM] -- the initial password starts expired. */
+static void command_create_profile_body(uint32_t user_id, const char *arguments);
+
 static void command_create_profile(uint32_t user_id, const char *arguments)
+{
+    object_store_transaction_begin();
+    command_create_profile_body(user_id, arguments);
+    command_transaction_end();
+}
+
+static void command_create_profile_body(uint32_t user_id, const char *arguments)
 {
     if (!command_require_admin(user_id)) return;
     const char *cursor = arguments;
@@ -2851,7 +2922,16 @@ static void command_create_profile(uint32_t user_id, const char *arguments)
 }
 
 /* CHGUSRPRF name RESETPWD|ENABLE|DISABLE */
+static void command_change_profile_body(uint32_t user_id, const char *arguments);
+
 static void command_change_profile(uint32_t user_id, const char *arguments)
+{
+    object_store_transaction_begin();
+    command_change_profile_body(user_id, arguments);
+    command_transaction_end();
+}
+
+static void command_change_profile_body(uint32_t user_id, const char *arguments)
 {
     if (!command_require_admin(user_id)) return;
     const char *cursor = arguments;
@@ -2976,7 +3056,16 @@ static uint32_t command_object_name(const char **cursor, char *name)
 }
 
 /* DLTOBJ library/name: the owner, or a security administrator, may delete. */
+static void command_delete_object_body(uint32_t user_id, const char *arguments);
+
 static void command_delete_object(uint32_t user_id, const char *arguments)
+{
+    object_store_transaction_begin();
+    command_delete_object_body(user_id, arguments);
+    command_transaction_end();
+}
+
+static void command_delete_object_body(uint32_t user_id, const char *arguments)
 {
     char name[OPEN400I_OBJECT_NAME_BYTES];
     const char *cursor = arguments;
@@ -3023,8 +3112,16 @@ static void command_delete_object(uint32_t user_id, const char *arguments)
  * so deleting it never strands someone else's objects in a namespace that no
  * longer exists.
  */
-static void command_delete_library(uint32_t user_id, const char *arguments,
-                                   uint8_t *objects, uint32_t capacity)
+static void command_delete_library_body(uint32_t user_id, const char *arguments, uint8_t *objects, uint32_t capacity);
+
+static void command_delete_library(uint32_t user_id, const char *arguments, uint8_t *objects, uint32_t capacity)
+{
+    object_store_transaction_begin();
+    command_delete_library_body(user_id, arguments, objects, capacity);
+    command_transaction_end();
+}
+
+static void command_delete_library_body(uint32_t user_id, const char *arguments, uint8_t *objects, uint32_t capacity)
 {
     while (*arguments == ' ') ++arguments;
     uint32_t library_length = 0;
@@ -3150,8 +3247,16 @@ static void console_write_owner(uint32_t owner_id, uint32_t width)
  */
 static void console_write_list_name(const char *name);
 
-static void command_object_authority(uint32_t user_id, const char *arguments,
-                                     int grant)
+static void command_object_authority_body(uint32_t user_id, const char *arguments, int grant);
+
+static void command_object_authority(uint32_t user_id, const char *arguments, int grant)
+{
+    object_store_transaction_begin();
+    command_object_authority_body(user_id, arguments, grant);
+    command_transaction_end();
+}
+
+static void command_object_authority_body(uint32_t user_id, const char *arguments, int grant)
 {
     static const char grant_usage[] =
         "Usage: GRTOBJAUT library/name *PUBLIC|*GROUP|profile [*USE|*CHANGE] or AUTL(list)\n";
@@ -3392,8 +3497,16 @@ static void command_work_objects(uint32_t user_id, const char *arguments,
  * entry is removed last, so after a crash or storage error the profile still
  * exists and running the same command again finishes the job.
  */
-static void command_delete_profile(uint32_t user_id, const char *arguments,
-                                   uint8_t *objects, uint32_t capacity)
+static void command_delete_profile_body(uint32_t user_id, const char *arguments, uint8_t *objects, uint32_t capacity);
+
+static void command_delete_profile(uint32_t user_id, const char *arguments, uint8_t *objects, uint32_t capacity)
+{
+    object_store_transaction_begin();
+    command_delete_profile_body(user_id, arguments, objects, capacity);
+    command_transaction_end();
+}
+
+static void command_delete_profile_body(uint32_t user_id, const char *arguments, uint8_t *objects, uint32_t capacity)
 {
     if (!command_require_admin(user_id)) return;
     const char *cursor = arguments;
@@ -3571,6 +3684,7 @@ static void command_delete_profile(uint32_t user_id, const char *arguments,
 #define MSGQ_HEADER_BYTES 12U
 #define MSGQ_ENTRY_BYTES (16U + MSGQ_TEXT_BYTES)
 #define MSGQ_FLAG_READ 1U
+#define MSGQ_FLAG_BREAK 2U /* SNDBRKMSG (2026-12-13): shown at once */
 struct message_entry {
     uint32_t flags;
     uint32_t sender_id;
@@ -3660,7 +3774,16 @@ static void copy_message_entry(struct message_entry *target,
  * Returns 0, -28 when the queue holds MSGQ_MAX unread messages (and, for a
  * *SYSTEM notice, none of them is an older *SYSTEM notice), or an error.
  */
+static int msgq_send_flags(uint32_t to_id, uint32_t from_id, const char *text,
+                           uint32_t flags);
+
 static int msgq_send(uint32_t to_id, uint32_t from_id, const char *text)
+{
+    return msgq_send_flags(to_id, from_id, text, 0U);
+}
+
+static int msgq_send_flags(uint32_t to_id, uint32_t from_id, const char *text,
+                           uint32_t flags)
 {
     if (msgq_load(to_id) != 0) return -5;
     if (message_count == MSGQ_MAX) {
@@ -3675,7 +3798,7 @@ static int msgq_send(uint32_t to_id, uint32_t from_id, const char *text)
         --message_count;
     }
     struct message_entry *entry = &messages[message_count];
-    entry->flags = 0;
+    entry->flags = flags;
     entry->sender_id = from_id;
     for (uint32_t n = 0; n < 8U; ++n) entry->sender_name[n] = 0;
     int sender = profile_store_find_user(from_id);
@@ -3707,11 +3830,49 @@ static uint32_t msgq_unread(uint32_t user_id)
     return unread;
 }
 
+/*
+ * Break messages (2026-12-13): SNDBRKMSG stores the message with the break
+ * flag. If its profile is signed on at the console, the console shows it as
+ * soon as it next waits for a command or a key (console_show_breaks), and
+ * otherwise right after that profile's next sign-on; either way it is then
+ * marked read. break_generation counts break messages sent; each session
+ * looks again when it differs from its break_seen (2026-12-14).
+ */
+static uint32_t break_generation; /* counts break messages sent */
+static uint32_t break_seen;       /* this session's last look (per session) */
+static uint32_t menu_user_id(void);
+
+static void console_show_breaks(void)
+{
+    if (break_seen == break_generation) return;
+    break_seen = break_generation;
+    uint32_t user = menu_user_id();
+    if (user == 0 || msgq_load(user) != 0) return;
+    int changed = 0;
+    for (uint32_t i = 0; i < message_count; ++i) {
+        if ((messages[i].flags & (MSGQ_FLAG_BREAK | MSGQ_FLAG_READ)) != MSGQ_FLAG_BREAK) continue;
+        char sender[9];
+        for (uint32_t n = 0; n < 8U; ++n) sender[n] = messages[i].sender_name[n];
+        sender[8] = '\0';
+        console_write_text("\n*** Break message from ");
+        console_write_text(sender[0] != '\0' ? sender : "*RETIRED");
+        console_write_text(": ");
+        console_write_text(messages[i].text);
+        console_write_text(" ***\n");
+        messages[i].flags |= MSGQ_FLAG_READ;
+        changed = 1;
+    }
+    if (changed) (void)msgq_save(user);
+}
+
+static int msgq_send_break;
+
 /* Prints why a send failed; returns 1 on success. */
 static int msgq_send_reporting(uint32_t to_id, const char *to_name,
                                uint32_t from_id, const char *text)
 {
-    int result = msgq_send(to_id, from_id, text);
+    int result = msgq_send_flags(to_id, from_id, text, msgq_send_break ? MSGQ_FLAG_BREAK : 0U);
+    if (result == 0 && msgq_send_break) ++break_generation; /* every session looks */
     if (result == 0) return 1;
     console_write_text(result == -28 ? "Message queue full (all unread) for "
                                      : "Could not save message for ");
@@ -3784,8 +3945,27 @@ static void job_notify_completion(uint32_t user_id, uint32_t job_id,
  * SNDMSG TOUSR(profile) text  or  SNDMSG TOUSR(*ALL) text.
  * Returns 1 when the arguments used TOUSR (handled), 0 otherwise so a script
  * can treat plain "SNDMSG text" as a line for its job log.
+ * SNDBRKMSG (2026-12-13) takes the same arguments and sends break messages.
  */
+static int command_send_message_kind(uint32_t user_id, const char *arguments);
+
 static int command_send_message(uint32_t user_id, const char *arguments)
+{
+    msgq_send_break = 0;
+    return command_send_message_kind(user_id, arguments);
+}
+
+static int command_send_break_message(uint32_t user_id, const char *arguments)
+{
+    msgq_send_break = 1;
+    int handled = command_send_message_kind(user_id, arguments);
+    msgq_send_break = 0;
+    if (!handled)
+        console_failure(OPEN400I_MSG_INPUT, "Usage: SNDBRKMSG TOUSR(profile|*ALL) text\n");
+    return handled;
+}
+
+static int command_send_message_kind(uint32_t user_id, const char *arguments)
 {
     while (*arguments == ' ') ++arguments;
     static const char keyword[] = "TOUSR(";
@@ -3804,13 +3984,17 @@ static int command_send_message(uint32_t user_id, const char *arguments)
     }
     target[length] = '\0';
     if (*p != ')' || length == 0) {
-        console_failure(OPEN400I_MSG_INPUT, "Usage: SNDMSG TOUSR(profile|*ALL) text\n");
+        console_failure(OPEN400I_MSG_INPUT, msgq_send_break
+                        ? "Usage: SNDBRKMSG TOUSR(profile|*ALL) text\n"
+                        : "Usage: SNDMSG TOUSR(profile|*ALL) text\n");
         return 1;
     }
     ++p;
     while (*p == ' ') ++p;
     if (*p == '\0') {
-        console_failure(OPEN400I_MSG_INPUT, "Usage: SNDMSG TOUSR(profile|*ALL) text\n");
+        console_failure(OPEN400I_MSG_INPUT, msgq_send_break
+                        ? "Usage: SNDBRKMSG TOUSR(profile|*ALL) text\n"
+                        : "Usage: SNDMSG TOUSR(profile|*ALL) text\n");
         return 1;
     }
     uint32_t text_length = 0;
@@ -3822,7 +4006,7 @@ static int command_send_message(uint32_t user_id, const char *arguments)
             sent += (uint32_t)msgq_send_reporting(profile->user_id,
                                                   profile->name, user_id, p);
         }
-        console_write_text("Message sent to ");
+        console_write_text(msgq_send_break ? "Break message sent to " : "Message sent to ");
         console_write_u32(sent);
         console_write_text(" profile(s).\n");
     } else {
@@ -3833,7 +4017,7 @@ static int command_send_message(uint32_t user_id, const char *arguments)
         }
         const struct open400i_user_profile *profile = profile_store_get((uint32_t)index);
         if (msgq_send_reporting(profile->user_id, profile->name, user_id, p))
-            console_write_text("Message sent.\n");
+            console_write_text(msgq_send_break ? "Break message sent.\n" : "Message sent.\n");
     }
     if (text_length + 1U > MSGQ_TEXT_BYTES)
         console_write_text("(Message text was cut to 79 characters.)\n");
@@ -3855,7 +4039,8 @@ static void command_display_messages(uint32_t user_id)
     int changed = 0;
     for (uint32_t i = 0; i < message_count; ++i) {
         int unread = (messages[i].flags & MSGQ_FLAG_READ) == 0U;
-        console_write_text(unread ? "  NEW  From " : "       From ");
+        console_write_text(unread ? "  NEW  " : "       ");
+        console_write_text((messages[i].flags & MSGQ_FLAG_BREAK) != 0U ? "Break from " : "From ");
         char sender[9];
         for (uint32_t n = 0; n < 8U; ++n) sender[n] = messages[i].sender_name[n];
         sender[8] = '\0';
@@ -3922,6 +4107,7 @@ static uint8_t script_objects[OPEN400I_OBJECT_LIST_MAX_BYTES];
 #define SCRIPT_CLEANUP_FAILED (-4)
 #define SCRIPT_COMMAND_FAILED (-6) /* an object command reported an error */
 #define SCRIPT_ERROR (-5)          /* a script error stops the job (status 4) */
+#define SCRIPT_ENDSEV_REACHED (-9) /* CHGJOB ENDSEV(): status 5 */
 
 /*
  * Splits "name [PARM(p1 p2 ...)] [RTNVAL(&var)]" for CALL: copies the
@@ -4192,6 +4378,8 @@ static int script_dispatch(uint32_t user_id, const char *command,
         }
         return 0;
     }
+    if ((arguments = command_argument(command, "SNDBRKMSG")) != 0)
+        return command_send_break_message(user_id, arguments) ? 0 : SCRIPT_COMMAND_FAILED;
     command_completed = 0;
     if ((arguments = command_argument(command, "CRTLIB")) != 0) {
         command_create_library(user_id, arguments);
@@ -8272,7 +8460,16 @@ static void console_write_list_name(const char *name)
  * object with one. Up to 8 lists of 16 profiles. Unlike IBM i there is no
  * *PUBLIC entry on a list, no *EXCLUDE, and no *AUTLMGT.
  */
+static void command_authorization_list_body(uint32_t user_id, const char *arguments, int which);
+
 static void command_authorization_list(uint32_t user_id, const char *arguments, int which)
+{
+    object_store_transaction_begin();
+    command_authorization_list_body(user_id, arguments, which);
+    command_transaction_end();
+}
+
+static void command_authorization_list_body(uint32_t user_id, const char *arguments, int which)
 {
     static const char usage[] =
         "Usage: CRTAUTL name, DLTAUTL name, ADDAUTLE name profile [*USE|*CHANGE], RMVAUTLE name profile, DSPAUTL [name]\n";
@@ -9092,7 +9289,7 @@ static void job_yield(void);
 
 uint32_t open400i_job_now(void)
 {
-    return console_capture_active ? script_job_number : 0U;
+    return console_capture_active ? script_job_number : console_job_id;
 }
 
 /* Record locks wait this long in scripts (2026-12-10). */
@@ -9151,6 +9348,10 @@ static int record_lock_wait(uint32_t user_id, const char *name, uint32_t length,
  * message data types (the data is words) and no CCSID.
  * Layout: the line "O4MF0001", then one line per description,
  * "ID SEV text" (SEV two digits), in the order they were added.
+ *
+ * MSGF(*SYSTEM) (2026-12-13) is the system's own message file, built into
+ * the kernel: a text for each OPN ID a failing command sets. It cannot be
+ * changed; RTVMSG takes it when MSGF() is left out and the ID is OPNnnnn.
  */
 static int message_id_valid(char *text);
 #define MSGF_TEXT_MAX 80U
@@ -9159,9 +9360,42 @@ static char msgf_buffer[OPEN400I_OBJECT_MAX_BYTES];
 static uint32_t msgf_used;
 static const char msgf_magic[] = "O4MF0001\n";
 
+static const char msgf_system[] =
+    "O4MF0001\n"
+    "OPN0001 30 Command &1 failed.\n"
+    "OPN0002 30 &1 was not found.\n"
+    "OPN0003 30 Called program or script &1 failed.\n"
+    "OPN0005 50 Storage error while working on &1.\n"
+    "OPN0013 40 Not authorized to &1.\n"
+    "OPN0016 20 Record &2 of &1 is locked by another job.\n"
+    "OPN0017 20 &1 already exists.\n"
+    "OPN0022 30 Input for &1 is not valid.\n"
+    "OPN0028 40 &1 is full.\n"
+    "OPN0039 30 Library &1 is not empty.\n"
+    "OPN0061 20 No such record, entry, key or member in &1.\n"
+    "OPN0074 40 &1 is damaged, or not that kind of object.\n"
+    "OPN0090 30 A value is too long for &1.\n";
+
+static int msgf_is_system(const char *name, uint32_t length)
+{
+    static const char system_name[] = "*SYSTEM";
+    if (length != 7U) return 0;
+    for (uint32_t i = 0; i < 7U; ++i) {
+        char c = name[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != system_name[i]) return 0;
+    }
+    return 1;
+}
+
 /* Loads a message file; 0, or a negative result after printing why. */
 static int msgf_load(uint32_t user_id, const char *name, uint32_t length, int quiet)
 {
+    if (msgf_is_system(name, length)) {
+        msgf_used = sizeof(msgf_system) - 1U;
+        for (uint32_t i = 0; i <= msgf_used; ++i) msgf_buffer[i] = msgf_system[i];
+        return 0;
+    }
     int result = object_store_get_as(user_id, name, length, msgf_buffer,
                                      sizeof(msgf_buffer) - 1U);
     if (result < 0) {
@@ -9260,7 +9494,7 @@ static void command_message_file(uint32_t user_id, const char *arguments, int wh
 {
     static const char usage[] =
         "Usage: CRTMSGF library/name; ADDMSGD MSGID(abcnnnn) MSGF(library/name) MSG(text) [SEV(0-99)] [CHG(*YES)];\n"
-        "  RMVMSGD MSGID(abcnnnn) MSGF(library/name); DSPMSGD MSGF(library/name) [MSGID(abcnnnn)]\n";
+        "  RMVMSGD MSGID(abcnnnn) MSGF(library/name); DSPMSGD MSGF(library/name|*SYSTEM) [MSGID(abcnnnn)]\n";
     char name[OPEN400I_OBJECT_NAME_BYTES];
     uint32_t length;
     if (which == 0) {
@@ -9297,8 +9531,17 @@ static void command_message_file(uint32_t user_id, const char *arguments, int wh
         return;
     }
     const char *cursor = raw;
-    length = command_object_name(&cursor, name);
-    if (length == 0) return;
+    if (msgf_is_system(raw, (uint32_t)got)) {
+        if (which != 3) {
+            console_failure(OPEN400I_MSG_AUTH, "The system message file cannot be changed.\n");
+            return;
+        }
+        for (uint32_t i = 0; i <= 7U; ++i) name[i] = "*SYSTEM"[i];
+        length = 7U;
+    } else {
+        length = command_object_name(&cursor, name);
+        if (length == 0) return;
+    }
     char id[12];
     got = script_keyword_value(arguments, "MSGID", id, sizeof(id));
     if ((got == -1 && which != 3) || (got != -1 && (got <= 0 || !message_id_valid(id)))) {
@@ -9399,7 +9642,16 @@ static void command_message_file(uint32_t user_id, const char *arguments, int wh
                                  : "Message description added.\n");
 }
 
+static void command_record_file_body(uint32_t user_id, const char *arguments, int which);
+
 static void command_record_file(uint32_t user_id, const char *arguments, int which)
+{
+    object_store_transaction_begin();
+    command_record_file_body(user_id, arguments, which);
+    command_transaction_end();
+}
+
+static void command_record_file_body(uint32_t user_id, const char *arguments, int which)
 {
     if (which >= 22) {
         command_message_file(user_id, arguments, which - 22);
@@ -9407,7 +9659,7 @@ static void command_record_file(uint32_t user_id, const char *arguments, int whi
     }
     if (which == 19) {
         /* A script job's statements belong to that job; the console's to 0. */
-        uint32_t session = console_capture_active ? script_job_number : 0U;
+        uint32_t session = console_capture_active ? script_job_number : console_job_id;
         if (sql_execute(user_id, session, arguments)) command_completed = 1;
         return;
     }
@@ -10174,6 +10426,14 @@ static void command_display_reply_list(void)
 #define INQUIRY_DEFAULT 1U
 #define INQUIRY_REPLY_LIST 2U
 static uint32_t script_inquiry_mode;
+/*
+ * CHGJOB ENDSEV(n|*NONE) (2026-12-14): a command failure that no MONMSG
+ * catches ends the job when its severity is n or more. *NONE (100, the
+ * start of every job) keeps the old rule: object commands report and the
+ * job goes on.
+ */
+#define SCRIPT_ENDSEV_NONE 100U
+static uint32_t script_end_severity = SCRIPT_ENDSEV_NONE;
 
 /*
  * CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL) (scripts, 2026-12-06): who answers
@@ -10185,15 +10445,34 @@ static uint32_t script_inquiry_mode;
  */
 static int script_change_job(const char *arguments)
 {
-    char raw[12];
+    static const char usage[] =
+        "Usage: CHGJOB [INQMSGRPY(*RQD|*DFT|*SYSRPYL)] [ENDSEV(0-99|*NONE)]\n";
+    char raw[12], severity_text[12];
     int got = script_keyword_value(arguments, "INQMSGRPY", raw, sizeof(raw));
-    if (got > 0 && command_equals(raw, "*RQD")) script_inquiry_mode = INQUIRY_REQUIRED;
-    else if (got > 0 && command_equals(raw, "*DFT")) script_inquiry_mode = INQUIRY_DEFAULT;
-    else if (got > 0 && command_equals(raw, "*SYSRPYL")) script_inquiry_mode = INQUIRY_REPLY_LIST;
-    else {
-        console_failure(OPEN400I_MSG_INPUT, "Usage: CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL)\n");
+    int got_severity = script_keyword_value(arguments, "ENDSEV", severity_text,
+                                            sizeof(severity_text));
+    uint32_t mode = script_inquiry_mode, end_severity = script_end_severity;
+    if (got > 0 && command_equals(raw, "*RQD")) mode = INQUIRY_REQUIRED;
+    else if (got > 0 && command_equals(raw, "*DFT")) mode = INQUIRY_DEFAULT;
+    else if (got > 0 && command_equals(raw, "*SYSRPYL")) mode = INQUIRY_REPLY_LIST;
+    else if (got != -1 || got_severity == -1) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
         return 0;
     }
+    if (got_severity != -1) {
+        int32_t value = 0;
+        if (got_severity > 0 && command_equals(severity_text, "*NONE"))
+            end_severity = SCRIPT_ENDSEV_NONE;
+        else if (got_severity > 0 && script_parse_integer(severity_text, &value) &&
+                 value >= 0 && value <= 99)
+            end_severity = (uint32_t)value;
+        else {
+            console_failure(OPEN400I_MSG_INPUT, usage);
+            return 0;
+        }
+    }
+    script_inquiry_mode = mode;
+    script_end_severity = end_severity;
     return 1;
 }
 
@@ -10286,10 +10565,212 @@ static uint32_t inquiry_automatic_reply(const char *id, const char *message,
  * The question and the reply are in the job log. MSGID(abcnnnn) (since
  * 2026-12-06) names the inquiry for the system reply list, which answers
  * it when the job ran CHGJOB INQMSGRPY(*SYSRPYL); *DFT answers with DFT.
- * Unlike IBM i the question always goes to the console running RUNJOB
- * (there is no TOMSGQ), the ID is not looked up in a message file, and
- * nothing else runs while the job waits.
+ * Unlike IBM i the question goes to the console or session running RUNJOB
+ * (there is no TOMSGQ), and the ID is not looked up in a message file.
+ * Since 2026-12-14 other sessions run while the job waits, and one of them
+ * may answer with RPYINQ (see "Waiting inquiries" above).
  */
+/*
+ * Waiting inquiries (2026-12-14): a SNDUSRMSG ... MSGRPY() that waits for
+ * the operator is listed here, so that another session (a separate
+ * session on port 2424, or the console when a session's job asks) can
+ * answer it: WRKINQ lists them, RPYINQ n reply answers one. Only the job's
+ * own profile or a security administrator sees and answers an inquiry. The
+ * reply is checked against VALUES() when it is given, and the waiting job
+ * takes it at its next look (console_read_reply_for). Kept in kernel
+ * memory only; not saved with a session.
+ */
+#define INQUIRY_WAITING_MAX 4U
+struct waiting_inquiry {
+    uint32_t number;      /* 0: free */
+    uint32_t session;     /* 0: the console, k: separate session k */
+    uint32_t job;
+    uint32_t user_id;     /* the job's profile */
+    char message[64];
+    char words[8][11];
+    uint32_t word_count;
+    char fallback[11];
+    char reply[34];
+    uint32_t reply_length;
+    int replied;
+    uint32_t replied_by;
+};
+static struct waiting_inquiry waiting_inquiries[INQUIRY_WAITING_MAX];
+static uint32_t waiting_inquiry_next;
+static uint32_t waiting_inquiry_answers; /* replies given from elsewhere */
+
+static void inquiry_copy(char *to, const char *from, uint32_t capacity)
+{
+    uint32_t i = 0;
+    for (; from[i] != '\0' && i + 1U < capacity; ++i) to[i] = from[i];
+    to[i] = '\0';
+}
+
+/* Lists the job's inquiry; returns its slot, or -1 if the list is full. */
+static int inquiry_wait_add(const char *message, char words[8][11], uint32_t word_count,
+                            const char *fallback)
+{
+    for (uint32_t i = 0; i < INQUIRY_WAITING_MAX; ++i) {
+        struct waiting_inquiry *w = &waiting_inquiries[i];
+        if (w->number != 0) continue;
+        if (++waiting_inquiry_next == 0) waiting_inquiry_next = 1;
+        w->number = waiting_inquiry_next;
+        w->session = session_current;
+        w->job = script_job_number;
+        w->user_id = script_job_user_id;
+        inquiry_copy(w->message, message, sizeof(w->message));
+        for (uint32_t k = 0; k < 8U; ++k)
+            inquiry_copy(w->words[k], k < word_count ? words[k] : "", sizeof(w->words[k]));
+        w->word_count = word_count;
+        inquiry_copy(w->fallback, fallback, sizeof(w->fallback));
+        w->replied = 0;
+        w->reply_length = 0;
+        return (int)i;
+    }
+    return -1;
+}
+
+static void inquiry_wait_remove(int slot)
+{
+    if (slot >= 0 && (uint32_t)slot < INQUIRY_WAITING_MAX)
+        waiting_inquiries[slot].number = 0;
+}
+
+/* Drops the inquiries of a session that ended. */
+static void inquiry_wait_drop_session(uint32_t session)
+{
+    for (uint32_t i = 0; i < INQUIRY_WAITING_MAX; ++i)
+        if (waiting_inquiries[i].number != 0 && waiting_inquiries[i].session == session)
+            waiting_inquiries[i].number = 0;
+}
+
+/* Has session k an inquiry with a reply to take? */
+static int inquiry_reply_ready(uint32_t session)
+{
+    for (uint32_t i = 0; i < INQUIRY_WAITING_MAX; ++i)
+        if (waiting_inquiries[i].number != 0 && waiting_inquiries[i].session == session &&
+            waiting_inquiries[i].replied) return 1;
+    return 0;
+}
+
+static int inquiry_take_reply(int slot, char *output, uint32_t capacity, uint32_t *length)
+{
+    struct waiting_inquiry *w = &waiting_inquiries[slot];
+    if (w->number == 0 || !w->replied) return 0;
+    w->replied = 0;
+    uint32_t n = 0;
+    for (; n < w->reply_length && n + 1U < capacity; ++n) output[n] = w->reply[n];
+    output[n] = '\0';
+    *length = n;
+    console_write_text(output);
+    console_write_text("  (reply from ");
+    int index = profile_store_find_user(w->replied_by);
+    console_write_text(index >= 0 ? profile_store_get((uint32_t)index)->name : "another profile");
+    console_write_text(" in another session)\n");
+    return 1;
+}
+
+static int inquiry_visible(const struct waiting_inquiry *w, uint32_t user_id)
+{
+    return w->number != 0 && (w->user_id == user_id || profile_store_is_admin(user_id));
+}
+
+/* WRKINQ: the inquiries waiting for a reply that this profile may answer. */
+static void command_work_inquiries(uint32_t user_id)
+{
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < INQUIRY_WAITING_MAX; ++i) {
+        const struct waiting_inquiry *w = &waiting_inquiries[i];
+        if (!inquiry_visible(w, user_id)) continue;
+        if (shown++ == 0) console_write_text("Inquiries waiting for a reply:\n");
+        console_write_text("  ");
+        console_write_u32(w->number);
+        console_write_text(") job ");
+        console_write_u32(w->job);
+        console_write_text(" of ");
+        int index = profile_store_find_user(w->user_id);
+        console_write_text(index >= 0 ? profile_store_get((uint32_t)index)->name : "?");
+        if (w->session == 0) {
+            console_write_text(", at the console");
+        } else {
+            console_write_text(", in session ");
+            console_write_u32(w->session);
+        }
+        if (w->session == session_current) console_write_text(" (this one)");
+        console_write_text(": ");
+        console_write_text(w->message);
+        console_write_text("\n");
+        if (w->word_count != 0) {
+            console_write_text("     Replies:");
+            for (uint32_t k = 0; k < w->word_count; ++k) {
+                console_write_text(" ");
+                console_write_text(w->words[k]);
+            }
+            if (w->fallback[0] != '\0') {
+                console_write_text("  Default: ");
+                console_write_text(w->fallback);
+            }
+            console_write_text("\n");
+        }
+    }
+    if (shown == 0) console_write_text("No inquiries are waiting for you.\n");
+    else console_write_text("RPYINQ number reply answers one.\n");
+}
+
+static int inquiry_reply_allowed(char words[8][11], uint32_t word_count,
+                                 const char *reply, uint32_t length);
+
+/* RPYINQ number reply: answers a waiting inquiry from here. */
+static void command_reply_inquiry(uint32_t user_id, const char *arguments)
+{
+    static const char usage[] = "Usage: RPYINQ number reply (WRKINQ lists the numbers)\n";
+    uint32_t number = 0, digits = 0;
+    while (*arguments == ' ') ++arguments;
+    while (*arguments >= '0' && *arguments <= '9' && digits < 9U) {
+        number = number * 10U + (uint32_t)(*arguments - '0');
+        ++arguments;
+        ++digits;
+    }
+    while (*arguments == ' ') ++arguments;
+    char reply[34];
+    uint32_t length = 0;
+    while (arguments[length] != '\0' && length + 1U < sizeof(reply)) {
+        reply[length] = script_upper(arguments[length]);
+        ++length;
+    }
+    int too_long = arguments[length] != '\0';
+    while (length != 0 && reply[length - 1U] == ' ') --length;
+    reply[length] = '\0';
+    if (digits == 0 || number == 0 || length == 0 || too_long) {
+        console_failure(OPEN400I_MSG_INPUT, usage);
+        return;
+    }
+    struct waiting_inquiry *w = 0;
+    for (uint32_t i = 0; i < INQUIRY_WAITING_MAX && w == 0; ++i)
+        if (waiting_inquiries[i].number == number) w = &waiting_inquiries[i];
+    if (w == 0 || !inquiry_visible(w, user_id)) {
+        console_failure(OPEN400I_MSG_NOTFOUND, "No such inquiry is waiting for you.\n");
+        return;
+    }
+    if (w->replied) {
+        console_failure(OPEN400I_MSG_INPUT, "That inquiry already has a reply on its way.\n");
+        return;
+    }
+    if (!inquiry_reply_allowed(w->words, w->word_count, reply, length)) {
+        console_failure(OPEN400I_MSG_INPUT, "Reply not valid; use one of the replies listed.\n");
+        return;
+    }
+    for (uint32_t i = 0; i <= length; ++i) w->reply[i] = reply[i];
+    w->reply_length = length;
+    w->replied_by = user_id;
+    w->replied = 1;
+    ++waiting_inquiry_answers;
+    console_write_text("Reply sent to job ");
+    console_write_u32(w->job);
+    console_write_text(".\n");
+    command_completed = 1;
+}
+
 static int script_send_user_message(const char *arguments)
 {
     static const char usage[] =
@@ -10416,10 +10897,19 @@ static int script_send_user_message(const char *arguments)
     if (automatic_length != 0 &&
         script_store_keyword(arguments, "MSGRPY", automatic, automatic_length) == 1)
         return 0;
+    int listed = inquiry_wait_add(message, words, word_count, fallback);
+    if (listed >= 0) {
+        console_write_text("  Another session can answer: RPYINQ ");
+        console_write_u32(waiting_inquiries[listed].number);
+        console_write_text(" reply\n");
+    }
     for (;;) {
         char reply[34];
         console_write_text("Reply: ");
-        uint32_t length = console_read_reply(reply, sizeof(reply));
+        int wait_before = session_wait_ok;
+        session_wait_ok = 1; /* other sessions run while the job waits */
+        uint32_t length = console_read_reply_for(reply, sizeof(reply), listed);
+        session_wait_ok = wait_before;
         for (uint32_t i = 0; i < length; ++i) reply[i] = script_upper(reply[i]);
         if (length == 0 && fallback[0] != '\0') {
             for (length = 0; fallback[length] != '\0' && length + 1U < sizeof(reply); ++length)
@@ -10435,7 +10925,10 @@ static int script_send_user_message(const char *arguments)
             continue;
         }
         /* script_store_keyword explains a reply that does not fit and asks again. */
-        if (script_store_keyword(arguments, "MSGRPY", reply, length) == 1) return 0;
+        if (script_store_keyword(arguments, "MSGRPY", reply, length) == 1) {
+            inquiry_wait_remove(listed);
+            return 0;
+        }
     }
 }
 
@@ -10523,9 +11016,15 @@ static int script_retrieve_message(const char *arguments)
     data[0] = '\0';
     int got_id = script_keyword_value(arguments, "MSGID", id, sizeof(id));
     int got_file = script_keyword_value(arguments, "MSGF", raw, sizeof(raw));
+    /* An OPN ID without MSGF() is the system's (2026-12-13). */
+    if (got_file == -1 && got_id > 0 && message_id_valid(id) &&
+        id[0] == 'O' && id[1] == 'P' && id[2] == 'N') {
+        for (uint32_t i = 0; i <= 7U; ++i) raw[i] = "*SYSTEM"[i];
+        got_file = 7;
+    }
     if (got_id <= 0 || !message_id_valid(id) || got_file <= 0 ||
         script_substitute(raw, file) != 0) {
-        console_failure(OPEN400I_MSG_INPUT, "Usage: RTVMSG MSGID(abcnnnn) MSGF(library/name) [MSGDTA(words)] [MSG(&name)] [SEV(&name)]\n");
+        console_failure(OPEN400I_MSG_INPUT, "Usage: RTVMSG MSGID(abcnnnn) [MSGF(library/name|*SYSTEM)] [MSGDTA(words)] [MSG(&name)] [SEV(&name)]\n");
         return SCRIPT_ERROR;
     }
     int got = script_keyword_value(arguments, "MSGDTA", raw, sizeof(raw));
@@ -11411,9 +11910,27 @@ static uint32_t script_run_body(uint32_t user_id, int length,
                     console_write_text(" not monitored.\n");
                 }
                 /* A command failure goes on past MONMSG steps that did not
-                 * match; a CALL failure stops the job below. */
+                 * match, unless it reaches CHGJOB ENDSEV(); a CALL failure
+                 * stops the job below. */
                 position = scan;
-                if (step == SCRIPT_COMMAND_FAILED) step = 0;
+                if (step == SCRIPT_COMMAND_FAILED) {
+                    uint32_t severity = message_severity(message_id);
+                    if (severity >= script_end_severity) {
+                        char id_text[7];
+                        message_id_format(message_id, id_text);
+                        console_write_text("Message ");
+                        console_write_bytes(id_text, 7);
+                        console_write_text(" (severity ");
+                        console_write_u32(severity);
+                        console_write_text(") reached ENDSEV(");
+                        console_write_u32(script_end_severity);
+                        console_write_text("); job ended.\n");
+                        script_last_message_id = message_id;
+                        step = SCRIPT_ENDSEV_REACHED;
+                    } else {
+                        step = 0;
+                    }
+                }
             }
         }
         if (step == 0 && script_if_state == SCRIPT_IF_TRUE_DO &&
@@ -11490,7 +12007,7 @@ static uint32_t script_run_body(uint32_t user_id, int length,
                 console_write_text(unmatched_monitor
                     ? "Job stopped (no matching MONMSG after the CALL).\n"
                     : "Job stopped (no MONMSG after the CALL).\n");
-            exit_status = 3;
+            exit_status = step == SCRIPT_ENDSEV_REACHED ? 5 : 3;
             if (step == SCRIPT_CLEANUP_FAILED) cleanup_failed = 1;
             break;
         }
@@ -11772,6 +12289,7 @@ static int script_job_run(uint32_t user_id, uint32_t job_id,
     script_job_user_id = user_id;
     script_job_number = job_id;
     script_inquiry_mode = INQUIRY_REQUIRED;
+    script_end_severity = SCRIPT_ENDSEV_NONE;
     uint64_t job_start = console_timebase();
     /* Read with the job's own authority: a script you cannot read won't run. */
     int length = object_store_get_as(user_id, script_name, name_length,
@@ -11831,11 +12349,14 @@ static int script_job_run(uint32_t user_id, uint32_t job_id,
  * cooperative and runs on the console's own stack: each job runs one step
  * and gives way to the next active job (round robin); a job waiting in
  * DLYJOB or RCVDTAQ ... WAIT() gives way until its time is up or an entry
- * arrives. A step that runs a program, asks the operator (inquiries,
- * screens) or calls another script (CALL SCRIPT, to its end) holds the
- * others until it finishes. Unlike IBM i there are no subsystems, no
- * preemption of script steps, no priorities and no WRKACTJOB: the console
- * waits for the whole run.
+ * arrives. A program (CALL in a script) runs in 20 ms time slices since
+ * 2026-12-14: at the end of each the others get a turn
+ * (open400i_job_preempt), and each job's program has its own address space
+ * and context (user_context_select, kernel/user.c). A step that asks the
+ * operator (inquiries, screens) or calls another script (CALL SCRIPT, to
+ * its end) holds the others until it finishes. Unlike IBM i there are no
+ * subsystems, no priorities and no WRKACTJOB: the console waits for the
+ * whole run.
  */
 #define JOB_SLOTS 4U
 #define JOB_STACK_BYTES 32768U
@@ -11864,12 +12385,17 @@ static int jobs_cleanup_failed;
 static uint32_t jobs_switches;
 static uint32_t jobs_most_active;
 
+/* Where context_move() keeps state: a job's area, or a session's. */
+static uint8_t *context_area;
+static uint32_t context_limit;
+
 static void context_move(void *global, uint32_t size, uint32_t slot,
                          uint32_t *offset, int save)
 {
+    (void)slot;
     uint8_t *bytes = (uint8_t *)global;
-    uint8_t *area = job_contexts[slot] + *offset;
-    if (*offset + size > JOB_CONTEXT_BYTES) return; /* checked at start */
+    uint8_t *area = context_area + *offset;
+    if (*offset + size > context_limit) { *offset += size; return; } /* checked at start */
     for (uint32_t i = 0; i < size; ++i) {
         if (save) area[i] = bytes[i];
         else bytes[i] = area[i];
@@ -11877,9 +12403,18 @@ static void context_move(void *global, uint32_t size, uint32_t slot,
     *offset += size;
 }
 
+static uint32_t job_state_move(uint32_t slot, int save);
+
 /* Saves (save = 1) or restores the interpreter state of the job in slot;
  * returns the bytes the state takes. */
 static uint32_t job_context_move(uint32_t slot, int save)
+{
+    context_area = job_contexts[slot];
+    context_limit = JOB_CONTEXT_BYTES;
+    return job_state_move(slot, save);
+}
+
+static uint32_t job_state_move(uint32_t slot, int save)
 {
     uint32_t at = 0;
     context_move(script_buffer, sizeof(script_buffer), slot, &at, save);
@@ -11901,6 +12436,7 @@ static uint32_t job_context_move(uint32_t slot, int save)
     context_move(&script_job_user_id, sizeof(script_job_user_id), slot, &at, save);
     context_move(&script_job_number, sizeof(script_job_number), slot, &at, save);
     context_move(&script_inquiry_mode, sizeof(script_inquiry_mode), slot, &at, save);
+    context_move(&script_end_severity, sizeof(script_end_severity), slot, &at, save);
     context_move(&script_last_message_id, sizeof(script_last_message_id), slot, &at, save);
     context_move(&unmatched_monitor, sizeof(unmatched_monitor), slot, &at, save);
     context_move(&script_if_state, sizeof(script_if_state), slot, &at, save);
@@ -11931,8 +12467,28 @@ static void job_yield(void)
                           scheduler_stack_pointer);
 }
 
+/*
+ * A program's time slice is over (open400i_slice_dispatch, kernel/user.c,
+ * 2026-12-14): the other active jobs get a turn, as at a script step. Not
+ * inside CALL SCRIPT (its caller's state is not per job) or outside a
+ * MAXACT run.
+ */
+void open400i_job_preempt(void)
+{
+    if (job_current >= JOB_SLOTS || script_call_depth != 0) return;
+    ++jobs_switches;
+    open400i_fiber_switch(&job_stack_pointer[job_current], scheduler_stack_pointer);
+}
+
+static int session_starting;
+static void session_main(uint32_t k);
+
 void open400i_fiber_main(void)
 {
+    if (session_starting) {
+        session_starting = 0;
+        session_main(session_current); /* does not return */
+    }
     uint32_t slot = job_current;
     open400i_job_time_limit_seconds = job_slot_limit[slot];
     if (script_job_run(jobs_user_id, job_slot_id[slot], job_slot_script[slot],
@@ -12002,6 +12558,16 @@ static int jobs_run_concurrent(uint32_t user_id, uint32_t maxact,
         console_write_u32(skipped_programs);
         console_write_text(" program job(s) stay queued for RUNJOB.\n");
     }
+    /* One address space per active job (2026-12-14). */
+    if (maxact > mmu_space_count()) {
+        maxact = mmu_space_count();
+        console_write_text("Memory allows ");
+        console_write_u32(maxact);
+        console_write_text(" active job(s) at once.\n");
+    }
+    /* Programs of jobs side by side run in 20 ms slices. */
+    open400i_job_slice_ticks = maxact > 1 ? open400i_timebase_hz / 50U : 0;
+    uint64_t slices_before = open400i_job_slices;
     /* The console's own interpreter state (none is running now). */
     jobs_user_id = user_id;
     jobs_programs = programs;
@@ -12047,6 +12613,7 @@ static int jobs_run_concurrent(uint32_t user_id, uint32_t maxact,
         }
         turn = (s + 1U) % maxact;
         (void)job_context_move(s, 0);
+        user_context_select(s); /* its program context and address space */
         job_current = s;
         open400i_fiber_switch(&scheduler_stack_pointer, job_stack_pointer[s]);
         job_current = JOB_SLOTS;
@@ -12057,13 +12624,20 @@ static int jobs_run_concurrent(uint32_t user_id, uint32_t maxact,
     console_capture_length = 0;
     open400i_job_time_limit_seconds = 0;
     script_inquiry_mode = INQUIRY_REQUIRED;
+    script_end_severity = SCRIPT_ENDSEV_NONE;
+    user_context_select(0);
+    open400i_job_slice_ticks = 0;
+    /* A slice may have left the decrementer short; the idle sleep reads it. */
+    __asm__ volatile("mtspr 22,%0" :: "r"(0x7FFFFFFFULL) : "memory");
     console_write_text("RUNJOB *ALL MAXACT finished: ");
     console_write_u32(started);
     console_write_text(" job(s), at most ");
     console_write_u32(jobs_most_active);
     console_write_text(" active at once, ");
     console_write_u32(jobs_switches);
-    console_write_text(" turn(s) given way.\n");
+    console_write_text(" turn(s) given way, ");
+    console_write_u32((uint32_t)(open400i_job_slices - slices_before));
+    console_write_text(" program time slice(s).\n");
     return jobs_cleanup_failed ? 0 : -1;
 }
 
@@ -12241,7 +12815,16 @@ static void command_display_password_rules(void)
  * them in SYSTEM/SETTINGS. Existing passwords are not checked again, but
  * EXPDAYS applies to them at their next sign-on.
  */
+static void command_change_password_rules_body(uint32_t user_id, const char *arguments);
+
 static void command_change_password_rules(uint32_t user_id, const char *arguments)
+{
+    object_store_transaction_begin();
+    command_change_password_rules_body(user_id, arguments);
+    command_transaction_end();
+}
+
+static void command_change_password_rules_body(uint32_t user_id, const char *arguments)
 {
     if (!command_require_admin(user_id)) return;
     char raw[8];
@@ -12344,6 +12927,8 @@ static void console_write_ip(const uint8_t ip[4])
     }
 }
 
+static void netstat_sessions(void);
+
 static void command_netstat(void)
 {
     if (!net_ready()) {
@@ -12378,7 +12963,8 @@ static void command_netstat(void)
     console_write_text(", UDP echoed: ");
     console_write_u32(counts.udp_echoed);
     console_write_text("\n  Services: ICMP echo, UDP echo (port 7), remote console (TCP port 23),\n"
-                       "    5250 sessions (TCP port 5250), SQL service (TCP port 4400)\n");
+                       "    5250 sessions (TCP port 5250), SQL service (TCP port 4400),\n"
+                       "    separate sessions (TCP port 2424)\n");
     console_write_text("  Remote console: ");
     int mode = net_remote_mode();
     if (mode == 2) console_write_text("5250 session");
@@ -12400,6 +12986,7 @@ static void command_netstat(void)
     console_write_text(" signed on, ");
     console_write_u32(sql_service_waited);
     console_write_text(" statement(s) waited for a command\n");
+    netstat_sessions();
 }
 
 /* Parses a.b.c.d; returns the text after it, or 0. */
@@ -12524,6 +13111,10 @@ static void command_display_system_status(void)
         /* Remounts after a storage error since boot (2026-12-06). */
         console_write_text("  Storage recoveries: ");
         console_write_u32(object_store_recoveries());
+        console_write_text("\n");
+        /* Commands whose writes went to disk as one group (2026-12-14). */
+        console_write_text("  Object transactions: ");
+        console_write_u32(object_store_transactions());
         console_write_text("\n");
         /* Object-store disk commands since boot; one command moves up to
          * 8 sectors and up to 4 commands are in flight at once (2026-12-06). */
@@ -13964,6 +14555,238 @@ static int cobol_next_step(const struct open400i_program_entry *programs,
 
 static int boot_menu_select_program(
     const struct open400i_program_entry *programs, uint32_t program_count,
+    uint32_t user_id);
+
+/*
+ * Separate sessions (2026-12-14, stage 1 of plan M5's separate remote
+ * sessions). A telnet client on TCP port 2424 gets a session of its own:
+ * its own sign-on, profile, command line, messages and job number, on its
+ * own kernel stack (a fiber, as for RUNJOB *ALL MAXACT). Up to
+ * NET_SESSION_SLOTS at once. Port 23 and port 5250 still share the main
+ * console. Sessions take turns: one runs while the others wait at the
+ * sign-on prompt, the command prompt (not the menus) or a SNDUSRMSG
+ * inquiry; a session busy with a command holds the others until it
+ * reaches such a wait. Programs (CALL, the compiles, program jobs) run on
+ * the main console only, until jobs run side by side. SIGNOFF ends the
+ * session and closes the connection. Session state that lives in kernel
+ * globals moves in and out of session_contexts on each switch
+ * (session_state_move), with the script interpreter's state.
+ */
+#define SESSION_STACK_BYTES 65536U
+#define SESSION_CONTEXT_BYTES 8192U
+#define SESSION_FREE 0U
+#define SESSION_NEW 1U
+#define SESSION_RUNNING 2U
+#define SESSION_DONE 3U
+
+static uint8_t session_stacks[NET_SESSION_SLOTS + 1U][SESSION_STACK_BYTES] __attribute__((aligned(16)));
+static uint8_t session_contexts[NET_SESSION_SLOTS + 1U][SESSION_CONTEXT_BYTES];
+static uint64_t session_sp[NET_SESSION_SLOTS + 1U];
+static uint64_t session_main_sp;
+static uint32_t session_state[NET_SESSION_SLOTS + 1U];
+static uint32_t sessions_started, sessions_switches;
+static const struct open400i_program_entry *session_programs;
+static uint32_t session_program_count;
+static uint32_t console_identity_user, console_identity_group;
+
+/* Moves session k's own kernel state out of (save) or into the globals. */
+static uint32_t session_state_move(uint32_t k, int save)
+{
+    context_area = session_contexts[k];
+    context_limit = SESSION_CONTEXT_BYTES;
+    uint32_t at = job_state_move(0, save);
+    context_move(&console_session_profile, sizeof(console_session_profile), 0, &at, save);
+    context_move(&signon_waiting, sizeof(signon_waiting), 0, &at, save);
+    context_move(&signon_redraw, sizeof(signon_redraw), 0, &at, save);
+    context_move(&signon_displays, sizeof(signon_displays), 0, &at, save);
+    context_move(&menu_active, sizeof(menu_active), 0, &at, save);
+    context_move(&menu_depth, sizeof(menu_depth), 0, &at, save);
+    context_move(menu_stack, sizeof(menu_stack), 0, &at, save);
+    context_move(&work_kind, sizeof(work_kind), 0, &at, save);
+    context_move(&selected_queued_job_id, sizeof(selected_queued_job_id), 0, &at, save);
+    context_move(&selected_job_is_queued, sizeof(selected_job_is_queued), 0, &at, save);
+    context_move(&run_all_remaining, sizeof(run_all_remaining), 0, &at, save);
+    context_move(&run_all_started, sizeof(run_all_started), 0, &at, save);
+    context_move(&cobol_step_pending, sizeof(cobol_step_pending), 0, &at, save);
+    context_move(&spool_capture_on, sizeof(spool_capture_on), 0, &at, save);
+    context_move(&work_capture_on, sizeof(work_capture_on), 0, &at, save);
+    context_move(&sql_service_idle, sizeof(sql_service_idle), 0, &at, save);
+    context_move(&session_wait_ok, sizeof(session_wait_ok), 0, &at, save);
+    context_move(&console_job_id, sizeof(console_job_id), 0, &at, save);
+    context_move(&break_seen, sizeof(break_seen), 0, &at, save);
+    context_move(&console_identity_user, sizeof(console_identity_user), 0, &at, save);
+    context_move(&console_identity_group, sizeof(console_identity_group), 0, &at, save);
+    return at;
+}
+
+/* The state a new session starts from. */
+static void session_fresh_state(uint32_t k)
+{
+    for (uint32_t i = 0; i < SESSION_CONTEXT_BYTES; ++i) session_contexts[k][i] = 0;
+    (void)session_state_move(k, 0); /* all zero */
+    console_session_profile = -1;
+    work_kind = -1;
+    script_inquiry_mode = INQUIRY_REQUIRED;
+    script_end_severity = SCRIPT_ENDSEV_NONE;
+    console_job_id = SESSION_JOB_BASE + k;
+    break_seen = break_generation;
+}
+
+static void session_prepare(uint32_t k)
+{
+    register uint64_t toc __asm__("r2");
+    uint64_t top = ((uint64_t)(uintptr_t)(session_stacks[k] + SESSION_STACK_BYTES) - 256U) &
+                   ~(uint64_t)15U;
+    uint64_t frame = top - 224U;
+    uint64_t *words = (uint64_t *)(uintptr_t)frame;
+    for (uint32_t i = 0; i < 224U / 8U; ++i) words[i] = 0;
+    words[0] = top;
+    words[192U / 8U] = toc;
+    words[208U / 8U] = (uint64_t)(uintptr_t)open400i_fiber_start;
+    *(uint64_t *)(uintptr_t)top = 0;
+    session_sp[k] = frame;
+}
+
+/* From the main console: lets session k run until it waits or ends. */
+static void session_switch_to(uint32_t k)
+{
+    (void)session_state_move(0, 1);
+    if (session_state[k] == SESSION_NEW) {
+        session_fresh_state(k);
+        session_starting = 1;
+        session_state[k] = SESSION_RUNNING;
+    } else {
+        (void)session_state_move(k, 0);
+    }
+    session_current = k;
+    tn5250_suspend(1);
+    (void)user_program_set_identity(console_identity_user, console_identity_group);
+    ++sessions_switches;
+    open400i_fiber_switch(&session_main_sp, session_sp[k]);
+    if (session_state[k] != SESSION_DONE) (void)session_state_move(k, 1);
+    session_current = 0;
+    tn5250_suspend(0);
+    (void)session_state_move(0, 0);
+    (void)user_program_set_identity(console_identity_user, console_identity_group);
+}
+
+/* Main console: start and run the sessions that have something to do.
+ * Returns 1 if one ran. */
+static int sessions_run(void)
+{
+    int ran = 0;
+    static int size_checked, size_bad;
+    if (!size_checked) {
+        size_checked = 1;
+        size_bad = session_state_move(0, 1) > SESSION_CONTEXT_BYTES;
+        if (size_bad) console_write_text("Session context area too small; port 2424 is off.\n");
+    }
+    if (size_bad) return 0;
+    for (uint32_t k = 1; k <= NET_SESSION_SLOTS; ++k) {
+        uint32_t slot = NET_SERVICE_SLOTS + k - 1U;
+        uint8_t ip[4];
+        int event = net_service_event(slot, ip);
+        if ((event & 1) && session_state[k] == SESSION_FREE && net_service_connected(slot)) {
+            session_prepare(k);
+            session_state[k] = SESSION_NEW;
+            ++sessions_started;
+        }
+        if (session_state[k] == SESSION_FREE) continue;
+        if (session_state[k] != SESSION_NEW && net_service_connected(slot) &&
+            net_service_pending(slot) == 0 && !inquiry_reply_ready(k)) continue;
+        session_switch_to(k);
+        ran = 1;
+        if (session_state[k] == SESSION_DONE) {
+            net_service_close(slot);
+            session_state[k] = SESSION_FREE;
+        }
+    }
+    return ran;
+}
+
+/* Gives the other sessions a turn at a wait where that is safe. */
+static int session_give_way(void)
+{
+    if (job_current < JOB_SLOTS || script_call_depth != 0) return 0;
+    if (session_current == 0) return sessions_run();
+    open400i_fiber_switch(&session_sp[session_current], session_main_sp);
+    return 1;
+}
+
+/* The connection of the running session closed: end the session. */
+static void session_input_gone(void)
+{
+    uint32_t k = session_current;
+    if (k == 0) return;
+    sql_session_end(console_job_id);
+    inquiry_wait_drop_session(k);
+    session_state[k] = SESSION_DONE;
+    open400i_fiber_switch(&session_sp[k], session_main_sp);
+    for (;;) {
+    }
+}
+
+static void session_main(uint32_t k)
+{
+    console_write_text("Open400i separate session ");
+    console_write_u32(k);
+    console_write_text(" (it does not share the console; SIGNOFF ends it).\n");
+    session_wait_ok = 1;
+    const struct open400i_user_profile *profile = boot_menu_select_profile();
+    session_wait_ok = 0;
+    if (profile != 0) {
+        console_identity_user = profile->user_id;
+        console_identity_group = profile->group_id;
+        (void)user_program_set_identity(console_identity_user, console_identity_group);
+        break_seen = break_generation - 1U;
+        uint32_t unread = msgq_unread(profile->user_id);
+        if (unread != 0) {
+            console_write_text("You have ");
+            console_write_u32(unread);
+            console_write_text(" new message(s). Use DSPMSG.\n");
+        }
+        for (;;) {
+            int selection = boot_menu_select_program(session_programs, session_program_count,
+                                                     profile->user_id);
+            if (selection == 0) break;
+            if (selection > 0) {
+                console_write_text("Programs (CALL, compiles, program jobs) run on the main "
+                                   "console only for now; a queued job stays queued.\n");
+                user_program_clear_parameters();
+                cobol_step_pending = 0;
+                run_all_remaining = 0;
+                selected_job_is_queued = 0;
+                selected_queued_job_id = 0;
+            }
+        }
+    }
+    session_state[k] = SESSION_DONE;
+    open400i_fiber_switch(&session_sp[k], session_main_sp);
+    for (;;) {
+    }
+}
+
+/* NETSTAT's line on separate sessions (after sessions_run, below). */
+static void netstat_sessions(void)
+{
+    uint32_t open = 0;
+    for (uint32_t k = 1; k <= NET_SESSION_SLOTS; ++k)
+        if (session_state[k] != SESSION_FREE) ++open;
+    console_write_text("  Separate sessions (port ");
+    console_write_u32(NET_SESSION_PORT);
+    console_write_text("): ");
+    console_write_u32(open);
+    console_write_text(" of ");
+    console_write_u32(NET_SESSION_SLOTS);
+    console_write_text(" in use, ");
+    console_write_u32(sessions_started);
+    console_write_text(" started, ");
+    console_write_u32(sessions_switches);
+    console_write_text(" turns\n");
+}
+
+static int boot_menu_select_program(
+    const struct open400i_program_entry *programs, uint32_t program_count,
     uint32_t user_id)
 {
     static const char heading[] =
@@ -14012,11 +14835,14 @@ static int boot_menu_select_program(
             console_write_bytes("\n", 1);
         }
         static const char commands[] =
-            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, DSPMSG, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, CRTMSGF, ADDMSGD, RMVMSGD, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, WRKSPLF, DSPSPLF, DLTSPLF, CPYSPLF, PRTSPLF, STRPRTWTR, ENDPRTWTR, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
+            "Commands: HELP, CRTLIB, WRKLIB, CRTOBJ, ADDLINE, DSPOBJ, WRKOBJ, WRKJOBQ, WRKJOBH, DSPJOB, SBMJOB, RUNJOB, HLDJOB, RLSJOB, ENDJOB, SNDMSG, SNDBRKMSG, DSPMSG, WRKINQ, RPYINQ, CLRMSGQ, DSPSYSSTS, DSPMSGD, WRKRPYLE, ADDRPYLE, RMVRPYLE, DSPAUDLOG, DSPTIME, DSPTIMLMT, CHGTIMLMT, ABOUT, SUPPORT, QRCODE, DSPPWDRULE, CHGPWDRULE, CHGPWD, DLTOBJ, DLTLIB, CHGOBJOWN, GRTOBJAUT, RVKOBJAUT, DSPOBJAUT, CRTAUTL, ADDAUTLE, RMVAUTLE, DSPAUTL, DLTAUTL, SAVLIB, RSTLIB, DSPSAVF, CRTPF, ADDRCD, CHGRCD, DLTRCD, DSPPFM, DSPFFD, CLRPFM, CRTLF, DSPDBR, WRKFILE, CRTDTAQ, SNDDTAQ, DSPDTAQ, CLRDTAQ, WRKDTAQ, CRTMSGF, ADDMSGD, RMVMSGD, SQL, NETSTAT, PING, WRKUSRPRF, DSPUSRPRF, CRTUSRPRF, CHGUSRPRF, DLTUSRPRF, WRKSTMF, DSPSTMF, EDTSTMF, DLTSTMF, WRKSPLF, DSPSPLF, DLTSPLF, CPYSPLF, PRTSPLF, STRPRTWTR, ENDPRTWTR, CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG, SIGNOFF\n";
         console_write_bytes(commands, sizeof(commands) - 1U);
+        console_show_breaks();
         console_write_bytes("Open400i> ", 10);
         sql_service_idle = 1;
+        session_wait_ok = 1;
         (void)console_read_command(command, sizeof(command));
+        session_wait_ok = 0;
         sql_service_idle = 0;
         }
         if (spool_start(command) < 0) continue;
@@ -14085,6 +14911,7 @@ static int boot_menu_select_program(
                 "SBMJOB SCRIPT library/name queues an object holding ';'-separated commands\n"
                 "  (HELP SCRIPT describes the script language).\n"
                 "SNDMSG TOUSR(profile|*ALL) text sends a message; DSPMSG shows yours; CLRMSGQ clears them.\n"
+                "SNDBRKMSG TOUSR(profile|*ALL) text: a break message, shown at once to a signed-on profile.\n"
                 "WRKJOBH lists retained logs; DSPJOB [id] displays a job log.\n"
                 "CHGPWD changes your password. WRKUSRPRF lists user profiles;\n"
                 "  DSPUSRPRF [name] shows one (others' only for administrators).\n"
@@ -14102,6 +14929,8 @@ static int boot_menu_select_program(
                 "  removes, DSPMSGD MSGF(lib/name) [MSGID()] lists.\n"
                 "WRKRPYLE shows the system reply list, which answers inquiries of jobs\n"
                 "  that ran CHGJOB INQMSGRPY(*SYSRPYL).\n"
+                "WRKINQ lists the inquiries of your jobs that wait for a reply, in any\n"
+                "  session; RPYINQ number reply answers one from here.\n"
                 "DSPAUDLOG [n] (administrators) lists sign-ons and security changes.\n"
                 "DSPTIMLMT shows how long a program may run before it is stopped.\n"
                 "DSPPWDRULE shows the rules new passwords must meet.\n"
@@ -14156,7 +14985,7 @@ static int boot_menu_select_program(
             static const char script_help[] =
                 "Command scripts (run with SBMJOB SCRIPT library/name, then RUNJOB):\n"
                 "  Steps are separated by ';' or line ends, up to 95 characters each.\n"
-                "  Allowed: CALL program, SNDMSG, CRTLIB, CRTOBJ, ADDLINE, DSPOBJ, DLTOBJ, DLTLIB,\n"
+                "  Allowed: CALL program, SNDMSG, SNDBRKMSG, CRTLIB, CRTOBJ, ADDLINE, DSPOBJ, DLTOBJ, DLTLIB,\n"
                 "    the compile commands (CRTBNDC, CRTBNDCBL, CRTBNDRPG, CRTSQLCBL, CRTSQLRPG),\n"
                 "    CHGOBJOWN, WRKOBJ, WRKLIB, SBMJOB (queues a later job), and the\n"
                 "    statements below.\n"
@@ -14183,6 +15012,8 @@ static int boot_menu_select_program(
                 "    a line for the operator; with MSGRPY, wait for a reply at the console\n"
                 "  CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL): ask the operator, take DFT, or\n"
                 "    look in the system reply list (WRKRPYLE) first\n"
+                "  CHGJOB ENDSEV(0-99|*NONE): end the job when a command failure that no\n"
+                "    MONMSG catches has that severity or more (DSPMSGD lists them)\n"
                 "  SNDRCVF DSPF(lib/name) [FKEY(&k)] [MODE(*BLOCK)]: show a display file\n"
                 "    and read its IN fields (lines TEXT r c 'text', IN var r c An|Sn,\n"
                 "    OUT var r c An|Sn, each with an optional HI/RI/UL, SFL row rows file\n"
@@ -14236,9 +15067,10 @@ static int boot_menu_select_program(
             continue;
         }
         if (command_equals(command, "SIGNOFF") || command_equals(command, "0")) {
-            sql_session_end(0);
+            sql_session_end(console_job_id);
             audit_record(AUDIT_EVENT_SIGNOFF, user_id, 0, 0U);
-            console_write_bytes("Boot halted by selection\n", 25);
+            if (session_current != 0) console_write_text("Session ended.\n");
+            else console_write_bytes("Boot halted by selection\n", 25);
             return 0;
         }
         const char *arguments = command_argument(command, "CRTOBJ");
@@ -14381,8 +15213,22 @@ static int boot_menu_select_program(
                 console_failure(OPEN400I_MSG_INPUT, "Usage: SNDMSG TOUSR(profile|*ALL) text\n");
             continue;
         }
+        arguments = command_argument(command, "SNDBRKMSG");
+        if (arguments != 0) {
+            (void)command_send_break_message(user_id, arguments);
+            continue;
+        }
         if (command_equals(command, "DSPMSG")) {
             command_display_messages(user_id);
+            continue;
+        }
+        if (command_equals(command, "WRKINQ")) {
+            command_work_inquiries(user_id);
+            continue;
+        }
+        arguments = command_argument(command, "RPYINQ");
+        if (arguments != 0) {
+            command_reply_inquiry(user_id, arguments);
             continue;
         }
         if (command_equals(command, "CLRMSGQ")) {
@@ -14455,7 +15301,8 @@ static int boot_menu_select_program(
                 "  OPN0039  30   library is not empty\n"
                 "  OPN0061  20   no such record, entry, key or list member\n"
                 "  OPN0074  40   damaged, or not that kind of object\n"
-                "  OPN0090  30   value too long for its target\n");
+                "  OPN0090  30   value too long for its target\n"
+                "DSPMSGD MSGF(*SYSTEM) shows their message texts (RTVMSG MSGID(OPNnnnn)).\n");
             continue;
         }
         if (command_equals(command, "DSPTIME")) {
@@ -15231,8 +16078,9 @@ void *page_alloc(void)
      * 0x10000000-0x14000000 (segments, heap and stack; 2026-12-06), so
      * kernel pages never come from there.
      */
-    if (next_free_page >= 0x10000000ULL && next_free_page < 0x14000000ULL) {
-        next_free_page = 0x14000000ULL;
+    if (next_free_page >= 0x10000000ULL &&
+        next_free_page < 0x10000000ULL + MMU_SPACES * 0x04000000ULL) {
+        next_free_page = 0x10000000ULL + MMU_SPACES * 0x04000000ULL; /* spaces, 2026-12-14 */
         if (next_free_page > ram_end - PAGE_SIZE) return 0;
     }
     /* Nor from the program staging area (2026-12-07). */
@@ -15346,7 +16194,7 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
     /* Make early boot observable before adding drivers and a shell. */
     /* These constants are packed in display order for the PAPR hcall ABI. */
     console_write_word(0x4F70656E34303069ULL, 8); /* "Open400i" */
-    console_write_word(0x20302E382E332062ULL, 8); /* " 0.8.3 b" (VERSION) */
+    console_write_word(0x20302E382E362062ULL, 8); /* " 0.8.6 b" (VERSION) */
     console_write_word(0x6F6F746564206F6EULL, 8); /* "ooted on" */
     console_write_word(0x2051454D55207073ULL, 8); /* " QEMU ps" */
     console_write_word(0x65726965730D0A00ULL, 7); /* "eries\r\n" */
@@ -15546,8 +16394,10 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
 
     uint32_t active_user_id = 0;
     if (storage_status == 1) {
+        session_wait_ok = 1;
         const struct open400i_user_profile *selected_profile =
             boot_menu_select_profile();
+        session_wait_ok = 0;
         if (selected_profile == 0 || user_program_set_identity(
                 selected_profile->user_id, selected_profile->group_id) != 0) {
             console_write_bytes("Profile activation failed\n", 26);
@@ -15555,6 +16405,9 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
             storage_status = 0;
         } else {
             active_user_id = selected_profile->user_id;
+            break_seen = break_generation - 1U; /* break messages sent while signed off */
+            console_identity_user = selected_profile->user_id;
+            console_identity_group = selected_profile->group_id;
             uint32_t unread = msgq_unread(active_user_id);
             if (unread != 0) {
                 console_write_text("You have ");
@@ -15565,6 +16418,8 @@ void kernel_main(uint64_t arg0, uint64_t arg1, uintptr_t relocation_delta)
     }
 
     if (storage_status == 1) {
+        session_programs = programs;
+        session_program_count = program_count;
         for (;;) {
             int selection = boot_menu_select_program(programs, program_count,
                                                       active_user_id);

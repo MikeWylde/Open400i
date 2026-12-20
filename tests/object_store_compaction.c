@@ -601,9 +601,50 @@ static int crash_matches(const int state[CRASH_OBJECTS])
     return 1;
 }
 
-static int verify_crash_points(int large)
+/*
+ * Runs the crash workload, in transactions of crash_tx operations when that
+ * is not 0 (2026-12-14). Returns the operations that succeeded; *committed
+ * is how many belong to transactions that ended without an error. With
+ * record_splits, marks crash_split[i] when the store closed a group during
+ * operation i of a transaction (to compact), so the state before it is
+ * durable too.
+ */
+static uint32_t crash_tx;
+static int crash_split[CRASH_OPS + 1U];
+
+static uint32_t crash_run(const uint32_t *op_object, const int *op_version,
+                          uint32_t *committed, int record_splits)
+{
+    uint32_t done = 0;
+    *committed = 0;
+    uint32_t step = crash_tx != 0U ? crash_tx : 1U;
+    for (uint32_t start = 0; start < CRASH_OPS; start += step) {
+        uint32_t end = start + step < CRASH_OPS ? start + step : CRASH_OPS;
+        if (crash_tx != 0U) object_store_transaction_begin();
+        int failed = 0;
+        for (uint32_t i = start; i < end && !failed; ++i) {
+            uint32_t before = object_store_transactions();
+            int r = op_version[i] < 0
+                ? object_store_delete(crash_names[op_object[i]],
+                                      (uint32_t)strlen(crash_names[op_object[i]]))
+                : crash_put(op_object[i], op_version[i]);
+            if (record_splits && crash_tx != 0U && i != start &&
+                object_store_transactions() != before) crash_split[i] = 1;
+            if (r != 0) failed = 1;
+            else ++done;
+        }
+        if (crash_tx != 0U && object_store_transaction_end() != 0) failed = 1;
+        if (failed) break;
+        *committed = end;
+    }
+    return done;
+}
+
+static int verify_crash_points(int large, uint32_t tx)
 {
     crash_large = large;
+    crash_tx = tx;
+    memset(crash_split, 0, sizeof(crash_split));
     memset(test_disk, 0, sizeof(test_disk));
     write_count = 0;
     fail_write_number = 0;
@@ -643,11 +684,11 @@ static int verify_crash_points(int large)
     /* Uninterrupted run: how many writes, and that it compacted. */
     if (object_store_init() != 0) return 0;
     uint32_t base = write_count;
-    for (uint32_t i = 0; i < CRASH_OPS; ++i) {
-        int r = op_version[i] < 0
-            ? object_store_delete(crash_names[op_object[i]], (uint32_t)strlen(crash_names[op_object[i]]))
-            : crash_put(op_object[i], op_version[i]);
-        if (r != 0) { fprintf(stderr, "crash workload op %u failed: %d\n", i, r); return 0; }
+    uint32_t committed = 0;
+    if (crash_run(op_object, op_version, &committed, 1) != CRASH_OPS ||
+        committed != CRASH_OPS) {
+        fputs("crash workload failed\n", stderr);
+        return 0;
     }
     uint32_t total = write_count - base;
     if (object_store_usage(&objects, &capacity, &used, &log_capacity, &bank) != 0 ||
@@ -668,23 +709,24 @@ static int verify_crash_points(int large)
                 tear_write_number = base + k;   /* write k is torn */
                 crash_from = base + k + 1U;
             }
-            uint32_t done = 0;
-            while (done < CRASH_OPS) {
-                int r = op_version[done] < 0
-                    ? object_store_delete(crash_names[op_object[done]],
-                                          (uint32_t)strlen(crash_names[op_object[done]]))
-                    : crash_put(op_object[done], op_version[done]);
-                if (r != 0) break;
-                ++done;
-            }
+            uint32_t done = crash_run(op_object, op_version, &committed, 0);
             crash_from = 0;
             tear_write_number = 0;
             if (object_store_init() < 0) {
                 fprintf(stderr, "remount failed after crash at write %u (mode %u)\n", k, mode);
                 return 0;
             }
-            int ok = crash_matches(states[done]) ||
+            int ok;
+            if (tx == 0U) {
+                ok = crash_matches(states[done]) ||
                      (done < CRASH_OPS && crash_matches(states[done + 1U]));
+            } else {
+                /* Whole transactions only, or up to a group the store closed. */
+                uint32_t next = committed + tx < CRASH_OPS ? committed + tx : CRASH_OPS;
+                ok = crash_matches(states[committed]) || crash_matches(states[next]);
+                for (uint32_t j = committed + 1U; !ok && j < next; ++j)
+                    if (crash_split[j]) ok = crash_matches(states[j]);
+            }
             /* The store takes a new write and keeps it over a remount, and
              * that mount finds a clean tail (no leftovers of the crash). */
             if (ok) {
@@ -702,8 +744,114 @@ static int verify_crash_points(int large)
             ++cases;
         }
     }
-    printf("Crash points%s: %u writes, %u cases, all recovered\n",
-           large ? " (values in parts)" : "", total, cases);
+    uint32_t splits = 0;
+    for (uint32_t j = 0; j <= CRASH_OPS; ++j) splits += crash_split[j] != 0;
+    if (tx != 0U)
+        printf("Crash points in transactions of %u%s: %u writes, %u cases, %u split(s), all whole\n",
+               tx, large ? " (values in parts)" : "", total, cases, splits);
+    else
+        printf("Crash points%s: %u writes, %u cases, all recovered\n",
+               large ? " (values in parts)" : "", total, cases);
+    crash_tx = 0;
+    return 1;
+}
+
+/*
+ * A transaction of 100 puts is closed into groups of at most 96 records:
+ * after a crash at any write, the objects present are a prefix ending at
+ * 0, at a closed group, or at 100. A write error inside a transaction keeps
+ * the store from mounting again until it ends, then drops the unfinished
+ * group (2026-12-14).
+ */
+#define TX_LONG 100U
+static int tx_long_names(uint32_t i, char name[16])
+{
+    return snprintf(name, 16, "TX/O%u", i);
+}
+
+static int verify_transaction_groups(void)
+{
+    memset(test_disk, 0, sizeof(test_disk));
+    write_count = 0;
+    fail_write_number = 0;
+    tear_write_number = 0;
+    crash_from = 0;
+    char name[16];
+    uint8_t bytes[64];
+    if (object_store_init() != 0) return 0;
+    uint32_t base = write_count, before = object_store_transactions();
+    object_store_transaction_begin();
+    uint32_t split = 0;
+    for (uint32_t i = 0; i < TX_LONG; ++i) {
+        uint32_t groups = object_store_transactions();
+        int length = tx_long_names(i, name);
+        if (object_store_put(name, (uint32_t)length, name, (uint32_t)length) != 0) return 0;
+        if (object_store_transactions() != groups) split = i;
+    }
+    if (object_store_transaction_end() != 0 || split == 0 ||
+        object_store_transactions() != before + 2U) {
+        fprintf(stderr, "long transaction: split %u, groups %u\n", split,
+                object_store_transactions() - before);
+        return 0;
+    }
+    uint32_t total = write_count - base;
+    uint32_t cases = 0;
+    for (uint32_t mode = 0; mode < 2U; ++mode) {
+        for (uint32_t k = 1; k <= total; ++k) {
+            memset(test_disk, 0, sizeof(test_disk));
+            if (object_store_init() != 0) return 0;
+            base = write_count;
+            if (mode != 0U) tear_write_number = base + k;
+            crash_from = base + k + 1U;
+            object_store_transaction_begin();
+            for (uint32_t i = 0; i < TX_LONG; ++i) {
+                int length = tx_long_names(i, name);
+                if (object_store_put(name, (uint32_t)length, name, (uint32_t)length) != 0) break;
+            }
+            (void)object_store_transaction_end();
+            crash_from = 0;
+            tear_write_number = 0;
+            if (object_store_init() < 0) return 0;
+            uint32_t present = 0;
+            int prefix = 1;
+            for (uint32_t i = 0; i < TX_LONG; ++i) {
+                int length = tx_long_names(i, name);
+                int got = object_store_get(name, (uint32_t)length, bytes, sizeof(bytes));
+                if (got == length && memcmp(bytes, name, (size_t)length) == 0) {
+                    if (present != i) prefix = 0;
+                    ++present;
+                } else if (got != -2) prefix = 0;
+            }
+            if (!prefix || (present != 0U && present != split && present != TX_LONG)) {
+                fprintf(stderr, "long transaction crash at write %u (mode %u): %u present\n",
+                        k, mode, present);
+                return 0;
+            }
+            ++cases;
+        }
+    }
+    /* A failed write inside a transaction. */
+    memset(test_disk, 0, sizeof(test_disk));
+    if (object_store_init() != 0 || object_store_put("TX/KEEP", 7, "k", 1) != 0) return 0;
+    object_store_transaction_begin();
+    if (object_store_put("TX/A", 4, "a", 1) != 0) return 0;
+    fail_write_number = write_count + 2U; /* the header of TX/B */
+    int failed = object_store_put("TX/B", 4, "b", 1);
+    fail_write_number = 0;
+    int later = object_store_put("TX/C", 4, "c", 1);
+    int ended = object_store_transaction_end();
+    if (failed != -5 || later != -5 || ended != -5 ||
+        object_store_get("TX/KEEP", 7, bytes, sizeof(bytes)) != 1 ||
+        object_store_get("TX/A", 4, bytes, sizeof(bytes)) != -2 ||
+        object_store_get("TX/C", 4, bytes, sizeof(bytes)) != -2 ||
+        object_store_put("TX/D", 4, "d", 1) != 0 || object_store_init() != 0 ||
+        object_store_get("TX/D", 4, bytes, sizeof(bytes)) != 1 ||
+        object_store_get("TX/A", 4, bytes, sizeof(bytes)) != -2) {
+        fprintf(stderr, "failed write in a transaction: %d %d %d\n", failed, later, ended);
+        return 0;
+    }
+    printf("Transaction groups: %u puts in 2 groups (split after %u), %u writes, %u crash cases, failed write dropped\n",
+           TX_LONG, split, total, cases);
     return 1;
 }
 
@@ -1225,10 +1373,14 @@ int main(void)
     if (!verify_large_values()) return 24;
     if (!verify_storage_recovery()) return 25;
     if (!verify_block_batches()) return 26;
-    if (!verify_crash_points(0)) return 27;
+    if (!verify_crash_points(0, 0)) return 27;
     if (!verify_multipart_values()) return 28;
-    if (!verify_crash_points(1)) return 29;
+    if (!verify_crash_points(1, 0)) return 29;
+    if (!verify_crash_points(0, 3)) return 30;
+    if (!verify_crash_points(1, 4)) return 31;
+    if (!verify_crash_points(0, CRASH_OPS)) return 32;
+    if (!verify_transaction_groups()) return 33;
 
-    puts("Object-store compaction, recovery, limits, rewrite-during-compaction, ownership transfer, SYSTEM guard, private authorities, authorization lists, storage-error recovery, and remount OK");
+    puts("Object-store compaction, recovery, limits, rewrite-during-compaction, ownership transfer, SYSTEM guard, private authorities, authorization lists, storage-error recovery, transactions, and remount OK");
     return 0;
 }

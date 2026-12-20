@@ -148,8 +148,18 @@ static void csi_final(char final)
 }
 
 /* Console output: updates the screen model. */
+/* While a separate session runs (2026-12-14), the 5250 screen follows the
+ * main console only: these calls do nothing and tn5250_active() is 0. */
+static int tn5250_suspended;
+
+void tn5250_suspend(int on)
+{
+    tn5250_suspended = on;
+}
+
 void tn5250_output(const char *bytes, uint64_t length)
 {
+    if (tn5250_suspended) return;
     if (!model_ready) model_reset();
     for (uint64_t i = 0; i < length; ++i) {
         char c = bytes[i];
@@ -223,6 +233,7 @@ static int message_light; /* the emulator's message-waiting indicator */
 
 void tn5250_set_message_light(int on)
 {
+    if (tn5250_suspended) return;
     message_light = on;
 }
 
@@ -542,6 +553,7 @@ void tn5250_push_keys(const char *text, uint32_t length)
 int tn5250_hint_masked(int masked)
 {
     int previous = masked_hint;
+    if (tn5250_suspended) return previous;
     masked_hint = masked;
     return previous;
 }
@@ -798,7 +810,7 @@ int tn5250_wide_blocks(const uint8_t *light, uint32_t size, uint32_t stride,
 
 int tn5250_active(void)
 {
-    return net_remote_mode() == 2;
+    return !tn5250_suspended && net_remote_mode() == 2;
 }
 
 void tn5250_counts(uint32_t *screens, uint32_t *records, const char **type)

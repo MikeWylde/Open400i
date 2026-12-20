@@ -22,10 +22,12 @@ with the M5 database and networking work and the M6 5250 sessions; 0.8
 adds the compilers inside Open400i (C, COBOL, RPG, embedded SQL), keyed
 record files and the M6 usability work up to screens for programs (there
 was no 0.7). The patch number counts fixes and smaller additions to that
-state: 0.8.3 (2026-12-11) gathers the work after 0.8.0.
+state: 0.8.3 (2026-12-11) gathers the work after 0.8.0, 0.8.4
+(2026-12-14) the work after 0.8.3, and 0.8.6 the work after 0.8.4 (there
+is no 0.8.5).
 
 The kernel prints the version on its first line
-(`Open400i 0.8.3 booted on QEMU pseries`). That text is in
+(`Open400i 0.8.6 booted on QEMU pseries`). That text is in
 `include/open400i.h` (`OPEN400I_VERSION`) and in the boot line in
 `kernel/kernel.c`, written as packed words. `make release` refuses to run
 when `VERSION` and `OPEN400I_VERSION` differ. `make check-boot` checks the
@@ -45,7 +47,7 @@ boot line against `VERSION`.
    the archives byte for byte.
 5. Run `make release`. It prints the archive's SHA-256. Write that hash
    next to the version wherever the archive is published.
-6. Tag the source with the version (`git tag v0.8.3`) when it is kept in
+6. Tag the source with the version (`git tag v0.8.6`) when it is kept in
    git.
 
 The archive also holds `LICENSE` (MIT) and `THIRD_PARTY_NOTICES.md`. It
@@ -82,3 +84,47 @@ cannot go back to the older kernel. Before upgrading:
 2. Boot the new kernel on the disk and sign on once.
 3. If something is wrong, restore the copy of the image (or restore the
    backup into a fresh disk) and go back to the old kernel.
+
+## 0.8.6 (in progress)
+
+- Inquiry replies from another session: a job waiting at a `SNDUSRMSG`
+  inquiry shows its number, `WRKINQ` lists the waiting inquiries of your
+  jobs (all of them for a security administrator) in every session, and
+  `RPYINQ number reply` answers one from the console or a separate
+  session. The reply is checked against `VALUES()` when it is given, and
+  the waiting job shows who answered.
+- Jobs side by side: under `RUNJOB *ALL MAXACT(n)` the programs that
+  script jobs call run at the same time, in 20 ms time slices. Each job's
+  program has its own memory behind the same addresses and keeps its
+  registers, and a program's time limit counts only its own time. Before,
+  a program held the other jobs until it ended. The summary line of the
+  run counts the time slices.
+- New checks: `make check-inquiry-sessions` and `make check-side-by-side`.
+
+## 0.8.4 (2026-12-14)
+
+- System message texts: `MSGF(*SYSTEM)` is a built-in message file with a
+  text and severity for every `OPN` failure ID. `DSPMSGD MSGF(*SYSTEM)`
+  lists them, and `RTVMSG MSGID(OPNnnnn)` works without `MSGF`. The file
+  cannot be changed.
+- Break messages: `SNDBRKMSG TOUSR(profile|*ALL) text`. A signed-on profile
+  sees the message at its next prompt; otherwise it shows right after the
+  profile's next sign-on. `DSPMSG` marks these "Break from".
+- Object-store transactions: CRTPF, CRTLF, the record commands, SQL
+  statements, SAVLIB and RSTLIB, message files, authorities, authorization
+  lists, profile commands, DLTOBJ and DLTLIB write their objects as one
+  group, so after a crash or a disk error all of a command's writes are
+  there or none. `DSPSYSSTS` counts them ("Object transactions"). A disk
+  used by 0.8.4 should not go back to an older kernel (see
+  docs/object-storage-v1.md, "Transactions").
+- `CHGJOB ENDSEV(n|*NONE)`: a script job ends (status 5) when a command
+  failure that no `MONMSG` catches has severity `n` or more.
+- Separate sessions: a telnet client on TCP port 2424 gets its own sign-on,
+  profile, command line and break messages, up to 2 at once, while the
+  console and the port 23 or 5250 client keep theirs. Sessions take turns
+  at their prompts; programs (`CALL`, compiles) run on the console only
+  for now. `NETSTAT` shows them, and `run.sh` forwards port 2424.
+- New checks: `make check-system-messages`, `make check-transactions`,
+  `make check-end-severity` and `make check-separate-sessions`.
+  The object-store model cuts the power at every write of transactional
+  workloads.

@@ -62,6 +62,7 @@ DTAQ_WORKER = $(BUILD)/mi-dtaq-worker.elf
 SHARED_PAGE_PROGRAM = $(BUILD)/mi-shared-page.elf
 SPIN_PROGRAM = $(BUILD)/mi-spin.elf
 LONGRUN_PROGRAM = $(BUILD)/mi-longrun.elf
+SIDE_PROGRAM = $(BUILD)/mi-sidejob.elf
 USER_PROGRAMS ?= sample=$(USER_SAMPLE)
 USER_PROGRAM_ARGS = $(foreach item,$(USER_PROGRAMS),--program $(item))
 USER_PROGRAM_FILES = $(foreach item,$(USER_PROGRAMS),$(word 2,$(subst =, ,$(item))))
@@ -318,6 +319,13 @@ $(BUILD)/mi-longrun.o: apps/mi/longrun.c include/open400i_abi.h | $(BUILD)
 $(LONGRUN_PROGRAM): $(BUILD)/mi-entry.o $(BUILD)/mi-longrun.o apps/mi/user.ld
 	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-T,apps/mi/user.ld \
 		-o $@ $(BUILD)/mi-entry.o $(BUILD)/mi-longrun.o
+
+$(BUILD)/mi-sidejob.o: apps/mi/sidejob.c include/open400i_abi.h | $(BUILD)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(SIDE_PROGRAM): $(BUILD)/mi-entry.o $(BUILD)/mi-sidejob.o apps/mi/user.ld
+	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-T,apps/mi/user.ld \
+		-o $@ $(BUILD)/mi-entry.o $(BUILD)/mi-sidejob.o
 
 $(SPIN_PROGRAM): $(BUILD)/mi-entry.o $(BUILD)/mi-spin.o apps/mi/user.ld
 	$(CC) -nostdlib -static -Wl,--build-id=none -Wl,-T,apps/mi/user.ld \
@@ -1901,7 +1909,7 @@ check-reply-list: $(TARGET) $(USER_SAMPLE)
 	@grep -aE "^f=N.?$$" $(BUILD)/qemu-rpyl-1.log
 	@test "$$(grep -acE '^Reply: ' $(BUILD)/qemu-rpyl-1.log)" -eq 2
 	@grep -aE "^g=OPN0002/30.?$$" $(BUILD)/qemu-rpyl-1.log
-	@grep -aF "Usage: CHGJOB INQMSGRPY(*RQD|*DFT|*SYSRPYL)" $(BUILD)/qemu-rpyl-1.log
+	@grep -aF "Usage: CHGJOB [INQMSGRPY(*RQD|*DFT|*SYSRPYL)] [ENDSEV(0-99|*NONE)]" $(BUILD)/qemu-rpyl-1.log
 	@! grep -aE "^never.?$$" $(BUILD)/qemu-rpyl-1.log
 	@grep -aF "Job 1 exit status: 0x00000004" $(BUILD)/qemu-rpyl-1.log
 	@grep -aF "Reply list entry 15 removed." $(BUILD)/qemu-rpyl-1.log
@@ -1985,9 +1993,10 @@ check-concurrent-jobs: $(TARGET) $(USER_SAMPLE)
 	@grep -aF "Running 4 script job(s), up to 3 at a time." $(BUILD)/qemu-concurrent.log
 	@python3 -c 'import sys; t=open(sys.argv[1],errors="replace").read(); i=lambda w: t.index("\n"+w); ok=i("prod-start")<i("c1")<i("cons-wait")<i("c3")<i("late-empty")<i("prod-sent")<i("cons-got=hello"); print("order ok" if ok else "order wrong"); sys.exit(0 if ok else 1)' $(BUILD)/qemu-concurrent.log
 	@grep -aE "^late-empty.?$$" $(BUILD)/qemu-concurrent.log
-	@# A program step runs on the job's own stack and holds the others.
+	@# A program step runs on the job's own stack (since 2026-12-14 in time
+	@# slices, see check-side-by-side).
 	@grep -aF "Program exit status: 0x00000000" $(BUILD)/qemu-concurrent.log
-	@grep -aE "^RUNJOB \*ALL MAXACT finished: 4 job\(s\), at most 3 active at once, [0-9]+ turn\(s\) given way\..?$$" $(BUILD)/qemu-concurrent.log
+	@grep -aE "^RUNJOB \*ALL MAXACT finished: 4 job\(s\), at most 3 active at once, [0-9]+ turn\(s\) given way, [0-9]+ program time slice\(s\)\..?$$" $(BUILD)/qemu-concurrent.log
 	@test "$$(grep -acE '^Job [1-4] exit status: 0x00000000' $(BUILD)/qemu-concurrent.log)" -eq 4
 	@# Each job keeps its own log: DSPJOB 1 (the consumer) shows its lines
 	@# only, so cons-got appears twice and the counter's c1 once.
@@ -3009,6 +3018,176 @@ check-sql-fuzz: $(BUILD)/sql-fuzz-test
 
 check-fuzz: check-net-fuzz check-tn5250-fuzz check-sql-fuzz
 
+.PHONY: check-system-messages
+check-system-messages: $(TARGET) $(USER_SAMPLE)
+	@# System message texts and break messages (2026-12-13): DSPMSGD and
+	@# RTVMSG on MSGF(*SYSTEM), which cannot be changed; SNDBRKMSG from the
+	@# console and from a script job shows at the next prompt, and one sent
+	@# to a signed-off profile shows right after its next sign-on.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-sysmsg-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-sysmsg.log --separator '|' \
+		--timeout 200 --choices '1|learnme|learnme|DSPMSGD MSGF(*SYSTEM) MSGID(OPN0017)|DSPMSGD MSGF(*system)|ADDMSGD MSGID(OPN0099) MSGF(*SYSTEM) MSG(x)|CRTLIB DEMO|CRTOBJ DEMO/RM DCL VAR(&T) LEN(32);DCL VAR(&S) TYPE(*DEC) LEN(2)|ADDLINE DEMO/RM RTVMSG MSGID(OPN0017) MSGDTA(DEMO/A) MSG(&T) SEV(&S);SNDMSG sys=&T/&S|ADDLINE DEMO/RM SNDBRKMSG TOUSR(STUDENT) job says hello|SBMJOB SCRIPT DEMO/RM|RUNJOB|SNDBRKMSG TOUSR(STUDENT) console break|SNDBRKMSG TOUSR(GUEST) for guest later|SNDBRKMSG TOUSR(NOBODY) x|SNDBRKMSG oops|DSPMSG|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-sysmsg-test.img) -kernel $(TARGET)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-sysmsg2.log --separator '|' \
+		--timeout 200 --choices '2|guest1|guest1|DSPMSG|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-sysmsg-test.img) -kernel $(TARGET)
+	@L=$(BUILD)/qemu-sysmsg.log; set -e; \
+	grep -aF "Timer interrupt OK" $$L; \
+	grep -aE "^  OPN0017  20   &1 already exists..?$$" $$L; \
+	grep -aE "^  OPN0090  30   A value is too long for &1..?$$" $$L; \
+	grep -aF "The system message file cannot be changed." $$L; \
+	grep -aE "sys=DEMO/A already exists./20.?$$" $$L; \
+	grep -aE "^\*\*\* Break message from STUDENT: job says hello \*\*\*.?$$" $$L; \
+	grep -aE "^\*\*\* Break message from STUDENT: console break \*\*\*.?$$" $$L; \
+	test "$$(grep -acE '^\*\*\* Break message from STUDENT: console break' $$L)" -eq 1; \
+	test "$$(grep -acE '^Break message sent..?$$' $$L)" -eq 3; \
+	grep -aF "Profile not found." $$L; \
+	grep -aF "Usage: SNDBRKMSG TOUSR(profile|*ALL) text" $$L; \
+	grep -aE "^       Break from STUDENT: console break.?$$" $$L; \
+	grep -aE "^\*\*\* Break message from STUDENT: for guest later \*\*\*.?$$" $(BUILD)/qemu-sysmsg2.log; \
+	echo "System messages OK"
+
+.PHONY: check-transactions
+check-transactions: $(TARGET) $(USER_SAMPLE)
+	@# Object-store transactions (2026-12-14): CRTLF writes the physical file
+	@# and then the logical file as one transaction. A probe run on a copy of
+	@# the disk finds where the second write's header goes; QEMU's blkdebug
+	@# then fails that write. Neither change may remain: DSPDBR shows no
+	@# logical file, now and after a reboot, and CRTLF works again.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-tx-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-tx-1.log \
+		--timeout 120 --choices '1,learnme,learnme,CRTLIB DEMO,CRTPF DEMO/CUST FIELDS(ID:S4 NAME:A10) KEYFLD(ID),DSPSYSSTS,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-tx-test.img) -kernel $(TARGET)
+	@cp $(BUILD)/qemu-tx-test.img $(BUILD)/qemu-tx-probe.img
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-tx-probe.log \
+		--timeout 120 --choices '1,learnme,CRTLF DEMO/BYNAME PFILE(DEMO/CUST) KEYFLD(NAME),SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-tx-probe.img) -kernel $(TARGET)
+	@grep -aF "Logical file created over" $(BUILD)/qemu-tx-probe.log
+	@lba=$$(python3 tools/object_backup.py records $(BUILD)/qemu-tx-probe.img | python3 tests/pick_tx_record.py) && \
+		printf '[inject-error]\nevent = "write_aio"\nerrno = "5"\nsector = "%s"\nonce = "on"\n' $$lba > $(BUILD)/qemu-tx.cfg
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-tx-2.log \
+		--timeout 120 --choices '1,learnme,CRTLF DEMO/BYNAME PFILE(DEMO/CUST) KEYFLD(NAME),DSPDBR DEMO/CUST,DSPSYSSTS,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		-drive file=blkdebug:$(BUILD)/qemu-tx.cfg:$(BUILD)/qemu-tx-test.img,if=scsi,format=raw \
+		-kernel $(TARGET)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-tx-3.log \
+		--timeout 120 --choices '1,learnme,DSPDBR DEMO/CUST,CRTLF DEMO/BYNAME PFILE(DEMO/CUST) KEYFLD(NAME),DSPDBR DEMO/CUST,DSPSYSSTS,SIGNOFF' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-tx-test.img) -kernel $(TARGET)
+	@set -e; B=$(BUILD); \
+	grep -aF "Timer interrupt OK" $$B/qemu-tx-1.log; \
+	grep -aE "^  Object transactions: [1-9][0-9]*.?$$" $$B/qemu-tx-1.log; \
+	grep -aF "Storage error: this command's changes were not kept." $$B/qemu-tx-2.log; \
+	grep -aE "^Files built over DEMO/CUST: 0.?$$" $$B/qemu-tx-2.log; \
+	grep -aE "^  Storage recoveries: 1.?$$" $$B/qemu-tx-2.log; \
+	! grep -aF "Logical file created over" $$B/qemu-tx-2.log; \
+	! grep -aF "Incomplete object tail ignored" $$B/qemu-tx-3.log; \
+	test "$$(grep -acE '^Files built over DEMO/CUST: 0.?$$' $$B/qemu-tx-3.log)" -eq 1; \
+	grep -aF "Logical file created over" $$B/qemu-tx-3.log; \
+	grep -aE "^Files built over DEMO/CUST: 1.?$$" $$B/qemu-tx-3.log; \
+	grep -aE "^  Storage recoveries: 0.?$$" $$B/qemu-tx-3.log; \
+	echo "Transactions OK"
+
+.PHONY: check-end-severity
+check-end-severity: $(TARGET) $(USER_SAMPLE)
+	@# CHGJOB ENDSEV (2026-12-14): an unmonitored command failure of that
+	@# severity or more ends the job (status 5); lower ones and monitored
+	@# ones go on; the next job starts with ENDSEV(*NONE) again.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-endsev-test.img --program sample=$(USER_SAMPLE)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-endsev.log --separator '|' \
+		--timeout 200 --choices '1|learnme|learnme|CRTLIB DEMO|CRTOBJ DEMO/SA CHGJOB ENDSEV(40);DSPOBJ DEMO/NONE;SNDMSG after-30|ADDLINE DEMO/SA CHGJOB ENDSEV(30);DSPOBJ DEMO/NONE;MONMSG MSGID(OPN0002);SNDMSG monitored-ok|ADDLINE DEMO/SA DSPOBJ DEMO/NONE;SNDMSG must-not-run|CRTOBJ DEMO/SB DSPOBJ DEMO/NONE;SNDMSG second-job-goes-on|CRTOBJ DEMO/SC CHGJOB ENDSEV(100)|SBMJOB SCRIPT DEMO/SA|SBMJOB SCRIPT DEMO/SB|SBMJOB SCRIPT DEMO/SC|RUNJOB *ALL|SIGNOFF' -- \
+		$(QEMU) $(QEMU_ARGS) $(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-endsev-test.img) -kernel $(TARGET)
+	@L=$(BUILD)/qemu-endsev.log; set -e; \
+	grep -aF "Timer interrupt OK" $$L; \
+	grep -aE "^after-30.?$$" $$L; \
+	grep -aE "^monitored-ok.?$$" $$L; \
+	grep -aE "^Message OPN0002 \(severity 30\) reached ENDSEV\(30\); job ended..?$$" $$L; \
+	! grep -aE "^must-not-run.?$$" $$L; \
+	grep -aE "^Job [0-9]+ exit status: 0x00000005.?$$" $$L; \
+	grep -aE "^second-job-goes-on.?$$" $$L; \
+	grep -aF "Usage: CHGJOB [INQMSGRPY(*RQD|*DFT|*SYSRPYL)] [ENDSEV(0-99|*NONE)]" $$L; \
+	echo "End severity OK"
+
+.PHONY: check-separate-sessions
+check-separate-sessions: $(TARGET) $(USER_SAMPLE)
+	@# Separate sessions (2026-12-14): two telnet clients on TCP port 2424
+	@# sign on as different profiles, each with its own command line, while
+	@# the main console keeps its own. tools/multi_session_check.py drives
+	@# the serial console (S) and the two connections (A, B) in one run. A
+	@# break message reaches the session of its profile only; a program call
+	@# in a session is refused; SIGNOFF ends a session only; a dropped
+	@# connection frees its slot.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-sessions-test.img --program sample=$(USER_SAMPLE)
+	@set -e; PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	L=$(BUILD)/qemu-sessions; \
+	python3 tools/multi_session_check.py --log-prefix $$L --port $$PORT --timeout 240 \
+		--steps 'S>1|S>learnme|S>learnme|S>NETSTAT|A+|A?separate session 1|A>STUDENT|A>learnme|A>CRTLIB SESSA|A?Library created.|B+|B?separate session 2|B>GUEST|B>guestpw1|B>guestpw1|B>DSPJOB|A>WRKLIB|A?SESSA|S>SNDBRKMSG TOUSR(GUEST) hello guest|S>NETSTAT|S?2 of 2 in use|B>DSPTIME|B?hello guest|A>DSPTIME|A!hello guest|A>CALL sample|A?main console only|A>SIGNOFF|A?Session ended.|B-|S>NETSTAT|S?0 of 2 in use|A+|A?separate session 1|A>STUDENT|A>learnme|A>SIGNOFF|A?Session ended.|S>WRKLIB|S?SESSA|S>SIGNOFF|S?Boot halted by selection' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:2424 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-sessions-test.img) -kernel $(TARGET) > $$L-driver.log 2>&1 \
+		|| { cat $$L-driver.log; tail -c 1500 $$L-S.log; echo; tail -c 1500 $$L-A.log; echo; tail -c 1500 $$L-B.log; exit 1; }; \
+	grep -aF "Profile selected: STUDENT" $$L-A.log; \
+	grep -aF "Profile selected: GUEST" $$L-B.log; \
+	grep -aF "  Separate sessions (port 2424): 2 of 2 in use, 2 started" $$L-S.log; \
+	grep -aF "  Separate sessions (port 2424): 0 of 2 in use, 2 started" $$L-S.log; \
+	test "$$(grep -acF 'Session ended.' $$L-A.log)" -eq 2; \
+	! grep -aF "Boot halted" $$L-A.log || exit 1; \
+	! grep -aF "CRTLIB SESSA" $$L-S.log || exit 1; \
+	grep -aF "Break message sent" $$L-S.log; ! grep -aF "Break message from STUDENT" $$L-S.log || exit 1; \
+	grep -aF "*** Break message from STUDENT: hello guest ***" $$L-B.log; \
+	grep -aF "run on the main console only" $$L-A.log; \
+	grep -aF "Open400i> SIGNOFF" $$L-S.log; \
+	grep -aF "Timer interrupt OK" $$L-S.log
+
+.PHONY: check-inquiry-sessions
+check-inquiry-sessions: $(TARGET) $(USER_SAMPLE)
+	@# Inquiry replies from another session (2026-12-14): a job's SNDUSRMSG
+	@# inquiry is answered with RPYINQ from a separate session, and a
+	@# session's job is answered from the console. GUEST sees neither
+	@# (only the job's profile or a security administrator may answer).
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-inqsess-test.img --program sample=$(USER_SAMPLE)
+	@set -e; PORT=$$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'); \
+	L=$(BUILD)/qemu-inqsess; \
+	python3 tools/multi_session_check.py --log-prefix $$L --port $$PORT --timeout 240 \
+		--steps 'S>1|S>learnme|S>learnme|S>CRTLIB DEMO|S>CRTOBJ DEMO/Q DCL VAR(&R) LEN(4);SNDUSRMSG MSG(Go on?) VALUES(GO STOP) DFT(STOP) MSGRPY(&R);SNDMSG got &R|S>SBMJOB SCRIPT DEMO/Q|S>RUNJOB|S?Another session can answer: RPYINQ 1 reply|A+|A>STUDENT|A>learnme|A>WRKINQ|A?1) job|A>RPYINQ 1 maybe|A?Reply not valid|A>RPYINQ 9 go|A?No such inquiry|A>RPYINQ 1 go|A?Reply sent to job|S?GO  (reply from STUDENT in another session)|S?got GO|B+|B>GUEST|B>guestpw1|B>guestpw1|B>WRKINQ|B?No inquiries are waiting for you.|A>SBMJOB SCRIPT DEMO/Q|A>RUNJOB|A?RPYINQ 2 reply|S>WRKINQ|S?in session 1|B>WRKINQ|B?No inquiries are waiting for you.|B>RPYINQ 2 GO|B?No such inquiry|S>RPYINQ 2 stop|S?Reply sent to job|A?STOP  (reply from STUDENT in another session)|A?got STOP|A>WRKINQ|A?No inquiries are waiting for you.|A>SIGNOFF|A?Session ended.|B>SIGNOFF|B?Session ended.|S>SIGNOFF|S?Boot halted by selection' -- \
+		$(QEMU) $(QEMU_ARGS) -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:$$PORT-:2424 \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-inqsess-test.img) -kernel $(TARGET) > $$L-driver.log 2>&1 \
+		|| { cat $$L-driver.log; tail -c 1500 $$L-S.log; echo; tail -c 1500 $$L-A.log; echo; tail -c 1500 $$L-B.log; exit 1; }; \
+	grep -aF "Inquiries waiting for a reply:" $$L-A.log; \
+	grep -aE "^  1\) job [0-9]+ of STUDENT, at the console: Go on\?" $$L-A.log; \
+	grep -aE "^  2\) job [0-9]+ of STUDENT, in session 1: Go on\?" $$L-S.log; \
+	grep -aF "     Replies: GO STOP  Default: STOP" $$L-S.log; \
+	test "$$(grep -acF 'No inquiries are waiting for you.' $$L-B.log)" -eq 2; \
+	test "$$(grep -acF 'Reply sent to job' $$L-A.log)" -eq 1; \
+	! grep -aF "Reply sent" $$L-B.log || exit 1; \
+	grep -aF "Timer interrupt OK" $$L-S.log
+
+.PHONY: check-side-by-side
+check-side-by-side: $(TARGET) $(SIDE_PROGRAM) $(SPIN_PROGRAM) $(LONGRUN_PROGRAM)
+	@# Jobs side by side (2026-12-14): under RUNJOB *ALL MAXACT(3) the
+	@# programs of three script jobs run at the same time in 20 ms time
+	@# slices, each in its own address space. Two sidejob programs use the
+	@# same addresses: each checks that its 2 MiB of memory, r14-r31 and
+	@# all floating-point registers are still its own after the other ran.
+	@# A spin program in the third job still stops at its time limit, and
+	@# longrun (3 s in slices) checks the registers of the slice path.
+	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-side-test.img \
+		--program sidejob=$(SIDE_PROGRAM) --program spin=$(SPIN_PROGRAM) \
+		--program longrun=$(LONGRUN_PROGRAM)
+	@python3 tools/qemu_console_check.py --log $(BUILD)/qemu-side.log \
+		--timeout 200 --choices '3|adminpw1|adminpw1|CHGTIMLMT 10|CRTLIB DEMO|CRTOBJ DEMO/SA CALL sidejob PARM(A);SNDMSG a-done|CRTOBJ DEMO/SB CALL sidejob PARM(B);CALL longrun;SNDMSG b-done|CRTOBJ DEMO/SP CALL spin;MONMSG EXEC(SNDMSG spin-stopped)|SBMJOB SCRIPT DEMO/SA|SBMJOB SCRIPT DEMO/SB|SBMJOB SCRIPT DEMO/SP TIMLMT(1)|RUNJOB *ALL MAXACT(3)|CALL sidejob PARM(C)|SIGNOFF' \
+		--separator '|' -- $(QEMU) $(QEMU_ARGS) \
+		$(call QEMU_STORAGE_ARGS,$(BUILD)/qemu-side-test.img) -kernel $(TARGET)
+	@set -e; L=$(BUILD)/qemu-side.log; \
+	python3 -c 'import sys; t=open(sys.argv[1],errors="replace").read(); i=lambda w: t.index(w); ok=i("Side job A started")<i("Side job A: memory")and i("Side job B started")<i("Side job A: memory") and i("Side job A started")<i("Side job B: memory"); print("side by side" if ok else "one after the other"); sys.exit(0 if ok else 1)' $$L; \
+	grep -aE "^Side job A: memory kept, registers kept, paused [1-9][0-9]* times?.?$$" $$L; \
+	grep -aE "^Side job B: memory kept, registers kept, paused [1-9][0-9]* times?.?$$" $$L; \
+	grep -aF "Program stopped: time limit (1 s) exceeded." $$L; \
+	grep -aE "^spin-stopped.?$$" $$L; \
+	grep -aF "Long run finished: registers preserved" $$L; \
+	grep -aE "^a-done.?$$" $$L; \
+	grep -aE "^b-done.?$$" $$L; \
+	grep -aE "^RUNJOB \*ALL MAXACT finished: 3 job\(s\), at most 3 active at once, [0-9]+ turn\(s\) given way, [1-9][0-9]* program time slice\(s\)\..?$$" $$L; \
+	grep -aE "^Side job C: memory kept, registers kept, paused 0 times.?$$" $$L; \
+	grep -aF "Timer interrupt OK" $$L
+
 .PHONY: check-5250-programs
 check-5250-programs: $(TARGET) $(USER_SAMPLE)
 	@python3 tools/seed_qemu_disk.py $(BUILD)/qemu-5250pgm-test.img --program sample=$(USER_SAMPLE) \
@@ -3382,7 +3561,7 @@ release: $(TARGET) $(USER_PROGRAM_FILES)
 		'# Starts Open400i $(VERSION) on QEMU pseries; stop QEMU with Ctrl-A, then X.' \
 		'cd "$$(dirname "$$0")"' \
 		'exec qemu-system-ppc64 -M pseries -cpu power8 -m 512M -nographic \' \
-		'  -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250,hostfwd=tcp:127.0.0.1:4400-:4400 \' \
+		'  -nic user,model=spapr-vlan,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=tcp:127.0.0.1:5250-:5250,hostfwd=tcp:127.0.0.1:4400-:4400,hostfwd=tcp:127.0.0.1:2424-:2424 \' \
 		'  -chardev file,id=printer,path=printer.txt,append=on -device spapr-vty,chardev=printer,reg=0x71000020 \' \
 		'  -drive file=open400i-disk.img,if=scsi,format=raw -kernel open400i.elf "$$@"' \
 		> $(RELEASE_DIR)/run.sh

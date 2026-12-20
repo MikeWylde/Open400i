@@ -49,6 +49,30 @@
 #define OBJECT_PART_BYTES OPEN400I_OBJECT_MAX_BYTES
 #define OBJECT_PART_MAX (OPEN400I_OBJECT_LARGE_MAX_BYTES / OPEN400I_OBJECT_MAX_BYTES)
 #define OBJECT_GROUP_MAX (2U * OBJECT_PART_MAX)
+/*
+ * Transactions (2026-12-14). Between object_store_transaction_begin() and
+ * _end(), every record carries OBJECT_RECORD_GROUP_NEXT, and _end() closes
+ * the group with a terminator: a delete of OBJECT_TX_END_NAME, a name no
+ * object has. So a command that writes several objects reaches the disk
+ * all at once or not at all, with the same replay rule as large values.
+ * A group holds at most OBJECT_TX_CHUNK records; a transaction that needs
+ * more, or that must compact the bank, closes the group there and goes on
+ * in a new one (each piece is still whole). If a write fails inside a
+ * transaction, the store does not mount again until _end(), so the rest
+ * of the command cannot commit without its beginning; the next call after
+ * _end() mounts again, which drops the unfinished group. Replay holds up
+ * to OBJECT_TX_CHUNK records; a kernel from before this change holds 16
+ * and would drop a longer group, so such a disk must not go back to it.
+ */
+#define OBJECT_TX_CHUNK 96U
+#define OBJECT_TX_END_NAME "SYSTEM/TXEND"
+#define OBJECT_PENDING_MAX (OBJECT_TX_CHUNK > OBJECT_GROUP_MAX ? OBJECT_TX_CHUNK : OBJECT_GROUP_MAX)
+static uint32_t tx_depth;
+static uint32_t tx_records;  /* records in the open group */
+static int tx_broken;
+static int tx_closing;       /* writing the terminator */
+static int compacting;
+static uint32_t tx_committed; /* groups closed, for DSPSYSSTS */
 
 struct object_index_entry {
     char name[OPEN400I_OBJECT_NAME_BYTES];
@@ -117,7 +141,7 @@ int object_store_init(void);
 static int store_usable(void)
 {
     if (store_ready && !store_failed) return 1;
-    if (!store_mounted_once || store_recovering) return 0;
+    if (!store_mounted_once || store_recovering || tx_broken) return 0;
     store_recovering = 1;
     uint32_t group = active_job_group_id;
     int result = object_store_init();
@@ -442,7 +466,7 @@ struct pending_record {
     uint32_t size, data_lba, owner_id, group_id;
     uint64_t sequence;
 };
-static struct pending_record pending_records[OBJECT_GROUP_MAX];
+static struct pending_record pending_records[OBJECT_PENDING_MAX];
 
 /* Mount by replaying complete, checksummed records up to the first bad tail. */
 int object_store_init(void)
@@ -595,7 +619,7 @@ int object_store_init(void)
 
         if ((authority_flags & OBJECT_RECORD_GROUP_NEXT) != 0U) {
             /* Held back until the group's last record commits. */
-            if (pending_count == OBJECT_GROUP_MAX) {
+            if (pending_count == OBJECT_PENDING_MAX) {
                 recovered_tail = 1;
                 break;
             }
@@ -651,6 +675,8 @@ void object_store_set_job_group(uint32_t group_id)
     active_job_group_id = group_id;
 }
 
+static int tx_close_group(void);
+
 static int append_record(uint8_t operation, const char *name, uint32_t name_length,
                          const void *data, uint32_t data_length,
                          uint32_t owner_id, uint32_t group_id,
@@ -658,11 +684,19 @@ static int append_record(uint8_t operation, const char *name, uint32_t name_leng
 {
     if (!store_ready || store_failed) return -5;
     if (owner_id > UINT16_MAX || group_id > UINT16_MAX) return -22;
-    if (records_seen >= OBJECT_MAX_RECORDS) return -28;
+    int in_tx = tx_depth != 0U && !compacting && !tx_closing;
+    if (in_tx && tx_records + 1U >= OBJECT_TX_CHUNK) {
+        int closed = tx_close_group();
+        if (closed != 0) return closed;
+    }
+    /* Inside a transaction keep room for the terminator (2 sectors). */
+    uint32_t reserve = in_tx ? 1U : 0U;
+    if (records_seen + reserve >= OBJECT_MAX_RECORDS) return -28;
     uint32_t data_sectors = (data_length + SECTOR_BYTES - 1U) / SECTOR_BYTES;
-    uint32_t needed = data_sectors + 2U;
+    uint32_t needed = data_sectors + 2U + 2U * reserve;
     if (log_next_lba > bank_end_lba || needed > bank_end_lba - log_next_lba)
         return -28;
+    if (in_tx) authority_flags |= OBJECT_RECORD_GROUP_NEXT;
 
     uint32_t data_lba = log_next_lba + 1U;
     uint64_t sequence = latest_sequence + 1U;
@@ -693,6 +727,7 @@ static int append_record(uint8_t operation, const char *name, uint32_t name_leng
         hash = hash_bytes(hash, block_buffer, count * SECTOR_BYTES);
         if (vscsi_store_write_blocks(data_lba + block, count, block_buffer) != 0) {
             store_failed = 1;
+            if (in_tx) tx_broken = 1;
             return -5;
         }
         block += count;
@@ -702,6 +737,7 @@ static int append_record(uint8_t operation, const char *name, uint32_t name_leng
     put_be32(sector + 24, hash);
     if (!write_sector(log_next_lba)) {
         store_failed = 1;
+        if (in_tx) tx_broken = 1;
         return -5;
     }
 
@@ -713,6 +749,7 @@ static int append_record(uint8_t operation, const char *name, uint32_t name_leng
         for (uint32_t i = 0; i < SECTOR_BYTES; ++i) sector[i] = 0;
         if (!write_sector(commit_lba + 1U)) {
             store_failed = 1;
+            if (in_tx) tx_broken = 1;
             return -5;
         }
     }
@@ -724,8 +761,10 @@ static int append_record(uint8_t operation, const char *name, uint32_t name_leng
     if (!write_sector(commit_lba)) {
         /* The device may have accepted the commit despite a lost response. */
         store_failed = 1;
+        if (in_tx) tx_broken = 1;
         return -5;
     }
+    if (in_tx) ++tx_records;
 
     apply_record(operation, name, data_length, data_lba, sequence, owner_id,
                  group_id, authority_flags);
@@ -759,8 +798,18 @@ static int append_group(const struct group_record *records, uint32_t count)
     uint32_t needed = 1U; /* the end marker */
     for (uint32_t i = 0; i < count; ++i)
         needed += (records[i].data_length + SECTOR_BYTES - 1U) / SECTOR_BYTES + 2U;
+    uint32_t extra = 0;
+    if (tx_depth != 0U) {
+        /* Not split between two transaction groups; room for the terminator. */
+        if (tx_records != 0U && tx_records + count + 1U >= OBJECT_TX_CHUNK) {
+            int closed = tx_close_group();
+            if (closed != 0) return closed;
+        }
+        extra = 1U;
+        needed += 2U;
+    }
     for (uint32_t attempt = 0; ; ++attempt) {
-        if (records_seen + count <= OBJECT_MAX_RECORDS && log_next_lba <= bank_end_lba &&
+        if (records_seen + count + extra <= OBJECT_MAX_RECORDS && log_next_lba <= bank_end_lba &&
             needed <= bank_end_lba - log_next_lba) break;
         if (attempt != 0) return -28;
         int compacted = compact_store();
@@ -775,10 +824,52 @@ static int append_group(const struct group_record *records, uint32_t count)
                                    records[i].group_id, flags);
         if (result != 0) {
             store_failed = 1;
+            if (tx_depth != 0U) tx_broken = 1;
             return result == -28 ? -5 : result;
         }
     }
     return 0;
+}
+
+/* Ends the open transaction group with its terminator record. */
+static int tx_close_group(void)
+{
+    if (tx_records == 0U) return 0;
+    if (tx_broken) return -5;
+    static const char end_name[] = OBJECT_TX_END_NAME;
+    tx_closing = 1;
+    int result = append_record(OBJECT_RECORD_DELETE, end_name, sizeof(end_name) - 1U,
+                               0, 0, 0U, 0U, 0U);
+    tx_closing = 0;
+    if (result != 0) {
+        store_failed = 1;
+        tx_broken = 1;
+        return result == -28 ? -5 : result;
+    }
+    tx_records = 0;
+    ++tx_committed;
+    return 0;
+}
+
+void object_store_transaction_begin(void)
+{
+    ++tx_depth;
+}
+
+/* 0, or -5 when part of the transaction could not be written. */
+int object_store_transaction_end(void)
+{
+    if (tx_depth == 0U) return 0;
+    if (--tx_depth != 0U) return 0;
+    int result = tx_broken ? -5 : tx_close_group();
+    tx_records = 0;
+    tx_broken = 0;
+    return result;
+}
+
+uint32_t object_store_transactions(void)
+{
+    return tx_committed;
 }
 
 /*
@@ -837,6 +928,8 @@ static int put_parts(const char *canonical, uint32_t name_length, const uint8_t 
     return append_group(records, count);
 }
 
+static int compact_store_now(void);
+
 /* Rewrite only live values into the inactive bank, then switch its selector.
  * Both selector sectors point at the old bank before it remains untouched;
  * only after the new bank is complete is a newer selector written. */
@@ -844,7 +937,18 @@ static int compact_store(void)
 {
     if (!store_ready || store_failed) return -5;
     if (selector_generation > UINT64_MAX - 2U) return -28;
+    if (tx_depth != 0U) {
+        int closed = tx_close_group();
+        if (closed != 0) return closed;
+    }
+    compacting = 1;
+    int result = compact_store_now();
+    compacting = 0;
+    return result;
+}
 
+static int compact_store_now(void)
+{
     uint32_t stale_slot = selector_slot ^ 1U;
     if (selector_write(stale_slot, active_bank, selector_generation + 1U,
                        bank_has_stale_tail ? 1U : 0U) != 0) {

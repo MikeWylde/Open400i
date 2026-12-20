@@ -26,7 +26,13 @@ and embedded SQL), keyed record files shared by them, help, spooled output
 and printing, and screens for programs: MI call 32, RPG `EXFMT` and COBOL
 `CALL "O4SCREEN"`. Release 0.8.3 adds pick lists, batch compiles,
 COBOL debugging, decimal places in record files and SQL, record locks,
-objects up to 128 KiB and the SQL service on TCP port 4400.
+objects up to 128 KiB and the SQL service on TCP port 4400. Release 0.8.4
+adds texts for the system's message IDs (`MSGF(*SYSTEM)`), break messages
+(`SNDBRKMSG`), `CHGJOB ENDSEV`, object-store transactions, so a command that writes
+several objects keeps all of its writes or none after a crash, and separate
+sessions for telnet clients on TCP port 2424. Release 0.8.6 (in progress)
+lets another session answer a job's inquiry (`WRKINQ`, `RPYINQ`) and runs
+the programs of jobs side by side in time slices.
 For continuation in another coding assistant, see the
 [Claude handoff](claude-handoff.md).
 
@@ -88,7 +94,7 @@ from before 2026-12-06 simply has no stream files).
 Expected kernel lines include:
 
 ```text
-Open400i 0.8.3 booted on QEMU pseries
+Open400i 0.8.6 booted on QEMU pseries
 FDT found
 RAM map found
 Timebase: 512000000 Hz
@@ -189,6 +195,50 @@ long key columns, and a stale key length that could make a table fail to
 open as damaged right after a file with a longer key. If another QEMU process holds
 the default test image open, select a separate image with
 `make check-boot QEMU_TEST_DISK=/tmp/open400i-test-disk.img`.
+
+### Commands that write several objects
+
+Wrap a kernel command that writes more than one object in
+`object_store_transaction_begin()` and `object_store_transaction_end()`
+(see `command_transaction_end()` in `kernel/kernel.c`), so that a crash or a
+disk error keeps all of its writes or none. Transactions nest; only the
+outermost end commits. `make check-object-store-model` cuts power at every
+write of transactional workloads, and `make check-transactions` fails the
+second write of `CRTLF` in QEMU. The on-disk rule is in
+docs/object-storage-v1.md, "Transactions".
+
+### Separate sessions
+
+A telnet client on TCP port 2424 gets a session of its own (up to
+`NET_SESSION_SLOTS`, 2): `session_main()` in `kernel/kernel.c` runs the
+sign-on and the command loop on the session's own kernel stack, and while
+it runs, `session_current` sends console output to its connection and reads
+keys from it only. Sessions take turns only where a wait allows it
+(`session_wait_ok`: the sign-on prompt, the command prompt and a
+`SNDUSRMSG` reply). A global that belongs to the signed-on user or to the
+command line must move with the session: add it to `session_state_move()`.
+Programs still run on the console only. `make check-separate-sessions`
+drives the console and two sessions at once with
+`tools/multi_session_check.py`. A job waiting at an inquiry lists it in
+`waiting_inquiries` (WRKINQ, RPYINQ); `sessions_run()` also gives a turn
+to a session whose inquiry got a reply, since no key arrives there
+(`make check-inquiry-sessions`).
+
+### Jobs side by side
+
+`RUNJOB *ALL MAXACT(n)` runs each active job on its own kernel stack
+(`job_slot_prepare`), and its programs in its own user context and address
+space: `user_context_select(slot)` (kernel/user.c) switches the state of a
+running program (frame, regions, parameters, output, called programs,
+exception stacks, floating-point registers) and `mmu_select_space()`
+(kernel/mmu.c) points the user segment at the slot's 64 MiB of RAM. Kernel
+code that touches user memory must go through `user_to_kernel()`, never the
+user address itself, because only space 0 maps addresses to themselves. A
+program's time slice ends in the decrementer handler (syscall.S), which
+saves every register in the frame and calls `open400i_slice_dispatch()`;
+that charges the slice to the time limit and calls `open400i_job_preempt()`
+(kernel.c) to give the other jobs a turn. `make check-side-by-side` runs two
+programs at the same addresses and checks their memory and registers.
 
 ### The printer
 

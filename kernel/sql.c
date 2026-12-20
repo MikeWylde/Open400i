@@ -1569,7 +1569,18 @@ void sql_session_end(uint32_t session)
 }
 
 /* Runs one statement; 1 when it worked (the failure message is printed). */
+static int sql_execute_body(uint32_t user_id, uint32_t session, const char *text);
+
+/* One statement's writes are one object-store transaction (2026-12-14). */
 int sql_execute(uint32_t user_id, uint32_t session, const char *text)
+{
+    object_store_transaction_begin();
+    int ok = sql_execute_body(user_id, session, text);
+    if (object_store_transaction_end() != 0) ok = 0;
+    return ok;
+}
+
+static int sql_execute_body(uint32_t user_id, uint32_t session, const char *text)
 {
     if (!tokenize(text)) return 0;
     if (txn_open && txn_session != session)
